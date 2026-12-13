@@ -97,6 +97,16 @@ pub const KEEP_ON_DEACTIVATE: Workaround = Workaround {
         panels whenever the app resigns active.",
 };
 
+pub const NO_FILE_DROPS: Workaround = Workaround {
+    name: "no-file-drops",
+    class: 'A',
+    windows: OVERLAY_PANELS,
+    assumes: "gpui-pre-macos 0.3.16 registers file drops once on the window at creation \
+        (window.rs:1129-1133). A Finder drop sends Submit (window.rs:4077-4085), which calls \
+        cx.activate(true) even on nonactivating panels (gpui-pre 0.3.16 window.rs:6637-6639). \
+        Unregister on this window before AppKit can deliver the drag.",
+};
+
 /// Orthant's panel is non-opaque with a clear background, and never sets
 /// `ignoresMouseEvents` (OverlayPanel.swift:68-70): AppKit's default decides
 /// where a press on a transparent pixel goes, the same window state on both.
@@ -160,6 +170,7 @@ pub fn plan(is_panel: bool) -> (Vec<Workaround>, Vec<Workaround>) {
         COLLECTION_BEHAVIOR,
         NO_SHADOW,
         KEEP_ON_DEACTIVATE,
+        NO_FILE_DROPS,
         CLEAR_BACKGROUND,
         FADE_IN,
         FADE_OUT,
@@ -244,6 +255,9 @@ pub(super) fn configure(
                 }
                 "hides-on-deactivate-off" => {
                     let _: () = msg_send![panel, setHidesOnDeactivate: Bool::NO];
+                }
+                "no-file-drops" => {
+                    let _: () = msg_send![panel, unregisterDraggedTypes];
                 }
                 "clear-background" => {
                     let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
@@ -343,6 +357,7 @@ mod tests {
                 "collection-behavior",
                 "no-shadow",
                 "hides-on-deactivate-off",
+                "no-file-drops",
                 "clear-background",
                 "fade-in",
                 "fade-out",
@@ -366,6 +381,7 @@ mod tests {
                 "collection-behavior",
                 "no-shadow",
                 "hides-on-deactivate-off",
+                "no-file-drops",
                 "clear-background",
                 "fade-in",
                 "fade-out",
@@ -407,6 +423,12 @@ mod tests {
                 reduce_motion: true,
             },
         );
+        for sent in [&moving, &still] {
+            assert!(
+                names(sent).contains(&"no-file-drops"),
+                "a Finder drop would activate the app"
+            );
+        }
         assert!(
             !still.contains(&FADE_IN) && !still.contains(&FADE_OUT),
             "under Reduce Motion no fade is sent"

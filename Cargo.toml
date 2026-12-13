@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/orthant-core"]
+members = ["crates/orthant-core", "crates/orthant-app"]
 
 [workspace.package]
 edition = "2024"

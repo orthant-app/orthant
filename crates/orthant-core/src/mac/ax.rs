@@ -101,7 +101,7 @@ pub trait Ax {
 /// A scripted Accessibility API that counts every call, for the decisions'
 /// tests. Elements are numbers: the app is [`FakeAx::APP`] whatever its
 /// process, and windows are the numbers a test names.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod fake {
     use super::*;
     use std::cell::{Cell, RefCell};

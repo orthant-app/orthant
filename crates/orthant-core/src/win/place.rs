@@ -415,8 +415,9 @@ async fn pass(
     Pass::Landed(last)
 }
 
-#[cfg(test)]
-mod tests {
+/// Scripted placement for the core and app channel tests.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -424,15 +425,15 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     const HWND: WindowId = WindowId(0x10);
-    const LEFT_HALF: PxRect = PxRect::new(0, 0, 960, 1040);
+    pub const LEFT_HALF: PxRect = PxRect::new(0, 0, 960, 1040);
     /// `ERROR_INVALID_WINDOW_HANDLE`.
     const INVALID_HANDLE: u32 = 1400;
 
-    fn timing() -> PlacementTiming {
+    pub fn timing() -> PlacementTiming {
         PlacementTiming::default()
     }
 
-    fn target() -> WinTarget {
+    pub fn target() -> WinTarget {
         WinTarget {
             hwnd: HWND,
             pid: 200,
@@ -441,7 +442,7 @@ mod tests {
     }
 
     /// A future the fake clock never parks: driven to its end in one poll.
-    fn run<F: Future>(f: F) -> F::Output {
+    pub fn run<F: Future>(f: F) -> F::Output {
         let mut f = pin!(f);
         match f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(out) => out,
@@ -451,7 +452,7 @@ mod tests {
 
     /// A clock whose sleeps take no time (`FakeClock`).
     #[derive(Default)]
-    struct FakeClock {
+    pub struct FakeClock {
         now: Cell<Duration>,
     }
 
@@ -539,10 +540,10 @@ mod tests {
         reads: u32,
     }
 
-    struct FakeWindow(RefCell<Win>);
+    pub struct FakeWindow(RefCell<Win>);
 
     impl FakeWindow {
-        fn new(frame: PxRect) -> FakeWindow {
+        pub fn new(frame: PxRect) -> FakeWindow {
             let border = Border(7, 0, 7, 7);
             FakeWindow(RefCell::new(Win {
                 outer: border.around(frame),
@@ -579,15 +580,17 @@ mod tests {
             self
         }
 
+        #[cfg(test)]
         fn frame(&self) -> PxRect {
             let w = self.0.borrow();
             w.border.inside(w.outer)
         }
 
-        fn writes(&self) -> Vec<PxRect> {
+        pub fn writes(&self) -> Vec<PxRect> {
             self.0.borrow().writes.clone()
         }
 
+        #[cfg(test)]
         fn touches(&self) -> u32 {
             self.0.borrow().touches
         }
@@ -714,16 +717,18 @@ mod tests {
         }
     }
 
-    fn place(w: &FakeWindow, want: PxRect, clock: &FakeClock) -> (PlaceOutcome, String) {
+    pub fn place(w: &FakeWindow, want: PxRect, clock: &FakeClock) -> (PlaceOutcome, String) {
         run(place_window(w, &target(), want, clock, timing()))
     }
 
+    #[cfg(test)]
     fn placed(landed: PxRect) -> PlaceOutcome {
         PlaceOutcome::Placed {
             landed: landed.to_win_rect(),
         }
     }
 
+    #[cfg(test)]
     fn failed(reason: PlaceFailure, landed: Option<PxRect>) -> PlaceOutcome {
         PlaceOutcome::Failed {
             reason,
@@ -731,10 +736,12 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
     fn is_placed(outcome: &PlaceOutcome) -> bool {
         matches!(outcome, PlaceOutcome::Placed { .. })
     }
 
+    #[cfg(test)]
     fn is_failed(outcome: &PlaceOutcome) -> bool {
         matches!(outcome, PlaceOutcome::Failed { .. })
     }
@@ -744,6 +751,7 @@ mod tests {
     /// reports as `final=` is the one that stays; placed means that frame is
     /// at the target's origin; and a placed window is a fixed point, which
     /// placing again does not move.
+    #[cfg(test)]
     fn expect_frame_stays(
         result: &(PlaceOutcome, String),
         w: &FakeWindow,
@@ -1086,7 +1094,7 @@ mod tests {
     /// crossing, and on the correction after a pass 1 that wrote nothing;
     /// failed as gone, changed, unreadable, not landed, write refused,
     /// unmeasured, elevated after pass 1 wrote, and gone mid-pass.
-    fn every_path() -> Vec<(&'static str, FakeWindow)> {
+    pub fn every_path() -> Vec<(&'static str, FakeWindow)> {
         let w = || FakeWindow::new(PxRect::new(100, 100, 900, 700));
         let (a, b) = (
             PxRect::new(-7, 0, 1307, 1147),

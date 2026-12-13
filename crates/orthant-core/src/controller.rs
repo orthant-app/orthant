@@ -37,6 +37,10 @@ pub enum Summon {
         id: SessionId,
         panels: usize,
     },
+    /// The host will report the batch result through finish_open.
+    Opening {
+        id: SessionId,
+    },
     /// A session was already live, as Orthant's re-entrancy guard refuses.
     Busy,
     /// The last session's placement has not been answered yet.
@@ -54,6 +58,7 @@ pub enum Summon {
 }
 
 /// What the host needs to open one panel.
+#[derive(Clone)]
 pub struct PanelOpen {
     pub session: SessionId,
     /// The display as the platform lists it (its visible frame or work area,
@@ -71,6 +76,11 @@ pub struct PanelOpen {
 pub trait PanelHost {
     type Panel;
     fn beep(&mut self);
+    /// If true, the host queues panel requests and reports the batch result
+    /// via Controller::finish_open before dispatching the next event.
+    fn opens_async(&self) -> bool {
+        false
+    }
     fn displays(&mut self) -> Vec<platform::DisplayInfo>;
     /// The display under the pointer, whose panel starts active.
     fn pointer_display(&mut self) -> Option<DisplayId> {
@@ -217,6 +227,8 @@ fn grid_direction(dir: Direction) -> GridDirection {
 struct Live<P, T> {
     id: SessionId,
     panels: Vec<P>,
+    /// Captured PID and app name until all panels are ready.
+    opening: Option<(u32, String)>,
     shared: SharedSession,
     rect_offset: f64,
     /// The captured window, until a commit hands it to the host. Any other
@@ -404,6 +416,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         host.end_fades();
         host.begin(&shared);
         let mut panels = Vec::with_capacity(displays.len());
+        let mut result = Ok(());
         for display in &displays {
             let open = PanelOpen {
                 session: id,
@@ -416,44 +429,68 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             match host.open(&open, sink) {
                 Ok(panel) => panels.push(panel),
                 Err(error) => {
-                    for panel in panels {
-                        host.close(panel);
-                    }
-                    host.end();
-                    self.hotkeys.release_overlay_keys();
-                    sink.line(
-                        "summon: outcome=failed",
-                        &[
-                            ("id", id.to_string()),
-                            ("display", display.id.to_string()),
-                            ("error", error),
-                        ],
-                    );
-                    clear(id, "panel-failed", target, sink);
-                    return Summon::Failed;
+                    result = Err((display.id, error));
+                    break;
                 }
             }
         }
-        // On Windows a press in the captured window's own process keeps the
-        // session up; any other foreground ends it.
-        host.watch_clicks(Some(pid));
-        let count = panels.len();
         self.live = Some(Live {
             id,
             panels,
             shared,
+            opening: Some((pid, app_name)),
             rect_offset: config.rect_offset,
             target: Some(target),
             display: window_display,
         });
+        if result.is_ok() && host.opens_async() {
+            return Summon::Opening { id };
+        }
+        self.finish_open(id, result, host, sink)
+            .expect("new session is opening")
+    }
+
+    /// Completes a summon exactly once. Replies for a dismissed, replaced or
+    /// already shown session cannot affect a later session's panels or keys.
+    pub fn finish_open<X: PanelHost<Panel = P>>(
+        &mut self,
+        id: SessionId,
+        result: Result<(), (DisplayId, String)>,
+        host: &mut X,
+        sink: &mut dyn Sink,
+    ) -> Option<Summon> {
+        let live = self.live.as_mut().filter(|live| live.id == id)?;
+        let (pid, app_name) = live.opening.take()?;
+        if let Err((display, error)) = result {
+            let live = self.live.take().expect("opening session");
+            live.shared.borrow_mut().end();
+            for panel in live.panels {
+                host.close(panel);
+            }
+            host.end();
+            self.hotkeys.release_overlay_keys();
+            sink.line(
+                "summon: outcome=failed",
+                &[
+                    ("id", id.to_string()),
+                    ("display", display.to_string()),
+                    ("error", error),
+                ],
+            );
+            if let Some(target) = live.target {
+                clear(id, "panel-failed", target, sink);
+            }
+            return Some(Summon::Failed);
+        }
+        host.watch_clicks(Some(pid));
+        let count = live.panels.len();
         sink.line(
             "summon: outcome=shown",
             &[("id", id.to_string()), ("panels", count.to_string())],
         );
-        // The active panel says the grid opened (`OverlayCopy.opened`).
         let opened = a11y::opened_text(&app_name, shared_grid(self), Words::current());
         self.speak(AnnounceKind::Open, opened, host, sink);
-        Summon::Shown { id, panels: count }
+        Some(Summon::Shown { id, panels: count })
     }
 
     /// Ends the live session, if there is one: Orthant's `dismiss()`. Keys are
@@ -465,7 +502,12 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
     {
         // Every way out but a placement says so (`hidden`, overlay_main.dart
         // :184), from the active panel before it closes.
-        if self.live.is_some() && !matches!(reason, DismissReason::Committed) {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.opening.is_none())
+            && !matches!(reason, DismissReason::Committed)
+        {
             self.speak(AnnounceKind::Closed, a11y::CLOSED.into(), host, sink);
         }
         let Some(live) = self.live.take() else {
@@ -889,6 +931,7 @@ mod tests {
     struct FakeHost {
         /// When each panel opened.
         beeps: usize,
+        opens_async: bool,
         displays: Vec<DisplayInfo>,
         pointer: Option<u32>,
         opened: usize,
@@ -988,6 +1031,9 @@ mod tests {
 
     impl PanelHost for FakeHost {
         type Panel = u32;
+        fn opens_async(&self) -> bool {
+            self.opens_async
+        }
         fn beep(&mut self) {
             self.beeps += 1;
         }
@@ -2455,6 +2501,65 @@ mod tests {
             selections(&lines).is_empty(),
             "nothing selected, nothing said: {lines:?}"
         );
+    }
+
+    #[test]
+    fn async_panels_are_announced_only_after_the_entire_batch_opens() {
+        let (ctl, mut host) = recorded(2, ControllerConfig::default());
+        let mut ctl = ctl.with_announce(AnnouncePath::Native);
+        host.opens_async = true;
+        let mut lines = Vec::new();
+        let id = SessionId(1);
+        let result = ctl.summon_now(&mut host, P0, &mut lines);
+        assert!(host.announced.is_empty());
+        assert!(!lines.iter().any(|l| l.contains("outcome=shown")));
+        assert_eq!(result, Summon::Opening { id });
+        assert_eq!(
+            ctl.finish_open(id, Ok(()), &mut host, &mut lines),
+            Some(Summon::Shown { id, panels: 2 })
+        );
+        assert!(host.watching);
+        assert_eq!(host.announced.len(), 1);
+        assert_eq!(ctl.finish_open(id, Ok(()), &mut host, &mut lines), None);
+        assert_eq!(host.announced.len(), 1);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("outcome=shown")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn async_open_failure_releases_every_panel_target_and_grab_and_rejects_stale_replies() {
+        let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
+        host.opens_async = true;
+        let mut lines = Vec::new();
+        let id = SessionId(1);
+        ctl.summon_now(&mut host, P0, &mut lines);
+        let failed = || Err((DisplayId(2), "scripted".to_string()));
+        assert_eq!(
+            ctl.finish_open(id, failed(), &mut host, &mut lines),
+            Some(Summon::Failed)
+        );
+        assert_eq!((host.open_now, host.ended, host.watching), (0, 1, false));
+        assert!(ctl.hotkeys().grabbed.is_empty());
+        assert_eq!(ctl.live_session(), None);
+        assert!(lines.iter().any(|l| l.contains("by=panel-failed")));
+        assert!(!lines.iter().any(|l| l.contains("outcome=shown")));
+        assert_eq!(
+            ctl.summon_now(&mut host, P0, &mut lines),
+            Summon::Opening { id: SessionId(2) }
+        );
+        assert_eq!(ctl.finish_open(id, failed(), &mut host, &mut lines), None);
+        assert_eq!(ctl.finish_open(id, Ok(()), &mut host, &mut lines), None);
+        assert_eq!(host.open_now, 2);
+        assert!(ctl.dismiss(&mut host, DismissReason::Esc, &mut lines));
+        assert_eq!(
+            ctl.finish_open(SessionId(2), Ok(()), &mut host, &mut lines),
+            None
+        );
+        assert_eq!(host.open_now, 0);
+        assert!(ctl.hotkeys().grabbed.is_empty());
+        assert!(host.announced.is_empty());
     }
 
     #[test]

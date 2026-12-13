@@ -27,11 +27,15 @@ type PanelTask = Task<Result<(), String>>;
 /// A batch is drained before the event loop takes another native event. An
 /// immediate failure drops the controller's slots before their tasks run.
 #[derive(Default)]
-pub(crate) struct OpenBatch(Vec<(SessionId, DisplayId, PanelTask)>);
+pub(crate) struct OpenBatch {
+    tasks: Vec<(SessionId, DisplayId, PanelTask)>,
+    #[cfg(any(target_os = "windows", test))]
+    reveal_deadline: Option<std::time::Instant>,
+}
 
 impl OpenBatch {
     pub(crate) fn session(&self) -> Option<SessionId> {
-        self.0.first().map(|entry| entry.0)
+        self.tasks.first().map(|entry| entry.0)
     }
 
     pub(crate) fn open<P: 'static>(
@@ -69,15 +73,75 @@ impl OpenBatch {
             }
             Ok(())
         });
-        self.0.push((open.session, open.display.id, task));
+        self.tasks.push((open.session, open.display.id, task));
         slot
+    }
+
+    /// The view signals presentation only. Reacquire the window through GPUI
+    /// so no deferred callback can act on a recycled HWND or a newer root.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) fn reveal(
+        &mut self,
+        open: &PanelOpen,
+        window: &Window,
+        cx: &mut gpui::Context<PanelView>,
+        reveal: impl FnOnce(&Window) -> Result<(), String> + 'static,
+    ) -> async_channel::Sender<()> {
+        use std::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+
+        let handle = window.window_handle();
+        let root = cx.entity_id();
+        let shared = open.shared.clone();
+        let cx: &mut App = cx;
+        // Bound the time a missed frame can keep the session keys grabbed.
+        // All displays use the same deadline, even in a mixed batch.
+        let now = cx.background_executor().now();
+        let deadline = self
+            .reveal_deadline
+            .get_or_insert(now + Duration::from_millis(750));
+        let timeout = cx
+            .background_executor()
+            .timer(deadline.saturating_duration_since(now));
+        let (signal, presented) = async_channel::bounded(1);
+        let task = cx.spawn(async move |cx| {
+            if shared.borrow().is_ended() {
+                return Err("summon cancelled".into());
+            }
+            let mut frame = pin!(presented.recv());
+            let mut timeout = pin!(timeout);
+            let ready = poll_fn(|cx| {
+                if timeout.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err("resident reveal timed out".into()));
+                }
+                frame
+                    .as_mut()
+                    .poll(cx)
+                    .map_err(|_| "resident view closed".into())
+            })
+            .await;
+            handle
+                .update(cx, |view, window, _| {
+                    if shared.borrow().is_ended() || view.entity_id() != root {
+                        return Err("summon cancelled".into());
+                    }
+                    let result = ready.and_then(|()| reveal(window));
+                    if result.is_err() {
+                        // Remove it before rollback so the host cannot park it.
+                        window.remove_window();
+                    }
+                    result
+                })
+                .map_err(|error| error.to_string())?
+        });
+        self.tasks.push((open.session, open.display.id, task));
+        signal
     }
 
     /// Dropping an already completed GPUI task leaves the window open. Wait
     /// for every outcome so rollback can close all successfully built panels.
     pub(crate) async fn finish(self) -> OpenResult {
         let mut result = Ok(());
-        for (_, display, task) in self.0 {
+        for (_, display, task) in self.tasks {
             if let Err(error) = task.await
                 && result.is_ok()
             {
@@ -146,30 +210,26 @@ mod tests {
             done.set(true);
             Err("late".into())
         });
-        let result = OpenBatch(vec![
-            (SessionId(1), DisplayId(1), Task::ready(Ok(()))),
-            (
-                SessionId(1),
-                DisplayId(2),
-                Task::ready(Err("window".into())),
-            ),
-            (SessionId(1), DisplayId(3), late),
-        ])
+        let result = OpenBatch {
+            tasks: vec![
+                (SessionId(1), DisplayId(1), Task::ready(Ok(()))),
+                (
+                    SessionId(1),
+                    DisplayId(2),
+                    Task::ready(Err("window".into())),
+                ),
+                (SessionId(1), DisplayId(3), late),
+            ],
+            ..OpenBatch::default()
+        }
         .finish()
         .await;
         assert_eq!(result, Err((DisplayId(2), "window".to_string())));
         assert!(polled.get(), "the late panel must finish before rollback");
     }
 
-    /// Exercise the real GPUI async bridge against the in-memory TestPlatform.
-    fn request(
-        cx: &mut App,
-        batch: &mut OpenBatch,
-        id: u32,
-        fail: bool,
-    ) -> PanelSlot<gpui::AnyWindowHandle> {
+    fn panel_open(id: u32) -> PanelOpen {
         use crate::platform::{DisplayInfo, Rect};
-        use gpui::AppContext;
         use orthant_core::{controller::session_display, session::Session, timing::Press};
         let bounds = Rect {
             x: 0.0,
@@ -189,14 +249,25 @@ mod tests {
             vec![session_display(&display)],
             display.id,
         )));
-        let open = PanelOpen {
+        PanelOpen {
             session,
             display,
             shared,
             press: Press::now(),
             active: true,
             app_name: "Editor".into(),
-        };
+        }
+    }
+
+    /// Exercise the real GPUI async bridge against the in-memory TestPlatform.
+    fn request(
+        cx: &mut App,
+        batch: &mut OpenBatch,
+        id: u32,
+        fail: bool,
+    ) -> PanelSlot<gpui::AnyWindowHandle> {
+        use gpui::AppContext;
+        let open = panel_open(id);
         let request = open.clone();
         let (events, _) = async_channel::unbounded();
         let notifier = cx.new(|_| view::Notifier);
@@ -209,6 +280,111 @@ mod tests {
             };
             (view, result)
         })
+    }
+
+    fn replace(
+        cx: &mut gpui::TestAppContext,
+        batch: &mut OpenBatch,
+        open: &PanelOpen,
+        reveal: impl Fn() -> Result<(), String> + 'static,
+    ) {
+        use gpui::AppContext;
+        let handle = cx.add_window(|_, _| gpui::Empty);
+        let (events, _) = async_channel::unbounded();
+        cx.update(|cx| {
+            let notifier = cx.new(|_| view::Notifier);
+            handle
+                .update(cx, |_, window, cx| {
+                    window.replace_root(cx, |window, cx| {
+                        let presented = batch.reveal(open, window, cx, move |_| reveal());
+                        PanelView::new(open, notifier, events, cx).on_first_present(presented)
+                    });
+                })
+                .unwrap()
+        });
+    }
+
+    #[gpui::test]
+    async fn failed_resident_reveal_discards_the_window_and_fails_the_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut batch = OpenBatch::default();
+        replace(cx, &mut batch, &panel_open(2), || Err("DWM refused".into()));
+        let result = batch.finish().await;
+        assert!(
+            cx.windows().is_empty(),
+            "failed window still available to park"
+        );
+        assert_eq!(result, Err((DisplayId(2), "DWM refused".into())));
+    }
+
+    #[gpui::test]
+    async fn a_dismissed_session_cannot_reveal_a_parked_panel(cx: &mut gpui::TestAppContext) {
+        let open = panel_open(2);
+        let revealed = Rc::new(Cell::new(false));
+        let observed = revealed.clone();
+        let mut batch = OpenBatch::default();
+        replace(cx, &mut batch, &open, move || {
+            observed.set(true);
+            Ok(())
+        });
+        open.shared.borrow_mut().end();
+        let _ = batch.finish().await;
+        assert!(!revealed.get(), "uncloaked after dismissal");
+        assert_eq!(cx.windows().len(), 1, "destroyed the parked window");
+    }
+
+    #[gpui::test]
+    async fn a_late_present_cannot_reveal_or_close_a_replacement_root(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut batch = OpenBatch::default();
+        replace(cx, &mut batch, &panel_open(1), || Err("DWM refused".into()));
+        let handle = cx.windows()[0];
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.replace_root(cx, |_, _| gpui::Empty);
+                })
+                .unwrap();
+        });
+        let result = batch.finish().await;
+        assert_eq!(cx.windows(), [handle], "removed the newer root");
+        assert_eq!(result, Err((DisplayId(1), "summon cancelled".into())));
+    }
+
+    #[gpui::test]
+    async fn resident_reuse_waits_for_a_successful_reveal(cx: &mut gpui::TestAppContext) {
+        let mut batch = OpenBatch::default();
+        let shown = Rc::new(Cell::new(0));
+        let observed = shown.clone();
+        replace(cx, &mut batch, &panel_open(1), move || {
+            observed.set(observed.get() + 1);
+            Ok(())
+        });
+        assert_eq!(batch.session(), Some(SessionId(42)));
+        assert_eq!(batch.finish().await, Ok(()));
+        assert_eq!(shown.get(), 1);
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    async fn stalled_resident_panels_share_one_deadline(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+        cx.skip_drawing();
+        let mut batch = OpenBatch::default();
+        let executor = cx.executor();
+        let start = executor.now();
+        replace(cx, &mut batch, &panel_open(1), || panic!("no frame"));
+        executor.advance_clock(Duration::from_millis(100));
+        replace(cx, &mut batch, &panel_open(2), || panic!("no frame"));
+        let result = batch.finish().await;
+        assert_eq!(
+            result,
+            Err((DisplayId(1), "resident reveal timed out".into()))
+        );
+        assert_eq!(executor.now() - start, Duration::from_millis(750));
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui::test]

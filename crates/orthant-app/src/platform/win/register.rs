@@ -120,7 +120,9 @@ pub const RESIDENT_SHOW: Workaround = Workaround {
         gpui-pre-windows 0.3.16 events.rs:1283-1293 asks for a draw on show. A borrowed app \
         cannot be updated (app/async_context.rs:93). Vsync still invalidates cloaked windows \
         (platform.rs:488-515), which can request a frame without a signal (events.rs:1409-1418). \
-        Lift DWMWA_CLOAK in the deferred callback after draw and present (window.rs:2306-2308).",
+        Signal after draw and present (window.rs:2306-2308,3201-3206). Lift DWMWA_CLOAK \
+        only for the same root. Remove on failure or timeout before rollback \
+        (app.rs:3562-3566).",
 };
 
 /// All seven, in the order a panel logs them.

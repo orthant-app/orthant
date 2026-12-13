@@ -630,13 +630,18 @@ mod host {
             };
             let events = self.events.clone();
             let mut gpui_scale = 0.0f32;
+            let id = display.id;
             let shown = panel
                 .handle
                 .update(self.cx, |_, window, cx| {
                     let hwnd = panel::hwnd_of(window)?;
-                    window.replace_root(cx, |_, cx| {
-                        PanelView::new(open, notifier, events, cx)
-                            .on_first_present(move || panel::reveal(hwnd))
+                    window.replace_root(cx, |window, cx| {
+                        let presented = self.opens.reveal(open, window, cx, move |window| {
+                            panel::reveal(window)?;
+                            resident::log_reused(&mut Stdout, id);
+                            Ok(())
+                        });
+                        PanelView::new(open, notifier, events, cx).on_first_present(presented)
                     });
                     gpui_scale = window.scale_factor();
                     Some(hwnd)
@@ -653,7 +658,6 @@ mod host {
                     return Err(error);
                 }
             };
-            resident::log_reused(sink, display.id);
             panel::RESIDENT_SHOW.log(sink, display.id);
             panel_lines(
                 sink,

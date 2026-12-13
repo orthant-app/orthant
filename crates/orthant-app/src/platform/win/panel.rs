@@ -125,7 +125,7 @@ mod win32 {
     };
     use windows::core::BOOL;
 
-    fn cloak(hwnd: HWND, on: bool) -> bool {
+    fn cloak(hwnd: HWND, on: bool) -> windows::core::Result<()> {
         let value = BOOL::from(on);
         // SAFETY: a BOOL of this function's own, its size given, on a live HWND.
         unsafe {
@@ -136,14 +136,13 @@ mod win32 {
                 std::mem::size_of::<BOOL>() as u32,
             )
         }
-        .is_ok()
     }
 
     /// `resident-hide`: cloaked, so the frame it holds is never seen again,
     /// then hidden. False, with the panel left as it was, when DWM refused the
     /// cloak: a panel that would show its last session's frame is not kept.
     pub fn hide(hwnd: HWND) -> bool {
-        if !cloak(hwnd, true) {
+        if cloak(hwnd, true).is_err() {
             return false;
         }
         // SAFETY: the panel's own HWND, on this thread.
@@ -174,10 +173,12 @@ mod win32 {
 
     /// Lifts the cloak once GPUI has presented the panel's first frame since
     /// [`show`]. A panel hidden again before that stays cloaked.
-    pub fn reveal(hwnd: HWND) {
-        // SAFETY: a query on a handle that may be gone (false then).
-        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            cloak(hwnd, false);
+    pub fn reveal(window: &gpui::Window) -> Result<(), String> {
+        let hwnd = super::hwnd_of(window).ok_or("no HWND behind the resident panel")?;
+        // SAFETY: the current view's live window, on the owning thread.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return Err("resident panel hidden before reveal".into());
         }
+        cloak(hwnd, false).map_err(|error| format!("DWM refused resident reveal: {error}"))
     }
 }

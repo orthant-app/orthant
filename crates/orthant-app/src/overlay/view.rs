@@ -100,10 +100,8 @@ pub struct PanelView {
     /// Whether this panel's accessibility tree was being built at its last
     /// render, as GPUI says (`Window::is_a11y_active`): logged when it changes.
     a11y_active: bool,
-    /// Called once GPUI has presented this view's first frame, from the
-    /// deferred callback that stamps `submitted`. None but on a resident
-    /// panel shown again, whose cloak it lifts.
-    first_present: Option<Rc<dyn Fn()>>,
+    /// Signal the pending resident open after its fresh frame is submitted.
+    first_present: Option<async_channel::Sender<()>>,
     _observing: Subscription,
 }
 
@@ -142,10 +140,10 @@ impl PanelView {
         }
     }
 
-    /// Runs `f` once, when GPUI has presented this view's first frame.
-    #[cfg(target_os = "windows")]
-    pub fn on_first_present(mut self, f: impl Fn() + 'static) -> PanelView {
-        self.first_present = Some(Rc::new(f));
+    /// Signals once, when GPUI has presented this view's first frame.
+    #[cfg(any(target_os = "windows", test))]
+    pub fn on_first_present(mut self, signal: async_channel::Sender<()>) -> PanelView {
+        self.first_present = Some(signal);
         self
     }
 }
@@ -222,9 +220,9 @@ impl PanelView {
                     window.defer(cx, move |_, _| {
                         let ms = stamps.borrow_mut().on_flushed(timing::now_ns());
                         if ms.is_some()
-                            && let Some(f) = &first_present
+                            && let Some(signal) = &first_present
                         {
-                            f();
+                            let _ = signal.try_send(());
                         }
                         if let Some(ms) = ms
                             && timing_enabled()

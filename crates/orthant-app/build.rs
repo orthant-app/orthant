@@ -1,4 +1,4 @@
-//! Embeds the source commit for the `place: started` line. When git is not
+//! Embeds the source commit for the `started` line. When git is not
 //! available the field is omitted rather than guessed, unless
 //! `ORTHANT_SOURCE` names the commit a copy was made from: the
 //! VM's copy is not a git checkout, so the VM build passes the commit the sync

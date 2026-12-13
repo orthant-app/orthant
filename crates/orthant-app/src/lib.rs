@@ -30,7 +30,7 @@ pub fn start(cx: &mut App, flags: &Flags) -> bool {
     true
 }
 
-/// The `machine=` field of the `place: started` line, from the target OS.
+/// The `machine=` field of the `started` line, from the target OS.
 pub const MACHINE: &str = if cfg!(target_os = "windows") {
     "windows"
 } else if cfg!(target_os = "macos") {

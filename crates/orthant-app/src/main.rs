@@ -27,7 +27,7 @@ fn main() {
     timing::init();
     // Alone, and before `Flags::parse`, which refuses every flag it does not
     // know: asks macOS to prompt for the Accessibility grant, once, says
-    // whether it is held, and quits. It never logs `place: started`.
+    // whether it is held, and quits. It never logs `started`.
     #[cfg(target_os = "macos")]
     if std::env::args().skip(1).eq(["--request-accessibility"]) {
         let trusted = orthant_app::request_accessibility();
@@ -64,10 +64,10 @@ fn main() {
     if let Some(source) = SOURCE {
         fields.push(("source", source.to_string()));
     }
-    log::line("place: started", &fields);
+    log::line("started", &fields);
     log::line("a11y:", &[("announce", announce.name().into())]);
     // Without the grant every summon is refused `not-trusted`; this says so
-    // at the start (`run-mac.sh status` shows it).
+    // at the start (`tool/rust_run_mac.sh status` shows it).
     #[cfg(target_os = "macos")]
     log::line(
         "accessibility:",

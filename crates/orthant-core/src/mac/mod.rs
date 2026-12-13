@@ -1,0 +1,7 @@
+pub mod ax;
+pub mod monitors;
+pub mod windows;
+
+/// Identifies which placement owns a deferred accessibility restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Generation(pub u64);

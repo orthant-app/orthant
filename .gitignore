@@ -68,3 +68,6 @@ macos/Runner.xcworkspace/xcshareddata/swiftpm/
 # Ignored rather than left untracked: `git add <dir>` sweeps up what is lying
 # around, and this repo's identity rules make one accidental commit expensive.
 .playwright-cli/
+
+# Rust build output
+/target/

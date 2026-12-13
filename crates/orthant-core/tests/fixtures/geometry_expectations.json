@@ -1,0 +1,5325 @@
+{
+  "note": "Written by geometry_expectations_test.dart from Orthant's own functions; do not edit by hand.",
+  "gaps": [
+    0.0,
+    8.0,
+    64.0
+  ],
+  "placements": [
+    {
+      "name": "whole_grid",
+      "test": "test/grid_selection_test.dart: the whole grid is the whole visible frame",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ]
+    },
+    {
+      "name": "whole_grid",
+      "test": "test/grid_selection_test.dart: the whole grid is the whole visible frame",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1184.0,
+        584.0
+      ]
+    },
+    {
+      "name": "whole_grid",
+      "test": "test/grid_selection_test.dart: the whole grid is the whole visible frame",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1072.0,
+        472.0
+      ]
+    },
+    {
+      "name": "left_half",
+      "test": "test/grid_selection_test.dart: the left half is exactly half",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        600.0,
+        600.0
+      ]
+    },
+    {
+      "name": "left_half",
+      "test": "test/grid_selection_test.dart: the left half is exactly half",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        588.0,
+        584.0
+      ]
+    },
+    {
+      "name": "left_half",
+      "test": "test/grid_selection_test.dart: the left half is exactly half",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        504.0,
+        472.0
+      ]
+    },
+    {
+      "name": "left_two_thirds",
+      "test": "test/grid_selection_test.dart: the left two-thirds is exactly two-thirds",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        800.0,
+        600.0
+      ]
+    },
+    {
+      "name": "left_two_thirds",
+      "test": "test/grid_selection_test.dart: the left two-thirds is exactly two-thirds",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        786.6666666666666,
+        584.0
+      ]
+    },
+    {
+      "name": "left_two_thirds",
+      "test": "test/grid_selection_test.dart: the left two-thirds is exactly two-thirds",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        693.3333333333333,
+        472.0
+      ]
+    },
+    {
+      "name": "second_display",
+      "test": "test/grid_selection_test.dart: a rect is offset by the display origin",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1440.0,
+        25.0,
+        600.0,
+        600.0
+      ]
+    },
+    {
+      "name": "second_display",
+      "test": "test/grid_selection_test.dart: a rect is offset by the display origin",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1448.0,
+        33.0,
+        588.0,
+        584.0
+      ]
+    },
+    {
+      "name": "second_display",
+      "test": "test/grid_selection_test.dart: a rect is offset by the display origin",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1504.0,
+        89.0,
+        504.0,
+        472.0
+      ]
+    },
+    {
+      "name": "scaled_150",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.5,
+      "rect": [
+        561.0,
+        -2160.0,
+        1920.0,
+        1044.0
+      ]
+    },
+    {
+      "name": "scaled_150",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.5,
+      "rect": [
+        573.0,
+        -2148.0,
+        1902.0,
+        1026.0
+      ]
+    },
+    {
+      "name": "scaled_150",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.5,
+      "rect": [
+        657.0,
+        -2064.0,
+        1776.0,
+        900.0
+      ]
+    },
+    {
+      "name": "scaled_100",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does (the unscaled comparison)",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        561.0,
+        -2160.0,
+        1920.0,
+        1044.0
+      ]
+    },
+    {
+      "name": "scaled_100",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does (the unscaled comparison)",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        569.0,
+        -2152.0,
+        1908.0,
+        1032.0
+      ]
+    },
+    {
+      "name": "scaled_100",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does (the unscaled comparison)",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        625.0,
+        -2096.0,
+        1824.0,
+        948.0
+      ]
+    },
+    {
+      "name": "one_cell_4x4",
+      "test": "test/grid_selection_test.dart: targetRect divides by the grid it is given",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        300.0,
+        150.0
+      ]
+    },
+    {
+      "name": "one_cell_4x4",
+      "test": "test/grid_selection_test.dart: targetRect divides by the grid it is given",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        290.0,
+        140.0
+      ]
+    },
+    {
+      "name": "one_cell_4x4",
+      "test": "test/grid_selection_test.dart: targetRect divides by the grid it is given",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        220.0,
+        70.0
+      ]
+    },
+    {
+      "name": "one_cell_8x8",
+      "test": "test/grid_selection_test.dart: targetRect divides by the grid it is given",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        150.0,
+        75.0
+      ]
+    },
+    {
+      "name": "one_cell_8x8",
+      "test": "test/grid_selection_test.dart: targetRect divides by the grid it is given",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        141.0,
+        66.0
+      ]
+    },
+    {
+      "name": "one_cell_8x8",
+      "test": "test/grid_selection_test.dart: targetRect divides by the grid it is given",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        31.11111111111111,
+        31.11111111111111,
+        115.0,
+        40.00000000000001
+      ]
+    },
+    {
+      "name": "full_2x2",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ]
+    },
+    {
+      "name": "full_2x2",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1184.0,
+        584.0
+      ]
+    },
+    {
+      "name": "full_2x2",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1072.0,
+        472.0
+      ]
+    },
+    {
+      "name": "full_4x4",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 3
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ]
+    },
+    {
+      "name": "full_4x4",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 3
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1184.0,
+        584.0
+      ]
+    },
+    {
+      "name": "full_4x4",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 3
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1072.0,
+        472.0
+      ]
+    },
+    {
+      "name": "full_6x6",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ]
+    },
+    {
+      "name": "full_6x6",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1184.0,
+        584.0
+      ]
+    },
+    {
+      "name": "full_6x6",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1072.0,
+        472.0
+      ]
+    },
+    {
+      "name": "full_8x8",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 7
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ]
+    },
+    {
+      "name": "full_8x8",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 7
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1184.0,
+        584.0
+      ]
+    },
+    {
+      "name": "full_8x8",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 7
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1072.0,
+        472.0
+      ]
+    },
+    {
+      "name": "full_12x12",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ]
+    },
+    {
+      "name": "full_12x12",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1184.0,
+        584.0
+      ]
+    },
+    {
+      "name": "full_12x12",
+      "test": "test/grid_selection_test.dart: a full selection is the whole display at every grid size",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1072.0,
+        472.0
+      ]
+    },
+    {
+      "name": "inset_column",
+      "test": "test/grid_selection_test.dart: gaps inset the outer edge and separate the cells",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        500.0,
+        1000.0
+      ]
+    },
+    {
+      "name": "inset_column",
+      "test": "test/grid_selection_test.dart: gaps inset the outer edge and separate the cells",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        488.0,
+        984.0
+      ]
+    },
+    {
+      "name": "inset_column",
+      "test": "test/grid_selection_test.dart: gaps inset the outer edge and separate the cells",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        404.0,
+        872.0
+      ]
+    },
+    {
+      "name": "full_with_gaps",
+      "test": "test/grid_selection_test.dart: a full selection with gaps is the display minus the edge inset",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ]
+    },
+    {
+      "name": "full_with_gaps",
+      "test": "test/grid_selection_test.dart: a full selection with gaps is the display minus the edge inset",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        984.0,
+        984.0
+      ]
+    },
+    {
+      "name": "full_with_gaps",
+      "test": "test/grid_selection_test.dart: a full selection with gaps is the display minus the edge inset",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        872.0,
+        872.0
+      ]
+    },
+    {
+      "name": "left_half_2x2",
+      "test": "test/geometry_test.dart: gridBlock with no gap: left half of a 2x2 grid",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        900.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        720.0,
+        900.0
+      ]
+    },
+    {
+      "name": "left_half_2x2",
+      "test": "test/geometry_test.dart: gridBlock with no gap: left half of a 2x2 grid",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        900.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        708.0,
+        884.0
+      ]
+    },
+    {
+      "name": "left_half_2x2",
+      "test": "test/geometry_test.dart: gridBlock with no gap: left half of a 2x2 grid",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        900.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        624.0,
+        772.0
+      ]
+    },
+    {
+      "name": "top_right_2x2",
+      "test": "test/geometry_test.dart: gridBlock with no gap: top-right quarter",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        900.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 1,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        720.0,
+        0.0,
+        720.0,
+        450.0
+      ]
+    },
+    {
+      "name": "top_right_2x2",
+      "test": "test/geometry_test.dart: gridBlock with no gap: top-right quarter",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        900.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 1,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        724.0,
+        8.0,
+        708.0,
+        438.0
+      ]
+    },
+    {
+      "name": "top_right_2x2",
+      "test": "test/geometry_test.dart: gridBlock with no gap: top-right quarter",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        900.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 1,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        752.0,
+        64.0,
+        624.0,
+        354.0
+      ]
+    },
+    {
+      "name": "top_left_1000",
+      "test": "test/geometry_test.dart: gridBlock with gap insets edges and gutters",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        500.0,
+        500.0
+      ]
+    },
+    {
+      "name": "top_left_1000",
+      "test": "test/geometry_test.dart: gridBlock with gap insets edges and gutters",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        488.0,
+        488.0
+      ]
+    },
+    {
+      "name": "top_left_1000",
+      "test": "test/geometry_test.dart: gridBlock with gap insets edges and gutters",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        404.0,
+        404.0
+      ]
+    },
+    {
+      "name": "top_right_1000",
+      "test": "test/geometry_test.dart: gridBlock with gap insets edges and gutters",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 1,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        500.0,
+        0.0,
+        500.0,
+        500.0
+      ]
+    },
+    {
+      "name": "top_right_1000",
+      "test": "test/geometry_test.dart: gridBlock with gap insets edges and gutters",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 1,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        504.0,
+        8.0,
+        488.0,
+        488.0
+      ]
+    },
+    {
+      "name": "top_right_1000",
+      "test": "test/geometry_test.dart: gridBlock with gap insets edges and gutters",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 1,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        532.0,
+        64.0,
+        404.0,
+        404.0
+      ]
+    },
+    {
+      "name": "maximize_1000",
+      "test": "test/geometry_test.dart: gridBlock spanning both columns (maximize) with gap = frame minus edge",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ]
+    },
+    {
+      "name": "maximize_1000",
+      "test": "test/geometry_test.dart: gridBlock spanning both columns (maximize) with gap = frame minus edge",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        984.0,
+        984.0
+      ]
+    },
+    {
+      "name": "maximize_1000",
+      "test": "test/geometry_test.dart: gridBlock spanning both columns (maximize) with gap = frame minus edge",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        872.0,
+        872.0
+      ]
+    },
+    {
+      "name": "thirds_3x1",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 3,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        960.0,
+        800.0
+      ]
+    },
+    {
+      "name": "thirds_3x1",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 3,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        946.6666666666666,
+        784.0
+      ]
+    },
+    {
+      "name": "thirds_3x1",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 3,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        853.3333333333334,
+        672.0
+      ]
+    },
+    {
+      "name": "thirds_6x6",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        960.0,
+        800.0
+      ]
+    },
+    {
+      "name": "thirds_6x6",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        946.6666666666666,
+        784.0
+      ]
+    },
+    {
+      "name": "thirds_6x6",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        853.3333333333334,
+        672.0
+      ]
+    },
+    {
+      "name": "thirds_12x12",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        960.0,
+        800.0
+      ]
+    },
+    {
+      "name": "thirds_12x12",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        946.6666666666666,
+        784.0
+      ]
+    },
+    {
+      "name": "thirds_12x12",
+      "test": "test/geometry_test.dart: placement does not depend on the grid a block is written on",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        853.3333333333333,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_1",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        120.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_1",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        111.33333333333333,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_1",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        50.666666666666664,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_1",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 1,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        120.0,
+        0.0,
+        1320.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_1",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 1,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        127.33333333333333,
+        8.0,
+        1304.6666666666665,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_1",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 1,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        178.66666666666666,
+        64.0,
+        1197.3333333333333,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_2",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        240.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_2",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        230.66666666666666,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_2",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 1,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        165.33333333333331,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_2",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 2,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        240.0,
+        0.0,
+        1200.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_2",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 2,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        246.66666666666666,
+        8.0,
+        1185.3333333333333,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_2",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 2,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        293.3333333333333,
+        64.0,
+        1082.6666666666665,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_3",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        360.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_3",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        350.0,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_3",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        280.0,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_3",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        360.0,
+        0.0,
+        1080.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_3",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        366.0,
+        8.0,
+        1066.0,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_3",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        408.0,
+        64.0,
+        968.0,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_4",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        480.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_4",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        469.3333333333333,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_4",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 3,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        394.66666666666663,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_4",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 4,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        480.0,
+        0.0,
+        960.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_4",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 4,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        485.3333333333333,
+        8.0,
+        946.6666666666666,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_4",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 4,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        522.6666666666666,
+        64.0,
+        853.3333333333333,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_6",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        720.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_6",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        708.0,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_6",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        624.0,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_6",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 6,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        720.0,
+        0.0,
+        720.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_6",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 6,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        724.0,
+        8.0,
+        708.0,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_6",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 6,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        752.0,
+        64.0,
+        624.0,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_8",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        960.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_8",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        946.6666666666666,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_8",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 7,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        853.3333333333333,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_8",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 8,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        960.0,
+        0.0,
+        480.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_8",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 8,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        962.6666666666666,
+        8.0,
+        469.3333333333333,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_8",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 8,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        981.3333333333333,
+        64.0,
+        394.66666666666663,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_left_11",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 10,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        1320.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_left_11",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 10,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        1304.6666666666665,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_left_11",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 10,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        64.0,
+        64.0,
+        1197.3333333333333,
+        672.0
+      ]
+    },
+    {
+      "name": "tile_right_11",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 11,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1320.0,
+        0.0,
+        120.0,
+        800.0
+      ]
+    },
+    {
+      "name": "tile_right_11",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 11,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1320.6666666666665,
+        8.0,
+        111.33333333333333,
+        784.0
+      ]
+    },
+    {
+      "name": "tile_right_11",
+      "test": "test/geometry_test.dart: windows that keep their gap tile exactly",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 11,
+        "c1": 11,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1325.3333333333333,
+        64.0,
+        50.666666666666664,
+        672.0
+      ]
+    },
+    {
+      "name": "tiny_one_cell",
+      "test": "test/geometry_test.dart: a frame too small for any gap falls back to none",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        200.0,
+        120.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        16.666666666666668,
+        10.0
+      ]
+    },
+    {
+      "name": "tiny_one_cell",
+      "test": "test/geometry_test.dart: a frame too small for any gap falls back to none",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        200.0,
+        120.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        16.666666666666668,
+        10.0
+      ]
+    },
+    {
+      "name": "tiny_one_cell",
+      "test": "test/geometry_test.dart: a frame too small for any gap falls back to none",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        200.0,
+        120.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        16.666666666666668,
+        10.0
+      ]
+    },
+    {
+      "name": "device_independent_gap",
+      "test": "test/display_scale_test.dart: the gap is device-independent: 16 at scale 1.5 is 24 pixels",
+      "via": "gridBlock",
+      "frame": [
+        1920.0,
+        0.0,
+        2880.0,
+        1560.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 0.0,
+      "scale": 1.5,
+      "rect": [
+        1920.0,
+        0.0,
+        1440.0,
+        1560.0
+      ]
+    },
+    {
+      "name": "device_independent_gap",
+      "test": "test/display_scale_test.dart: the gap is device-independent: 16 at scale 1.5 is 24 pixels",
+      "via": "gridBlock",
+      "frame": [
+        1920.0,
+        0.0,
+        2880.0,
+        1560.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 8.0,
+      "scale": 1.5,
+      "rect": [
+        1932.0,
+        12.0,
+        1422.0,
+        1536.0
+      ]
+    },
+    {
+      "name": "device_independent_gap",
+      "test": "test/display_scale_test.dart: the gap is device-independent: 16 at scale 1.5 is 24 pixels",
+      "via": "gridBlock",
+      "frame": [
+        1920.0,
+        0.0,
+        2880.0,
+        1560.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 1
+      },
+      "gap": 64.0,
+      "scale": 1.5,
+      "rect": [
+        2016.0,
+        96.0,
+        1296.0,
+        1368.0
+      ]
+    },
+    {
+      "name": "scaled_floor",
+      "test": "test/display_scale_test.dart: the size floor scales too, so a cell never drops under 40 points",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 10,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 2.0,
+      "rect": [
+        0.0,
+        0.0,
+        100.0,
+        1000.0
+      ]
+    },
+    {
+      "name": "scaled_floor",
+      "test": "test/display_scale_test.dart: the size floor scales too, so a cell never drops under 40 points",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 10,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 2.0,
+      "rect": [
+        16.0,
+        16.0,
+        82.4,
+        968.0
+      ]
+    },
+    {
+      "name": "scaled_floor",
+      "test": "test/display_scale_test.dart: the size floor scales too, so a cell never drops under 40 points",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 10,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 2.0,
+      "rect": [
+        18.181818181818183,
+        18.181818181818183,
+        80.0,
+        963.6363636363636
+      ]
+    },
+    {
+      "name": "laptop_12x2_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        25.0,
+        106.66666666666667,
+        387.5
+      ]
+    },
+    {
+      "name": "laptop_12x2_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        33.0,
+        98.0,
+        375.5
+      ]
+    },
+    {
+      "name": "laptop_12x2_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        61.53846153846154,
+        86.53846153846155,
+        40.0,
+        295.1923076923077
+      ]
+    },
+    {
+      "name": "portrait_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        0.0,
+        0.0,
+        66.66666666666667,
+        106.66666666666667
+      ]
+    },
+    {
+      "name": "portrait_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        8.0,
+        8.0,
+        58.0,
+        98.0
+      ]
+    },
+    {
+      "name": "portrait_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        24.615384615384617,
+        24.615384615384617,
+        39.99999999999999,
+        80.0
+      ]
+    },
+    {
+      "name": "portrait_two_columns",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 4,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        200.0,
+        0.0,
+        133.33333333333334,
+        640.0
+      ]
+    },
+    {
+      "name": "portrait_two_columns",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 4,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        206.0,
+        8.0,
+        124.0,
+        628.0
+      ]
+    },
+    {
+      "name": "portrait_two_columns",
+      "test": "width binds the gap clamp",
+      "via": "gridBlock",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 4,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        248.0,
+        64.0,
+        58.666666666666664,
+        544.0
+      ]
+    },
+    {
+      "name": "suite_drag_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        213.33333333333334,
+        154.16666666666666,
+        640.0,
+        258.3333333333333
+      ]
+    },
+    {
+      "name": "suite_drag_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        220.0,
+        160.83333333333331,
+        628.0,
+        247.66666666666666
+      ]
+    },
+    {
+      "name": "suite_drag_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        266.66666666666663,
+        207.5,
+        544.0,
+        173.0
+      ]
+    },
+    {
+      "name": "suite_hover_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        426.6666666666667,
+        412.5,
+        213.33333333333334,
+        129.16666666666666
+      ]
+    },
+    {
+      "name": "suite_hover_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        432.0,
+        416.5,
+        204.0,
+        119.83333333333333
+      ]
+    },
+    {
+      "name": "suite_hover_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        469.3333333333333,
+        444.5,
+        138.66666666666666,
+        54.5
+      ]
+    },
+    {
+      "name": "suite_tray_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        213.33333333333334,
+        154.16666666666666,
+        426.6666666666667,
+        258.3333333333333
+      ]
+    },
+    {
+      "name": "suite_tray_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        220.0,
+        160.83333333333331,
+        416.0,
+        247.66666666666666
+      ]
+    },
+    {
+      "name": "suite_tray_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        266.66666666666663,
+        207.5,
+        341.3333333333333,
+        173.0
+      ]
+    },
+    {
+      "name": "suite_bottom_right_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1066.6666666666667,
+        670.8333333333333,
+        213.33333333333334,
+        129.16666666666666
+      ]
+    },
+    {
+      "name": "suite_bottom_right_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1068.0,
+        672.1666666666666,
+        204.0,
+        119.83333333333333
+      ]
+    },
+    {
+      "name": "suite_bottom_right_laptop",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1077.3333333333333,
+        681.5,
+        138.66666666666666,
+        54.5
+      ]
+    },
+    {
+      "name": "suite_drag_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1640.0,
+        125.0,
+        600.0,
+        200.0
+      ]
+    },
+    {
+      "name": "suite_drag_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1646.6666666666667,
+        131.66666666666669,
+        588.0,
+        189.33333333333334
+      ]
+    },
+    {
+      "name": "suite_drag_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1693.3333333333333,
+        178.33333333333331,
+        504.0,
+        114.66666666666666
+      ]
+    },
+    {
+      "name": "suite_hover_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1840.0,
+        325.0,
+        200.0,
+        100.0
+      ]
+    },
+    {
+      "name": "suite_hover_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1845.3333333333333,
+        329.0,
+        190.66666666666666,
+        90.66666666666667
+      ]
+    },
+    {
+      "name": "suite_hover_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1874.2857142857142,
+        350.71428571428567,
+        140.0,
+        39.99999999999999
+      ]
+    },
+    {
+      "name": "suite_tray_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1640.0,
+        125.0,
+        400.0,
+        200.0
+      ]
+    },
+    {
+      "name": "suite_tray_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1646.6666666666667,
+        131.66666666666669,
+        389.3333333333333,
+        189.33333333333334
+      ]
+    },
+    {
+      "name": "suite_tray_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1693.3333333333333,
+        178.33333333333331,
+        314.66666666666663,
+        114.66666666666666
+      ]
+    },
+    {
+      "name": "suite_bottom_right_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        2440.0,
+        525.0,
+        200.0,
+        100.0
+      ]
+    },
+    {
+      "name": "suite_bottom_right_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        2441.333333333333,
+        526.3333333333334,
+        190.66666666666666,
+        90.66666666666667
+      ]
+    },
+    {
+      "name": "suite_bottom_right_second",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        1440.0,
+        25.0,
+        1200.0,
+        600.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        2448.5714285714284,
+        533.5714285714286,
+        140.0,
+        39.99999999999999
+      ]
+    },
+    {
+      "name": "suite_drag_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1201.0,
+        -1812.0,
+        1920.0,
+        696.0
+      ]
+    },
+    {
+      "name": "suite_drag_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1207.6666666666665,
+        -1805.3333333333333,
+        1908.0,
+        685.3333333333334
+      ]
+    },
+    {
+      "name": "suite_drag_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 3,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1254.3333333333335,
+        -1758.6666666666667,
+        1824.0,
+        610.6666666666666
+      ]
+    },
+    {
+      "name": "suite_hover_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1841.0,
+        -1116.0,
+        640.0,
+        348.0
+      ]
+    },
+    {
+      "name": "suite_hover_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1846.3333333333333,
+        -1112.0,
+        630.6666666666666,
+        338.6666666666667
+      ]
+    },
+    {
+      "name": "suite_hover_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 2,
+        "c1": 2,
+        "r0": 3,
+        "r1": 3
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1883.6666666666667,
+        -1084.0,
+        565.3333333333334,
+        273.3333333333333
+      ]
+    },
+    {
+      "name": "suite_tray_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        1201.0,
+        -1812.0,
+        1280.0,
+        696.0
+      ]
+    },
+    {
+      "name": "suite_tray_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        1207.6666666666665,
+        -1805.3333333333333,
+        1269.3333333333333,
+        685.3333333333334
+      ]
+    },
+    {
+      "name": "suite_tray_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 1,
+        "c1": 2,
+        "r0": 1,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        1254.3333333333335,
+        -1758.6666666666667,
+        1194.6666666666667,
+        610.6666666666666
+      ]
+    },
+    {
+      "name": "suite_bottom_right_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "rect": [
+        3761.0,
+        -420.0,
+        640.0,
+        348.0
+      ]
+    },
+    {
+      "name": "suite_bottom_right_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "rect": [
+        3762.333333333333,
+        -418.6666666666665,
+        630.6666666666666,
+        338.6666666666667
+      ]
+    },
+    {
+      "name": "suite_bottom_right_hidpi",
+      "test": "macOS placement below the top row",
+      "via": "targetRect",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 5,
+        "c1": 5,
+        "r0": 5,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "rect": [
+        3771.666666666667,
+        -409.3333333333335,
+        565.3333333333334,
+        273.3333333333333
+      ]
+    }
+  ],
+  "gaps_used": [
+    {
+      "name": "laptop_one_cell_2x2",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "laptop_one_cell_2x2",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "laptop_one_cell_2x2",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 2,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 64.0
+    },
+    {
+      "name": "laptop_one_cell_4x4",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "laptop_one_cell_4x4",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "laptop_one_cell_4x4",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 4,
+      "rows": 4,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 64.0
+    },
+    {
+      "name": "laptop_one_cell_6x6",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "laptop_one_cell_6x6",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "laptop_one_cell_6x6",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 64.0
+    },
+    {
+      "name": "laptop_one_cell_8x8",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "laptop_one_cell_8x8",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "laptop_one_cell_8x8",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 8,
+      "rows": 8,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 50.55555555555556
+    },
+    {
+      "name": "laptop_one_cell_12x12",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "laptop_one_cell_12x12",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "laptop_one_cell_12x12",
+      "test": "test/geometry_test.dart: a gap that fits is used exactly as given / an impossible gap is reduced, not rejected / the grid-wide clamp is the placement clamp at its worst case",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 22.692307692307693
+    },
+    {
+      "name": "left_half_12x12",
+      "test": "test/geometry_test.dart: a bigger block keeps more of the gap it asked for",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "left_half_12x12",
+      "test": "test/geometry_test.dart: a bigger block keeps more of the gap it asked for",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "left_half_12x12",
+      "test": "test/geometry_test.dart: a bigger block keeps more of the gap it asked for",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 5,
+        "r0": 0,
+        "r1": 11
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 64.0
+    },
+    {
+      "name": "one_cell_12x12",
+      "test": "test/geometry_test.dart: a bigger block keeps more of the gap it asked for",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "one_cell_12x12",
+      "test": "test/geometry_test.dart: a bigger block keeps more of the gap it asked for",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "one_cell_12x12",
+      "test": "test/geometry_test.dart: a bigger block keeps more of the gap it asked for",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1440.0,
+        800.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 24.615384615384617
+    },
+    {
+      "name": "tiny_one_cell",
+      "test": "test/geometry_test.dart: a frame too small for any gap falls back to none",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        200.0,
+        120.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "tiny_one_cell",
+      "test": "test/geometry_test.dart: a frame too small for any gap falls back to none",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        200.0,
+        120.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "tiny_one_cell",
+      "test": "test/geometry_test.dart: a frame too small for any gap falls back to none",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        200.0,
+        120.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "scaled_150",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does",
+      "via": "gapForPlacement",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 0.0,
+      "scale": 1.5,
+      "gap_used": 0.0
+    },
+    {
+      "name": "scaled_150",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does",
+      "via": "gapForPlacement",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 8.0,
+      "scale": 1.5,
+      "gap_used": 12.0
+    },
+    {
+      "name": "scaled_150",
+      "test": "test/grid_selection_test.dart: converts the gap with the display scale, exactly as gridBlock does",
+      "via": "gapForPlacement",
+      "frame": [
+        561.0,
+        -2160.0,
+        3840.0,
+        2088.0
+      ],
+      "cols": 6,
+      "rows": 6,
+      "block": {
+        "c0": 0,
+        "c1": 2,
+        "r0": 0,
+        "r1": 2
+      },
+      "gap": 64.0,
+      "scale": 1.5,
+      "gap_used": 96.0
+    },
+    {
+      "name": "scaled_floor",
+      "test": "test/display_scale_test.dart: the size floor scales too, so a cell never drops under 40 points",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 10,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 2.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "scaled_floor",
+      "test": "test/display_scale_test.dart: the size floor scales too, so a cell never drops under 40 points",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 10,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 2.0,
+      "gap_used": 16.0
+    },
+    {
+      "name": "scaled_floor",
+      "test": "test/display_scale_test.dart: the size floor scales too, so a cell never drops under 40 points",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        1000.0,
+        1000.0
+      ],
+      "cols": 10,
+      "rows": 1,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 2.0,
+      "gap_used": 18.181818181818183
+    },
+    {
+      "name": "laptop_12x2_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "laptop_12x2_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "laptop_12x2_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        25.0,
+        1280.0,
+        775.0
+      ],
+      "cols": 12,
+      "rows": 2,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 61.53846153846154
+    },
+    {
+      "name": "portrait_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "portrait_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "portrait_one_cell",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 0,
+        "c1": 0,
+        "r0": 0,
+        "r1": 0
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 24.615384615384617
+    },
+    {
+      "name": "portrait_two_columns",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 4,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 0.0,
+      "scale": 1.0,
+      "gap_used": 0.0
+    },
+    {
+      "name": "portrait_two_columns",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 4,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 8.0,
+      "scale": 1.0,
+      "gap_used": 8.0
+    },
+    {
+      "name": "portrait_two_columns",
+      "test": "width binds the gap clamp",
+      "via": "gapForPlacement",
+      "frame": [
+        0.0,
+        0.0,
+        800.0,
+        1280.0
+      ],
+      "cols": 12,
+      "rows": 12,
+      "block": {
+        "c0": 3,
+        "c1": 4,
+        "r0": 0,
+        "r1": 5
+      },
+      "gap": 64.0,
+      "scale": 1.0,
+      "gap_used": 64.0
+    }
+  ]
+}

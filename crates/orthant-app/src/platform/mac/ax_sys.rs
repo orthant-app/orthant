@@ -15,7 +15,9 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use orthant_core::geometry::WinRect;
-use orthant_core::mac::ax::{Ax, AxError, CANNOT_COMPLETE, FAILURE, flag_error, frame_reads};
+use orthant_core::mac::ax::{
+    Ax, AxError, CANNOT_COMPLETE, FAILURE, flag_error, flag_write_outcome, frame_reads,
+};
 use orthant_core::mac::eui::{AppIncarnation, AxOutcome, IncarnationCheck};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{NonNull, null};
@@ -328,7 +330,7 @@ fn bool_of(value: &Cf) -> Option<bool> {
     }
 }
 
-pub(super) fn set_bool(el: &Element, key: &CStr, value: bool) -> AxOutcome {
+fn set_bool(el: &Element, key: &CStr, value: bool) -> Result<(), AxError> {
     // SAFETY: immortal CFBoolean constants. The retain belongs to the Cf
     // passed to set, which drops it after the synchronous call.
     let flag = unsafe {
@@ -338,18 +340,7 @@ pub(super) fn set_bool(el: &Element, key: &CStr, value: bool) -> AxOutcome {
             kCFBooleanFalse
         }))
     };
-    match set(el, key, flag) {
-        Ok(()) => {
-            let event = if value {
-                "eui: restored"
-            } else {
-                "eui: disabled"
-            };
-            Stdout.line(event, &[("pid", el.pid.to_string())]);
-            AxOutcome::Ok
-        }
-        Err(error) => error.into(),
-    }
+    set(el, key, flag)
 }
 
 fn application(pid: i32) -> Element {
@@ -601,11 +592,18 @@ impl Ax for SysAx {
         app_incarnation(pid)
     }
 
-    fn set_flag(&mut self, el: &Element, name: &str, value: bool) -> AxOutcome {
-        match CString::new(name) {
-            Ok(key) => set_bool(el, &key, value),
-            Err(_) => AxOutcome::Unavailable,
-        }
+    fn set_flag_checked(&mut self, el: &Element, name: &str, value: bool) -> Option<AxOutcome> {
+        let Ok(key) = CString::new(name) else {
+            return Some(AxOutcome::Unavailable);
+        };
+        flag_write_outcome(
+            el.pid,
+            name,
+            value,
+            set_bool(el, &key, value),
+            || self.flag(el, name),
+            &mut Stdout,
+        )
     }
 
     fn beep(&mut self) {

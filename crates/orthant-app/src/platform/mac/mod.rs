@@ -716,7 +716,7 @@ fn schedule_restore(cx: &mut App, debt: DeferredEuiRestore) {
                     attempt,
                     probe,
                     ax_sys::check_incarnation,
-                    |el| ax_sys::set_bool(el, c"AXEnhancedUserInterface", true),
+                    |el| ax_sys::SysAx.set_flag(el, windows::ENHANCED_UI, true),
                     &mut log::Stdout,
                 )
             });
@@ -1094,6 +1094,57 @@ mod tests {
     }
 
     #[test]
+    fn deferred_eui_write_verifies_the_retained_app_before_settling() {
+        use orthant_core::mac::ax::fake::Call;
+        let mut ax = ChannelAx::with_window(APP.pid, "Editor", 10, WANT);
+        ax.flags
+            .insert((ChannelAx::APP, windows::ENHANCED_UI), Ok(Some(false)));
+        ax.flag_write_error = Some(Other(-25208));
+        let mut state = EuiRetryState::default();
+        let debt = DeferredEuiRestore {
+            incarnation: APP,
+            generation: state.defer(APP, ChannelAx::APP),
+        };
+        let mut lines = Vec::<String>::new();
+        // The first write misses and the second read times out. Even a
+        // responsive probe cannot vouch for either write.
+        for (attempt, failure) in [Some((0, Other(-25208))), Some((3, CannotComplete)), None]
+            .into_iter()
+            .enumerate()
+        {
+            ax.fail_at = failure;
+            ax.frontmost = match attempt {
+                0 => Some((902, "Other app".into())),
+                1 => None,
+                _ => Some((903, "Another app".into())),
+            };
+            let retry = state.complete(
+                debt,
+                attempt,
+                ProbeResult::Responsive,
+                |_| IncarnationCheck::Same,
+                |el| ax.set_flag(el, windows::ENHANCED_UI, true),
+                &mut lines,
+            );
+            assert_eq!(retry, attempt < 2);
+            assert_eq!(state.ledger.owns(APP, debt.generation), retry);
+            assert_eq!(state.handles.contains_key(&APP), retry);
+            assert_eq!(
+                ax.calls()[attempt * 2..],
+                [
+                    Call::SetFlag(ChannelAx::APP, windows::ENHANCED_UI.into(), true),
+                    Call::Flag(ChannelAx::APP, windows::ENHANCED_UI.into())
+                ]
+            );
+            if retry {
+                assert!(ax.lines.is_empty());
+            }
+        }
+        assert_eq!(ax.lines, ["[orthant] eui: restored pid=501"]);
+        assert_eq!(lines.len(), 3, "three retries without exhaustion");
+    }
+
+    #[test]
     fn only_a_confirmed_match_probes_and_a_timeout_retries() {
         use IncarnationCheck::*;
         let never = || panic!("an unidentified app was probed");
@@ -1191,12 +1242,17 @@ mod tests {
             }
         }
 
-        fn set_flag(&mut self, el: &TrackedHandle, name: &str, value: bool) -> AxOutcome {
+        fn set_flag_checked(
+            &mut self,
+            el: &TrackedHandle,
+            name: &str,
+            value: bool,
+        ) -> Option<AxOutcome> {
             assert!(Rc::ptr_eq(&el.0, &self.app));
             assert_eq!(name, windows::ENHANCED_UI);
             self.writes.push(value);
             self.enabled = value;
-            AxOutcome::Ok
+            Some(AxOutcome::Ok)
         }
 
         fn beep(&mut self) {

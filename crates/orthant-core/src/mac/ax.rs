@@ -7,7 +7,9 @@
 //! error is the only sign it has stopped answering (1.2.0's `boolAttribute`).
 
 use super::eui::{AppIncarnation, AxOutcome};
+use super::windows::ENHANCED_UI;
 use crate::geometry::WinRect;
+use crate::log::Sink;
 
 /// `kAXErrorCannotComplete`: messaging failed, usually an app not answering.
 pub const CANNOT_COMPLETE: i32 = -25204;
@@ -56,6 +58,38 @@ pub fn flag_error(code: i32) -> Result<Option<bool>, AxError> {
     }
 }
 
+/// Chrome can change Enhanced UI yet report kAXErrorNotImplemented.
+/// Only a fresh read of the same flag can confirm that write. None means
+/// we could not tell whether it changed, so a disable may need undoing.
+pub fn flag_write_outcome(
+    pid: i32,
+    name: &str,
+    value: bool,
+    result: Result<(), AxError>,
+    read: impl FnOnce() -> Result<Option<bool>, AxError>,
+    sink: &mut dyn Sink,
+) -> Option<AxOutcome> {
+    if name != ENHANCED_UI {
+        return Some(result.map_or_else(Into::into, |()| AxOutcome::Ok));
+    }
+    match result {
+        Ok(()) => {}
+        Err(AxError::Other(-25208)) => match read() {
+            Ok(Some(actual)) if actual == value => {}
+            Ok(Some(_)) => return Some(AxOutcome::Unavailable),
+            Ok(None) | Err(_) => return None,
+        },
+        Err(error) => return Some(error.into()),
+    }
+    let event = if value {
+        "eui: restored"
+    } else {
+        "eui: disabled"
+    };
+    sink.line(event, &[("pid", pid.to_string())]);
+    Some(AxOutcome::Ok)
+}
+
 /// A frame's two reads, `AXPosition` then `AXSize`, as one answer. An error
 /// that ends a capture or a placement at once wins wherever it came from,
 /// `CannotComplete` before `InvalidElement`, so a size read that timed out is
@@ -93,7 +127,14 @@ pub trait Ax {
     fn flag(&self, el: &Self::El, name: &str) -> Result<Option<bool>, AxError>;
     /// The pid and kernel start time, if the process can be identified.
     fn incarnation(&self, pid: i32) -> Option<AppIncarnation>;
-    fn set_flag(&mut self, el: &Self::El, name: &str, value: bool) -> AxOutcome;
+    /// Keep an inconclusive readback distinct when deciding whether to
+    /// restore after a failed disable.
+    fn set_flag_checked(&mut self, el: &Self::El, name: &str, value: bool) -> Option<AxOutcome>;
+    /// An unverified restore must stay retryable.
+    fn set_flag(&mut self, el: &Self::El, name: &str, value: bool) -> AxOutcome {
+        self.set_flag_checked(el, name, value)
+            .unwrap_or(AxOutcome::Unavailable)
+    }
     fn beep(&mut self);
     /// `AXPosition` then `AXSize`; stops after a `CannotComplete` position.
     fn frame(&self, el: &Self::El) -> Result<WinRect, AxError>;
@@ -156,6 +197,8 @@ pub mod fake {
     /// writes move a window's modelled frame unless scripted not to.
     pub struct FakeAx {
         pub trusted: Cell<bool>,
+        /// Owner of the captured app element, independent of later focus.
+        app_pid: i32,
         pub incarnation: Option<AppIncarnation>,
         /// A one-off frame returned by the first read (e.g. a scale change).
         pub first_frame: Option<WinRect>,
@@ -166,6 +209,9 @@ pub mod fake {
         pub roles: HashMap<u32, Result<String, AxError>>,
         /// By element and attribute; one not listed is absent (`Ok(None)`).
         pub flags: HashMap<(u32, &'static str), Result<Option<bool>, AxError>>,
+        /// The setter may report an error even after the value changed.
+        pub flag_write_error: Option<AxError>,
+        pub lines: Vec<String>,
         /// Each window's frame, as writes leave it.
         pub frames: RefCell<HashMap<u32, WinRect>>,
         /// Every frame read of this element answers this error.
@@ -197,6 +243,7 @@ pub mod fake {
         pub fn with_window(pid: i32, name: &str, window: u32, frame: WinRect) -> FakeAx {
             FakeAx {
                 trusted: Cell::new(true),
+                app_pid: pid,
                 incarnation: None,
                 first_frame: None,
                 frontmost: Some((pid, name.to_string())),
@@ -204,6 +251,8 @@ pub mod fake {
                 windows: Ok(vec![window]),
                 roles: HashMap::new(),
                 flags: HashMap::new(),
+                flag_write_error: None,
+                lines: Vec::new(),
                 frames: RefCell::new(HashMap::from([(window, frame)])),
                 unreadable: HashMap::new(),
                 dead: HashMap::new(),
@@ -313,11 +362,30 @@ pub mod fake {
             self.incarnation.filter(|app| app.pid == pid)
         }
 
-        fn set_flag(&mut self, el: &u32, name: &str, value: bool) -> AxOutcome {
-            match self.call(Call::SetFlag(*el, name.into(), value)) {
-                None => AxOutcome::Ok,
-                Some(error) => error.into(),
-            }
+        fn set_flag_checked(&mut self, el: &u32, name: &str, value: bool) -> Option<AxOutcome> {
+            let result = if let Some(error) = self.call(Call::SetFlag(*el, name.into(), value)) {
+                Err(error)
+            } else {
+                if let Some((_, flag)) = self
+                    .flags
+                    .iter_mut()
+                    .find(|((e, n), _)| e == el && *n == name)
+                {
+                    *flag = Ok(Some(value));
+                }
+                self.flag_write_error.map_or(Ok(()), Err)
+            };
+            let mut lines = Vec::new();
+            let outcome = flag_write_outcome(
+                self.app_pid,
+                name,
+                value,
+                result,
+                || self.flag(el, name),
+                &mut lines,
+            );
+            self.lines.extend(lines);
+            outcome
         }
 
         fn beep(&mut self) {
@@ -371,6 +439,26 @@ pub mod fake {
 mod tests {
     use super::*;
     use AxError::{CannotComplete, InvalidElement, Other};
+
+    #[test]
+    fn ordinary_flag_writes_keep_their_outcome_without_a_readback() {
+        use AxOutcome::{Gone, Unavailable};
+        let never = || panic!("unexpected read");
+        for (name, value, result, expected, event) in [
+            (ENHANCED_UI, false, Ok(()), AxOutcome::Ok, Some("disabled")),
+            (ENHANCED_UI, true, Ok(()), AxOutcome::Ok, Some("restored")),
+            (ENHANCED_UI, true, Err(InvalidElement), Gone, None),
+            (ENHANCED_UI, true, Err(Other(FAILURE)), Unavailable, None),
+            (ENHANCED_UI, false, Err(CannotComplete), Unavailable, None),
+            ("AXFullScreen", false, Err(Other(-25208)), Gone, None),
+        ] {
+            let mut lines = Vec::<String>::new();
+            let outcome = flag_write_outcome(42, name, value, result, never, &mut lines);
+            assert_eq!(outcome, Some(expected));
+            let expected = event.map(|event| format!("[orthant] eui: {event} pid=42"));
+            assert_eq!(lines, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn a_frame_read_never_hides_an_error_that_ends_a_placement() {

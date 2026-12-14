@@ -188,10 +188,13 @@ pub fn apply_frame<A: Ax, S: EuiDebtStore<A::El>>(
         }
         EuiPlan::PlaceOnly => false,
         EuiPlan::RestoreAfter => true,
-        EuiPlan::DisableThenRestore => match ax.set_flag(&target.app, ENHANCED_UI, false) {
-            AxOutcome::Ok => true,
-            AxOutcome::Gone => false,
-            AxOutcome::Unavailable => return (fail(PlaceFailure::EuiDisableFailed), None),
+        EuiPlan::DisableThenRestore => match ax.set_flag_checked(&target.app, ENHANCED_UI, false) {
+            Some(AxOutcome::Ok) => true,
+            Some(AxOutcome::Gone) => false,
+            Some(AxOutcome::Unavailable) => return (fail(PlaceFailure::EuiDisableFailed), None),
+            // It was on before the write. If verification failed, it may
+            // now be off. Defer without messaging a possibly hung app again.
+            None => return (fail(PlaceFailure::EuiDisableFailed), defer()),
         },
     };
 
@@ -972,6 +975,102 @@ mod tests {
             assert_eq!(place(&mut ax), failed(PlaceFailure::EuiDisableFailed, None));
             assert_eq!(ax.calls(), calls_of(&[&preflight(), &[eui(false)]]));
         }
+    }
+
+    #[test]
+    fn not_implemented_eui_writes_are_verified_around_the_frame_change() {
+        let mut ax = enhanced();
+        ax.flag_write_error = Some(Other(-25208));
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
+        assert_eq!(ax.flags[&(APP, ENHANCED_UI)], Ok(Some(true)));
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[
+                &preflight(),
+                &[eui(false), flag(APP, ENHANCED_UI)],
+                &pass(),
+                &[
+                    Call::Frame(WIN),
+                    eui(true),
+                    flag(APP, ENHANCED_UI),
+                    Call::Frame(WIN)
+                ]
+            ])
+        );
+        assert_eq!(
+            ax.lines,
+            [
+                "[orthant] eui: disabled pid=4242",
+                "[orthant] eui: restored pid=4242"
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_eui_verification_stops_and_defers_the_possible_restore() {
+        for error in [
+            CannotComplete,
+            InvalidElement,
+            Other(FAILURE),
+            Other(NO_VALUE),
+        ] {
+            for (at, reason) in [
+                (3, PlaceFailure::EuiDisableFailed),
+                (10, PlaceFailure::EuiRestoreDeferred),
+            ] {
+                let mut ax = enhanced();
+                ax.flag_write_error = Some(Other(-25208));
+                ax.fail_at = Some((at, error));
+                let mut ledger = EuiRestoreLedger::default();
+                let (outcome, deferred) = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+                assert_eq!(outcome, failed(reason, None), "{at} {error:?}");
+                let debt = deferred.expect("write may have taken effect");
+                assert!(ledger.owns(PROCESS, debt.generation));
+                assert_eq!(ax.calls().len(), at + 1);
+                assert_eq!(ax.calls()[at], flag(APP, ENHANCED_UI));
+                if at == 3 {
+                    assert!(ax.lines.is_empty());
+                    assert_eq!(ax.writes(), [eui(false)]);
+                } else {
+                    assert_eq!(ax.lines, ["[orthant] eui: disabled pid=4242"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unverified_eui_disable_stops_placement_when_the_flag_is_still_on() {
+        let mut ax = enhanced();
+        ax.fail_at = Some((2, Other(-25208)));
+        assert_eq!(place(&mut ax), failed(PlaceFailure::EuiDisableFailed, None));
+        assert!(ax.lines.is_empty());
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[&preflight(), &[eui(false), flag(APP, ENHANCED_UI)]])
+        );
+    }
+
+    #[test]
+    fn unverified_eui_restore_renews_the_debt_when_the_flag_is_still_off() {
+        let mut ax = fake();
+        ax.flags.insert((APP, ENHANCED_UI), Ok(Some(false)));
+        ax.fail_at = Some((7, Other(-25208)));
+        let mut ledger = EuiRestoreLedger::default();
+        let old = ledger.owe(PROCESS);
+        let (outcome, deferred) = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+        assert_eq!(outcome, failed(PlaceFailure::EuiRestoreDeferred, None));
+        assert!(ax.lines.is_empty());
+        let debt = deferred.expect("restore did not land");
+        assert!(!ledger.owns(PROCESS, old));
+        assert!(ledger.owns(PROCESS, debt.generation));
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[
+                &preflight(),
+                &pass(),
+                &[Call::Frame(WIN), eui(true), flag(APP, ENHANCED_UI)]
+            ])
+        );
     }
 
     #[test]

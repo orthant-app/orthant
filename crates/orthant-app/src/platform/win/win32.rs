@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect, MonitorFromWindow};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -28,13 +29,19 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    IsWindow, IsWindowVisible, IsZoomed, MB_OK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 use windows::core::PWSTR;
 
 /// The desktop and the placer, as Win32 reports them.
 pub struct SysWin32;
+
+/// Queue the default system alert sound. True if Windows accepted it.
+pub(super) fn beep() -> bool {
+    // SAFETY: MB_OK is a documented sound type and no handles or pointers are passed.
+    unsafe { MessageBeep(MB_OK) }.is_ok()
+}
 
 fn hwnd_of(hwnd: WindowId) -> HWND {
     HWND(hwnd.0 as *mut c_void)

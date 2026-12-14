@@ -91,6 +91,11 @@ unsafe extern "C" {
     ) -> CFTypeRef;
 }
 
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    fn NSBeep();
+}
+
 /// What a read saw in place of a value: the call's `AXError` code, or a
 /// condition met on this side that AX never saw, kept apart for the log.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -340,6 +345,12 @@ fn frame_with(
         // A value missing, or not a point and a size.
         _ => Err(AxError::Other(FAILURE)),
     }
+}
+
+/// Play the system alert sound.
+pub(super) fn beep() {
+    // SAFETY: NSBeep takes no arguments and needs no caller-owned state.
+    unsafe { NSBeep() };
 }
 
 /// `AXIsProcessTrusted`: this process's own grant, read now; prompts nothing.

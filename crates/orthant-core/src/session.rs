@@ -67,8 +67,7 @@ pub enum DismissReason {
     /// A press on a panel outside its card: Orthant's `hide` message
     /// (`_onPointerDown` calls `onCancel`).
     Hide,
-    /// A commit this app does not place: one on a display other than the
-    /// captured window's.
+    /// The selected placement is unsupported.
     Unsupported,
 }
 
@@ -845,13 +844,14 @@ mod tests {
     }
 
     #[test]
-    fn dismiss_reasons_are_spelt_as_the_log_says() {
+    fn dismiss_reasons_cover_every_variant_exhaustively() {
         let all = [
             (DismissReason::Esc, "esc"),
             (DismissReason::ClickAway, "click-away"),
             (DismissReason::Committed, "commit"),
             (DismissReason::DisplaysChanged, "displays"),
             (DismissReason::Hide, "hide"),
+            (DismissReason::Unsupported, "unsupported"),
         ];
         for (r, s) in all {
             assert_eq!(r.label(), s);

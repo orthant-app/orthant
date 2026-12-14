@@ -7,7 +7,7 @@ use crate::log::{Sink, format_rect};
 use crate::platform::{self, Direction, HotkeyId, Hotkeys, NativeEvent, OverlayKey};
 use crate::selection::GridDirection;
 pub use crate::session::{Commit, DismissReason, DisplayId, PressOutcome, Session, SessionId};
-use crate::target::{CaptureRefusal, Captured, PlaceOutcome, WindowControl};
+use crate::target::{CaptureRefusal, Captured, PlaceOutcome, PlaceRefusal, WindowControl};
 use crate::timing::Press;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -234,9 +234,6 @@ struct Live<P, T> {
     /// The captured window, until a commit hands it to the host. Any other
     /// ending lets it go.
     target: Option<T>,
-    /// The display the window was on at capture: a commit on another is
-    /// refused.
-    display: DisplayId,
 }
 
 /// A placement handed to the host and not yet answered.
@@ -353,6 +350,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         let displays = host.displays();
         if displays.is_empty() {
             sink.line("summon: outcome=no-displays", &[]);
+            host.beep();
             return Summon::NoDisplays;
         }
         // The window in front, captured once, before anything is grabbed or
@@ -365,6 +363,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
                 let reason = refusal.label().to_string();
                 sink.line("capture: outcome=refused", &[("reason", reason.clone())]);
                 sink.line("summon: outcome=refused-capture", &[("reason", reason)]);
+                host.beep();
                 return Summon::NoTarget(refusal);
             }
         };
@@ -384,7 +383,6 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             target,
             app_name,
             pid,
-            display: window_display,
             ..
         } = captured;
         // The session keys are grabbed before anything is on screen, so a
@@ -394,6 +392,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             self.hotkeys.release_overlay_keys();
             sink.line("overlay keys refused", &[]);
             clear(id, "keys-refused", target, sink);
+            host.beep();
             return Summon::Refused;
         }
         let pointer = host.pointer_display();
@@ -441,7 +440,6 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             opening: Some((pid, app_name)),
             rect_offset: config.rect_offset,
             target: Some(target),
-            display: window_display,
         });
         if result.is_ok() && host.opens_async() {
             return Summon::Opening { id };
@@ -480,6 +478,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             if let Some(target) = live.target {
                 clear(id, "panel-failed", target, sink);
             }
+            host.beep();
             return Some(Summon::Failed);
         }
         host.watch_clicks(Some(pid));
@@ -534,10 +533,9 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
     }
 
     /// A selection to place, by a release, the place key or the accessible
-    /// Place. On the captured window's display, the window is taken from the
-    /// session, the session ends, and only then is the host asked to place
-    /// it, at the selection's rect moved by the configured offset. On any
-    /// other display nothing is placed.
+    /// Place. The session ends before the host places the captured window
+    /// at the selection's rect on the chosen display, plus the configured
+    /// offset.
     fn commit<X>(&mut self, host: &mut X, commit: Commit, sink: &mut dyn Sink)
     where
         X: PanelHost<Panel = P> + WindowControl<Target = T>,
@@ -547,14 +545,6 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         };
         let (id, rect_offset) = (live.id, live.rect_offset);
         let want = offset_rect(commit.rect, rect_offset);
-        if commit.display != live.display {
-            sink.line(
-                "place:",
-                &place_fields("refused", id, want, None, Some("other-display")),
-            );
-            self.dismiss(host, DismissReason::Unsupported, sink);
-            return;
-        }
         // "Placing", as `_notePlacing` says it before the commit is sent, on
         // every commit whatever made it.
         self.speak(AnnounceKind::Placing, a11y::PLACING.into(), host, sink);
@@ -576,7 +566,13 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
 
     /// The host's answer to a placement: logged, and the next summon is free.
     /// An answer for any other session is stray.
-    fn placed(&mut self, session: SessionId, outcome: PlaceOutcome, sink: &mut dyn Sink) {
+    fn placed<X: PanelHost<Panel = P>>(
+        &mut self,
+        session: SessionId,
+        outcome: PlaceOutcome,
+        host: &mut X,
+        sink: &mut dyn Sink,
+    ) {
         let Some(pending) = self.pending.filter(|p| p.id == session) else {
             sink.line("place: stray", &[("id", session.to_string())]);
             return;
@@ -584,8 +580,16 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         self.pending = None;
         let (name, landed, why) = match outcome {
             PlaceOutcome::Placed { landed } => ("placed", Some(landed), None),
-            PlaceOutcome::Refused(reason) => ("refused", None, Some(reason.label())),
-            PlaceOutcome::Failed { reason, landed } => ("failed", landed, Some(reason.label())),
+            // The placer beeps for fullscreen and elevated refusals.
+            PlaceOutcome::Refused(
+                reason @ (PlaceRefusal::Fullscreen
+                | PlaceRefusal::Elevated
+                | PlaceRefusal::Unsupported(_)),
+            ) => ("refused", None, Some(reason.label())),
+            PlaceOutcome::Failed { reason, landed } => {
+                host.beep();
+                ("failed", landed, Some(reason.label()))
+            }
         };
         sink.line(
             "place:",
@@ -651,7 +655,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
                     }
                 }
             }
-            NativeEvent::Placed { session, outcome } => self.placed(session, outcome, sink),
+            NativeEvent::Placed { session, outcome } => self.placed(session, outcome, host, sink),
         }
     }
 
@@ -853,7 +857,8 @@ mod tests {
     use crate::log;
     use crate::platform::{DisplayInfo, Rect, RegisterError};
     use crate::selection::CellBlock;
-    use crate::target::{PlaceFailure, PlaceRefusal};
+    use crate::target::PlaceFailure;
+    use std::cell::Cell;
     use std::collections::{BTreeSet, VecDeque};
     use std::time::Instant;
 
@@ -926,11 +931,23 @@ mod tests {
         }
     }
 
+    struct TrackedTarget {
+        id: u32,
+        dropped: Rc<Cell<usize>>,
+    }
+
+    impl Drop for TrackedTarget {
+        fn drop(&mut self) {
+            self.dropped.set(self.dropped.get() + 1);
+        }
+    }
+
     /// Counts what would have opened, with no window at all.
     #[derive(Default)]
     struct FakeHost {
-        /// When each panel opened.
         beeps: usize,
+        captures: usize,
+        target_drops: Rc<Cell<usize>>,
         opens_async: bool,
         displays: Vec<DisplayInfo>,
         pointer: Option<u32>,
@@ -1008,24 +1025,31 @@ mod tests {
     }
 
     impl WindowControl for FakeHost {
-        type Target = u32;
-        fn capture(&mut self, displays: &[DisplayInfo]) -> Result<Captured<u32>, CaptureRefusal> {
+        type Target = TrackedTarget;
+        fn capture(
+            &mut self,
+            displays: &[DisplayInfo],
+        ) -> Result<Captured<TrackedTarget>, CaptureRefusal> {
             self.order.borrow_mut().push(Op::Capture);
             if let Some(refusal) = self.refuse_capture {
                 return Err(refusal);
             }
+            self.captures += 1;
             Ok(Captured {
-                target: self.targets.pop_front().unwrap_or(FAKE_TARGET),
+                target: TrackedTarget {
+                    id: self.targets.pop_front().unwrap_or(FAKE_TARGET),
+                    dropped: self.target_drops.clone(),
+                },
                 app_name: self.app.to_string(),
                 pid: self.pid,
                 frame: FAKE_FRAME,
                 display: self.window_display.map(DisplayId).unwrap_or(displays[0].id),
             })
         }
-        fn place(&mut self, session: SessionId, target: u32, rect: WinRect) {
+        fn place(&mut self, session: SessionId, target: TrackedTarget, rect: WinRect) {
             self.order
                 .borrow_mut()
-                .push(Op::Place(session, target, rect));
+                .push(Op::Place(session, target.id, rect));
         }
     }
 
@@ -1108,7 +1132,7 @@ mod tests {
         }
     }
 
-    fn controller(refuse: &[&'static str]) -> Controller<FakeHotkeys, u32, u32> {
+    fn controller(refuse: &[&'static str]) -> Controller<FakeHotkeys, u32, TrackedTarget> {
         Controller::new(FakeHotkeys {
             refuse: refuse.to_vec(),
             grabbed: BTreeSet::new(),
@@ -1119,7 +1143,10 @@ mod tests {
 
     /// A controller with `config` and a host over `n` displays that share one
     /// sequence of what was done.
-    fn recorded(n: u32, config: ControllerConfig) -> (Controller<FakeHotkeys, u32, u32>, FakeHost) {
+    fn recorded(
+        n: u32,
+        config: ControllerConfig,
+    ) -> (Controller<FakeHotkeys, u32, TrackedTarget>, FakeHost) {
         refusing(n, &[], config)
     }
 
@@ -1128,7 +1155,7 @@ mod tests {
         n: u32,
         refuse: &[&'static str],
         config: ControllerConfig,
-    ) -> (Controller<FakeHotkeys, u32, u32>, FakeHost) {
+    ) -> (Controller<FakeHotkeys, u32, TrackedTarget>, FakeHost) {
         let seq: Rc<RefCell<Vec<&'static str>>> = Rc::default();
         let order: Rc<RefCell<Vec<Op>>> = Rc::default();
         let keys = FakeHotkeys {
@@ -1186,6 +1213,8 @@ mod tests {
         );
         assert!(!host.watching, "nothing to dismiss, so nothing watched");
         assert_eq!(ctl.live_session(), None);
+        assert_eq!((host.captures, host.target_drops.get()), (1, 1));
+        assert_eq!(host.beeps, 1);
     }
 
     /// Refuse our own window before grabbing keys or opening any panels.
@@ -1386,6 +1415,11 @@ mod tests {
                 "[orthant] summon: outcome=shown id=2 panels=1",
             ]
         );
+        assert_eq!(host.beeps, 0);
+        assert_eq!((host.captures, host.target_drops.get()), (2, 1));
+        assert!(ctl.dismiss(&mut host, DismissReason::Esc, &mut lines));
+        assert_eq!((host.captures, host.target_drops.get()), (2, 2));
+        assert_eq!(host.beeps, 0);
     }
 
     #[test]
@@ -2152,7 +2186,13 @@ mod tests {
     }
 
     /// A summoned controller over two displays, the pointer on display 1.
-    fn summoned(path: AnnouncePath) -> (Controller<FakeHotkeys, u32, u32>, FakeHost, Vec<String>) {
+    fn summoned(
+        path: AnnouncePath,
+    ) -> (
+        Controller<FakeHotkeys, u32, TrackedTarget>,
+        FakeHost,
+        Vec<String>,
+    ) {
         let (ctl, mut host) = recorded(2, ControllerConfig::default());
         let mut ctl = ctl.with_announce(path);
         host.pointer = Some(1);
@@ -2511,6 +2551,8 @@ mod tests {
         let mut lines = Vec::new();
         let id = SessionId(1);
         let result = ctl.summon_now(&mut host, P0, &mut lines);
+        assert_eq!(host.beeps, 0);
+        assert_eq!((host.captures, host.target_drops.get()), (1, 0));
         assert!(host.announced.is_empty());
         assert!(!lines.iter().any(|l| l.contains("outcome=shown")));
         assert_eq!(result, Summon::Opening { id });
@@ -2521,6 +2563,16 @@ mod tests {
         assert!(host.watching);
         assert_eq!(host.announced.len(), 1);
         assert_eq!(ctl.finish_open(id, Ok(()), &mut host, &mut lines), None);
+        assert_eq!(
+            ctl.finish_open(
+                id,
+                Err((DisplayId(1), "late".into())),
+                &mut host,
+                &mut lines
+            ),
+            None
+        );
+        assert_eq!(host.beeps, 0);
         assert_eq!(host.announced.len(), 1);
         assert_eq!(
             lines.iter().filter(|l| l.contains("outcome=shown")).count(),
@@ -2535,6 +2587,8 @@ mod tests {
         let mut lines = Vec::new();
         let id = SessionId(1);
         ctl.summon_now(&mut host, P0, &mut lines);
+        assert_eq!((host.captures, host.target_drops.get()), (1, 0));
+        assert_eq!(host.beeps, 0);
         let failed = || Err((DisplayId(2), "scripted".to_string()));
         assert_eq!(
             ctl.finish_open(id, failed(), &mut host, &mut lines),
@@ -2545,18 +2599,30 @@ mod tests {
         assert_eq!(ctl.live_session(), None);
         assert!(lines.iter().any(|l| l.contains("by=panel-failed")));
         assert!(!lines.iter().any(|l| l.contains("outcome=shown")));
+        assert_eq!((host.captures, host.target_drops.get()), (1, 1));
+        assert_eq!(host.beeps, 1);
+        assert_eq!(ctl.finish_open(id, failed(), &mut host, &mut lines), None);
+        assert_eq!(host.beeps, 1);
         assert_eq!(
             ctl.summon_now(&mut host, P0, &mut lines),
             Summon::Opening { id: SessionId(2) }
         );
         assert_eq!(ctl.finish_open(id, failed(), &mut host, &mut lines), None);
         assert_eq!(ctl.finish_open(id, Ok(()), &mut host, &mut lines), None);
+        assert_eq!(host.beeps, 1);
         assert_eq!(host.open_now, 2);
+        assert_eq!((host.captures, host.target_drops.get()), (2, 1));
         assert!(ctl.dismiss(&mut host, DismissReason::Esc, &mut lines));
         assert_eq!(
             ctl.finish_open(SessionId(2), Ok(()), &mut host, &mut lines),
             None
         );
+        assert_eq!(
+            ctl.finish_open(SessionId(2), failed(), &mut host, &mut lines),
+            None
+        );
+        assert_eq!(host.beeps, 1);
+        assert_eq!((host.captures, host.target_drops.get()), (2, 2));
         assert_eq!(host.open_now, 0);
         assert!(ctl.hotkeys().grabbed.is_empty());
         assert!(host.announced.is_empty());
@@ -2895,6 +2961,8 @@ mod tests {
             );
             assert_eq!(ctl.live_session(), None, "{label}");
             assert!(ctl.take_events().is_empty(), "{label}");
+            assert_eq!((host.captures, host.target_drops.get()), (0, 0), "{label}");
+            assert_eq!(host.beeps, 1, "{label}");
             // No session was begun: the next summon that captures is the first.
             host.refuse_capture = None;
             assert_eq!(
@@ -2908,17 +2976,19 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_or_failed_summon_leaves_nothing_captured() {
+    fn summon_refusals_beep_once_and_drop_the_target() {
         // Review Focus 1: every failed summon ends with nothing captured, so a
         // commit for it places nothing, and the next session places what it
         // captured itself, never what a failed summon had.
         #[derive(Debug)]
         enum Fail {
+            NoDisplays,
             Capture,
             Keys,
             Panel,
         }
-        for fail in [Fail::Capture, Fail::Keys, Fail::Panel] {
+        let mut beeps = Vec::new();
+        for fail in [Fail::NoDisplays, Fail::Capture, Fail::Keys, Fail::Panel] {
             let refuse: &[&'static str] = if matches!(fail, Fail::Keys) {
                 &["esc"]
             } else {
@@ -2927,6 +2997,7 @@ mod tests {
             let (mut ctl, mut host) = refusing(2, refuse, ControllerConfig::default());
             host.targets = VecDeque::from([10, 20]);
             let want = match fail {
+                Fail::NoDisplays => Summon::NoDisplays,
                 Fail::Capture => {
                     host.refuse_capture = Some(CaptureRefusal::NoWindow);
                     Summon::NoTarget(CaptureRefusal::NoWindow)
@@ -2938,16 +3009,32 @@ mod tests {
                 }
             };
             let mut lines: Vec<String> = Vec::new();
+            let displays =
+                matches!(fail, Fail::NoDisplays).then(|| std::mem::take(&mut host.displays));
             assert_eq!(
                 ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines),
                 want,
                 "{fail:?}: {lines:?}"
             );
+            if let Some(displays) = displays {
+                assert!(
+                    host.order.borrow().is_empty(),
+                    "no capture without displays"
+                );
+                host.displays = displays;
+            }
+            beeps.push(host.beeps);
             let said: &[&str] = match fail {
-                Fail::Capture => &[],
+                Fail::NoDisplays | Fail::Capture => &[],
                 Fail::Keys => &["[orthant] target: cleared id=1 by=keys-refused"],
                 Fail::Panel => &["[orthant] target: cleared id=1 by=panel-failed"],
             };
+            let captured = usize::from(matches!(fail, Fail::Keys | Fail::Panel));
+            assert_eq!(
+                (host.captures, host.target_drops.get()),
+                (captured, captured),
+                "{fail:?}"
+            );
             assert_eq!(cleared(&lines), said, "{fail:?}");
             assert_eq!(ctl.live_session(), None, "{fail:?}");
             assert!(ctl.hotkeys().grabbed.is_empty(), "{fail:?}");
@@ -2971,7 +3058,7 @@ mod tests {
             };
             ctl.on_event(arrow(Direction::Right, false), &mut host, &mut lines);
             ctl.on_event(key(OverlayKey::Commit), &mut host, &mut lines);
-            let next = if matches!(fail, Fail::Capture) {
+            let next = if matches!(fail, Fail::NoDisplays | Fail::Capture) {
                 10
             } else {
                 20
@@ -2981,7 +3068,12 @@ mod tests {
                 [Op::Place(id, next, commit_on(1).rect)],
                 "{fail:?}"
             );
+            assert_eq!(
+                (host.captures, host.target_drops.get()),
+                (captured + 1, captured + 1)
+            );
         }
+        assert_eq!(beeps, [1, 1, 1, 1], "no displays, capture, keys, panel");
     }
 
     #[test]
@@ -3087,6 +3179,8 @@ mod tests {
             ctl.on_event(arrow(Direction::Right, false), &mut host, &mut lines);
             ctl.on_event(ending, &mut host, &mut lines);
             assert_eq!(ctl.live_session(), None, "{by}: {lines:?}");
+            assert_eq!((host.captures, host.target_drops.get()), (1, 1), "{by}");
+            assert_eq!(host.beeps, 0, "{by}");
             assert_eq!(
                 cleared(&lines),
                 [&format!("[orthant] target: cleared id=1 by={by}")],
@@ -3153,55 +3247,112 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_on_another_display_is_refused_and_ends_the_session() {
-        // The window is on display 1; the grid starts active on display 2,
-        // under the pointer. A commit there, by a release or by the place
-        // key, places nothing.
+    fn a_commit_on_another_display_places_onto_that_displays_work_area() {
+        // Capture on display 1, then use display 2's grid over a smaller,
+        // inset work area with a negative origin and a different scale.
         for by_key in [false, true] {
-            let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
-            host.pointer = Some(2);
-            let mut lines: Vec<String> = Vec::new();
-            ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines);
+            let (mut ctl, mut host) = recorded(2, ControllerConfig { rect_offset: 11.0 });
+            host.displays[1].frame = Rect {
+                x: -1950.0,
+                y: -300.0,
+                w: 1950.0,
+                h: 1200.0,
+            };
+            host.displays[1].visible = Rect {
+                x: -1920.0,
+                y: -240.0,
+                w: 1800.0,
+                h: 1080.0,
+            };
+            host.displays[1].scale = 1.5;
+            let mut lines = Vec::new();
+            let id = SessionId(1);
+            let display = DisplayId(2);
+            assert_eq!(
+                ctl.summon_now(&mut host, P0, &mut lines),
+                Summon::Shown { id, panels: 2 }
+            );
+            assert!(has(
+                &lines,
+                "[orthant] capture: outcome=captured id=1 app=fixture-app pid=4242 frame=[100,120,800,600] display=1"
+            ));
+            let shared = ctl.session().unwrap();
+            assert!(shared.borrow_mut().pointer_entered(display));
+            host.order.borrow_mut().clear();
+            let block = CellBlock {
+                c0: 0,
+                r0: 0,
+                c1: 1,
+                r1: 0,
+            };
+            let commit = Commit {
+                block,
+                rect: WinRect::new(-1920.0, -240.0, 600.0, 180.0),
+                display,
+            };
             if by_key {
                 ctl.on_event(arrow(Direction::Right, false), &mut host, &mut lines);
+                ctl.on_event(arrow(Direction::Right, true), &mut host, &mut lines);
                 ctl.on_event(key(OverlayKey::Commit), &mut host, &mut lines);
             } else {
-                ctl.on_event(released(SessionId(1), commit_on(2)), &mut host, &mut lines);
+                let mut session = shared.borrow_mut();
+                let cells = session.panel(display).unwrap().layout.cells;
+                let cell_width = cells.width / 6.0;
+                let y = cells.y + cells.height / 12.0;
+                assert_eq!(
+                    session.press(display, (cells.x + 0.5 * cell_width, y), true),
+                    PressOutcome::Begin
+                );
+                assert!(session.drag(display, (cells.x + 1.5 * cell_width, y)));
+                let dragged = session.release(display).unwrap();
+                drop(session);
+                assert_eq!(dragged, commit);
+                ctl.on_event(released(id, dragged), &mut host, &mut lines);
             }
-            assert!(
-                places(&host).is_empty(),
-                "by key {by_key}: {:?}",
-                host.order.borrow()
-            );
-            let refused = "[orthant] place: outcome=refused id=1 want=[1440,0,240,150] landed=none why=other-display";
-            assert!(has(&lines, refused), "by key {by_key}: {lines:?}");
-            assert!(
-                has(&lines, "[orthant] overlay dismissed (unsupported) id=1"),
-                "{lines:?}"
-            );
+            let want = WinRect::new(-1909.0, -229.0, 600.0, 180.0);
             assert_eq!(
-                cleared(&lines),
-                ["[orthant] target: cleared id=1 by=unsupported"],
+                *host.order.borrow(),
+                [
+                    Op::Release,
+                    Op::Watch(None),
+                    Op::Close,
+                    Op::Close,
+                    Op::Place(id, FAKE_TARGET, want)
+                ],
                 "by key {by_key}"
             );
+            assert!(has(
+                &lines,
+                "[orthant] overlay commit: id=1 rect=[-1909,-229,600,180] block=[0,0,1,0]"
+            ));
+            assert!(has(&lines, "[orthant] overlay dismissed (commit) id=1"));
             assert!(
-                !lines
-                    .iter()
-                    .any(|l| l.contains("overlay commit:") || l.contains(" what=placing ")),
-                "{lines:?}"
+                cleared(&lines).is_empty(),
+                "placement took the captured target"
             );
+            assert!(lines.iter().any(|l| l.contains(" what=placing ")));
             assert_eq!(
                 ctl.take_events(),
-                [OverlayEvent::Dismissed(DismissReason::Unsupported)]
+                [
+                    OverlayEvent::Commit(commit),
+                    OverlayEvent::Dismissed(DismissReason::Committed)
+                ]
             );
             assert_eq!(ctl.live_session(), None);
             assert!(
                 ctl.hotkeys().grabbed.is_empty() && !host.watching && host.open_now == 0,
                 "by key {by_key}"
             );
-            // Nothing is pending: the next summon shows.
+            assert_eq!((host.captures, host.target_drops.get()), (1, 1));
+            assert_eq!(ctl.summon_now(&mut host, P0, &mut lines), Summon::Placing);
+            ctl.on_event(
+                placed(id, PlaceOutcome::Placed { landed: want }),
+                &mut host,
+                &mut lines,
+            );
+            assert_eq!(host.beeps, 0);
             assert_eq!(
-                ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines),
+                ctl.summon_now(&mut host, P0, &mut lines),
                 Summon::Shown {
                     id: SessionId(2),
                     panels: 2
@@ -3248,21 +3399,43 @@ mod tests {
             host.order.borrow()
         );
         assert_eq!(host.opened, opened);
+        assert_eq!((host.captures, host.target_drops.get()), (1, 1));
+        assert_eq!(host.beeps, 0);
         assert!(ctl.hotkeys().grabbed.is_empty());
         assert_eq!(ctl.live_session(), None);
     }
 
     #[test]
-    fn a_placed_event_logs_the_outcome_and_frees_the_next_summon() {
+    fn placed_failed_beeps_once_and_refused_fullscreen_or_elevated_does_not_double_beep() {
         let landed = WinRect::new(1.0, 0.0, 240.0, 151.0);
         let cases = [
             (
                 PlaceOutcome::Placed { landed },
                 "placed id=1 want=[0,0,240,150] landed=[1,0,240,151] why=none",
+                0,
+            ),
+            (
+                PlaceOutcome::Refused(PlaceRefusal::Fullscreen),
+                "refused id=1 want=[0,0,240,150] landed=none why=fullscreen",
+                0,
+            ),
+            (
+                PlaceOutcome::Refused(PlaceRefusal::Elevated),
+                "refused id=1 want=[0,0,240,150] landed=none why=elevated",
+                0,
+            ),
+            (
+                PlaceOutcome::Failed {
+                    reason: PlaceFailure::Elevated,
+                    landed: Some(landed),
+                },
+                "failed id=1 want=[0,0,240,150] landed=[1,0,240,151] why=elevated",
+                1,
             ),
             (
                 PlaceOutcome::Refused(PlaceRefusal::Unsupported("enhanced-ui")),
                 "refused id=1 want=[0,0,240,150] landed=none why=enhanced-ui",
+                0,
             ),
             (
                 PlaceOutcome::Failed {
@@ -3270,6 +3443,7 @@ mod tests {
                     landed: Some(landed),
                 },
                 "failed id=1 want=[0,0,240,150] landed=[1,0,240,151] why=did-not-land",
+                1,
             ),
             (
                 PlaceOutcome::Failed {
@@ -3277,9 +3451,10 @@ mod tests {
                     landed: None,
                 },
                 "failed id=1 want=[0,0,240,150] landed=none why=target-gone",
+                1,
             ),
         ];
-        for (outcome, line) in cases {
+        for (outcome, line, beeps) in cases {
             let (mut ctl, mut host) = recorded(1, ControllerConfig::default());
             let mut lines: Vec<String> = Vec::new();
             ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines);
@@ -3289,11 +3464,16 @@ mod tests {
                 Summon::Placing,
                 "{line}"
             );
+            assert_eq!(host.beeps, 0);
             ctl.on_event(placed(SessionId(1), outcome), &mut host, &mut lines);
+            assert_eq!(host.beeps, beeps, "{outcome:?}");
+            assert_eq!((host.captures, host.target_drops.get()), (1, 1));
             assert_eq!(
                 lines.last(),
                 Some(&format!("[orthant] place: outcome={line}"))
             );
+            ctl.on_event(placed(SessionId(1), outcome), &mut host, &mut lines);
+            assert_eq!(host.beeps, beeps, "duplicate {outcome:?}");
             assert_eq!(
                 ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines),
                 Summon::Shown {
@@ -3327,6 +3507,18 @@ mod tests {
             &mut lines,
         );
         assert_eq!(lines, ["[orthant] place: stray id=7"]);
+        ctl.on_event(
+            placed(
+                SessionId(7),
+                PlaceOutcome::Failed {
+                    reason: PlaceFailure::TargetGone,
+                    landed: None,
+                },
+            ),
+            &mut host,
+            &mut lines,
+        );
+        assert_eq!(host.beeps, 0);
         assert_eq!(
             ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines),
             Summon::Placing
@@ -3395,15 +3587,13 @@ mod tests {
 
     #[test]
     fn the_click_away_watch_is_keyed_on_the_captured_process() {
-        let mut endings = every_ending();
-        // And the commit on another display, refused (the window is on 2).
-        endings.push(("unsupported", vec![key(OverlayKey::Commit)]));
-        for (reason, ending) in endings {
+        let endings = every_ending().into_iter().map(|ending| (1, ending));
+        // Also check a cross-display commit with display 1 active.
+        let cross_display = (2, ("commit", vec![key(OverlayKey::Commit)]));
+        for (window_display, (reason, ending)) in endings.chain([cross_display]) {
             let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
             host.pid = 777;
-            if reason == "unsupported" {
-                host.window_display = Some(2);
-            }
+            host.window_display = Some(window_display);
             let mut lines: Vec<String> = Vec::new();
             ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines);
             assert_eq!(

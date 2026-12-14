@@ -312,7 +312,9 @@ impl PanelHost for MacHost<'_> {
     fn opens_async(&self) -> bool {
         self.opens.session().is_some()
     }
-    fn beep(&mut self) {}
+    fn beep(&mut self) {
+        ax_sys::beep();
+    }
 
     fn displays(&mut self) -> Vec<DisplayInfo> {
         monitors::displays()

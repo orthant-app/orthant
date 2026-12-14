@@ -275,7 +275,9 @@ mod host {
         fn opens_async(&self) -> bool {
             self.opens.session().is_some()
         }
-        fn beep(&mut self) {}
+        fn beep(&mut self) {
+            win32::beep();
+        }
 
         fn displays(&mut self) -> Vec<DisplayInfo> {
             // None rather than a list that could put a panel on the wrong

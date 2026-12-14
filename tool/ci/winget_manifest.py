@@ -95,6 +95,7 @@ def main():
             'Publisher: Orthant',
             'PublisherUrl: https://orthant.app',
             'PublisherSupportUrl: https://github.com/orthant-app/orthant/issues',
+            'PrivacyUrl: https://orthant.app/privacy/',
             'PackageName: Orthant',
             'PackageUrl: https://orthant.app',
             'License: MIT',

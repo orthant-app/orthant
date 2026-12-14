@@ -120,19 +120,13 @@ fn first_window<A: Ax>(ax: &A, app: &A::El) -> Result<A::El, CaptureRefusal> {
     Err(CaptureRefusal::NoWindow)
 }
 
-/// The outcome of an error that ends a placement at once: an app that stopped
+/// An error that ends window operations at once: an app that stopped
 /// answering, or a target that is gone. `None` for any other error, which
 /// each step reads in its own way.
-fn ended(error: AxError) -> Option<PlaceOutcome> {
+fn ended(error: AxError) -> Option<PlaceFailure> {
     match error {
-        AxError::CannotComplete => Some(PlaceOutcome::Failed {
-            reason: PlaceFailure::NotAnswering,
-            landed: None,
-        }),
-        AxError::InvalidElement => Some(PlaceOutcome::Failed {
-            reason: PlaceFailure::TargetGone,
-            landed: None,
-        }),
+        AxError::CannotComplete => Some(PlaceFailure::NotAnswering),
+        AxError::InvalidElement => Some(PlaceFailure::TargetGone),
         AxError::Other(_) => None,
     }
 }
@@ -163,7 +157,7 @@ pub fn apply_frame<A: Ax, S: EuiDebtStore<A::El>>(
             ax.beep();
             return (PlaceOutcome::Refused(PlaceRefusal::Fullscreen), None);
         }
-        Err(error) if let Some(outcome) = ended(error) => return (outcome, None),
+        Err(error) if let Some(reason) = ended(error) => return (fail(reason), None),
         _ => {}
     }
 
@@ -201,14 +195,21 @@ pub fn apply_frame<A: Ax, S: EuiDebtStore<A::El>>(
         },
     };
 
-    // Never spend another messaging timeout on a restore after a hang.
-    if let Err(outcome) = write_frame(ax, window, rect) {
-        return (outcome, if must_restore { defer() } else { None });
-    }
+    // The app can still answer after its window closes. Only a timeout
+    // rules out an inline restore. Keep the original failure on a retry.
+    let failure = write_frame(ax, window, rect).err();
     if must_restore
-        && restore_verdict(ax.set_flag(&target.app, ENHANCED_UI, true)) == RestoreVerdict::Retry
+        && (failure == Some(PlaceFailure::NotAnswering)
+            || restore_verdict(ax.set_flag(&target.app, ENHANCED_UI, true))
+                == RestoreVerdict::Retry)
     {
-        return (fail(PlaceFailure::EuiRestoreDeferred), defer());
+        return (
+            fail(failure.unwrap_or(PlaceFailure::EuiRestoreDeferred)),
+            defer(),
+        );
+    }
+    if let Some(reason) = failure {
+        return (fail(reason), None);
     }
 
     // What landed decides, by origin: an app at its minimum size is placed.
@@ -218,12 +219,12 @@ pub fn apply_frame<A: Ax, S: EuiDebtStore<A::El>>(
             reason: PlaceFailure::DidNotLand,
             landed: Some(landed),
         },
-        Err(error) => ended(error).unwrap_or_else(|| fail(PlaceFailure::DidNotLand)),
+        Err(error) => fail(ended(error).unwrap_or(PlaceFailure::DidNotLand)),
     };
     (outcome, None)
 }
 
-fn write_frame<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), PlaceOutcome> {
+fn write_frame<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), PlaceFailure> {
     set_frame_once(ax, window, rect)?;
     // Verify, and re-assert once if the frame did not take: a move onto a
     // display of another backing scale lets macOS resize the window after the
@@ -232,7 +233,7 @@ fn write_frame<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), P
     let took = match ax.frame(window) {
         Ok(frame) => frame_matches(frame, rect),
         Err(error) => match ended(error) {
-            Some(outcome) => return Err(outcome),
+            Some(reason) => return Err(reason),
             None => false,
         },
     };
@@ -248,7 +249,7 @@ fn write_frame<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), P
 /// Electron need. A `CannotComplete` or an `InvalidElement` ends it; any
 /// other error is absorbed, as an app refusing a size below its minimum is an
 /// outcome the pass expects.
-fn set_frame_once<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), PlaceOutcome> {
+fn set_frame_once<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), PlaceFailure> {
     for size in [true, false, true, false] {
         let written = if size {
             ax.set_size(window, rect.width, rect.height)
@@ -256,9 +257,9 @@ fn set_frame_once<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<()
             ax.set_position(window, rect.x, rect.y)
         };
         if let Err(error) = written
-            && let Some(outcome) = ended(error)
+            && let Some(reason) = ended(error)
         {
-            return Err(outcome);
+            return Err(reason);
         }
     }
     Ok(())
@@ -994,6 +995,62 @@ mod tests {
             let restore = deferred.expect("hung with EUI off");
             assert_eq!(restore.incarnation, PROCESS);
             assert!(ledger.owns(PROCESS, restore.generation));
+        }
+    }
+
+    #[test]
+    fn apply_restores_eui_inline_when_window_closes() {
+        // A window can close during either pass or the verify read while
+        // the application still answers. Only its restore may follow.
+        let calls = calls_of(&[
+            &preflight(),
+            &[eui(false)],
+            &pass(),
+            &[Call::Frame(WIN)],
+            &pass(),
+        ]);
+        for at in 3..calls.len() {
+            let mut ax = enhanced();
+            ax.frozen = true;
+            ax.fail_at = Some((at, InvalidElement));
+            let mut ledger = EuiRestoreLedger::default();
+            let result = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+            assert_eq!(ax.calls(), calls_of(&[&calls[..=at], &[eui(true)]]));
+            assert_eq!(result, (failed(PlaceFailure::TargetGone, None), None));
+            assert!(!ledger.claim(PROCESS));
+        }
+    }
+
+    #[test]
+    fn apply_defers_only_unavailable_restores_when_window_closes() {
+        for (error, retry) in [
+            (CannotComplete, true),
+            (Other(FAILURE), true),
+            (InvalidElement, false),
+        ] {
+            let mut ax = enhanced();
+            ax.unreadable.insert(WIN, InvalidElement);
+            ax.fail_at = Some((8, error));
+            let mut ledger = EuiRestoreLedger::default();
+            let (outcome, deferred) = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+            assert_eq!(outcome, failed(PlaceFailure::TargetGone, None));
+            assert_eq!(
+                ax.calls(),
+                calls_of(&[
+                    &preflight(),
+                    &[eui(false)],
+                    &pass(),
+                    &[Call::Frame(WIN), eui(true)]
+                ])
+            );
+            if retry {
+                let restore = deferred.expect("restore did not land");
+                assert_eq!(restore.incarnation, PROCESS);
+                assert!(ledger.owns(PROCESS, restore.generation));
+            } else {
+                assert_eq!(deferred, None);
+                assert!(!ledger.claim(PROCESS));
+            }
         }
     }
 

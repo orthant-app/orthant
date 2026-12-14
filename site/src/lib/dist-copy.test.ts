@@ -50,6 +50,27 @@ describe('the built site', () => {
     expect(guilty, `em dash (U+2014) in: ${guilty.join(', ')}`).toEqual([]);
   });
 
+  it('uses the release manifest’s WinGet ID in the README, site and Copy button', () => {
+    const writer = readFileSync('../tool/ci/winget_manifest.py', 'utf8');
+    const id = /^IDENTIFIER = '([^']+)'/m.exec(writer)?.[1];
+    expect(id).toBeTruthy();
+
+    const install = `winget install ${id}`;
+    const home = readFileSync('dist/index.html', 'utf8');
+    expect(home).toContain(`data-command="${install}"`);
+    expect(home).toContain(`>${install}</code>`);
+    expect(readFileSync('../README.md', 'utf8')).toContain(`\n${install}\n`);
+    expect(readFileSync('dist/faq/index.html', 'utf8')).toContain(`>${install}</code>`);
+    for (const [page, verb] of [
+      ['getting-started', 'install'],
+      ['updates', 'upgrade'],
+      ['uninstall', 'uninstall'],
+    ]) {
+      const html = readFileSync(`dist/docs/${page}/index.html`, 'utf8');
+      expect(html, page).toContain(`>winget ${verb} ${id}\n</code>`);
+    }
+  });
+
   /*
    * Apple notarizes; the developer signs, with an Apple-issued Developer ID.
    * "Signed by Apple" is not a wording preference — it is false, and it is a

@@ -36,9 +36,15 @@ Orthant checks for updates on its own and installs them in place. Homebrew knows
 
 ### Windows
 
-Download the installer from [orthant.app](https://orthant.app/download/windows), or `Orthant-…-setup.exe` from [the latest release](https://github.com/orthant-app/orthant/releases/latest), and run it. It installs Orthant for your account only, with no administrator rights, and there is no permission to grant afterwards. It needs Windows 11 or Windows 10 (version 1809 or later), 64-bit.
+```powershell
+winget install Orthant.Orthant
+```
+
+Or download and run the installer from [orthant.app](https://orthant.app/download/windows) or [the latest release](https://github.com/orthant-app/orthant/releases/latest) (`Orthant-…-setup.exe`). Both methods install Orthant for your account only, with no administrator rights. You need 64-bit Windows 11 or Windows 10 (version 1809 or later).
 
 The installer is signed. At first, Microsoft Defender SmartScreen may stop it with "Windows protected your PC" because it has not seen the download often yet: choose **More info**, then **Run anyway**.
+
+Open Orthant from the Start menu. There is no permission to grant.
 
 Orthant checks for updates on its own, about once a day, without opening anything: when one is ready, its tray menu gains **Update to Orthant …** with the new version's number, and **Settings → About** says so too, with an **Update…** button. Installing it closes Orthant and starts it again with your settings as they were.
 

@@ -581,11 +581,9 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         let (name, landed, why) = match outcome {
             PlaceOutcome::Placed { landed } => ("placed", Some(landed), None),
             // The placer beeps for fullscreen and elevated refusals.
-            PlaceOutcome::Refused(
-                reason @ (PlaceRefusal::Fullscreen
-                | PlaceRefusal::Elevated
-                | PlaceRefusal::Unsupported(_)),
-            ) => ("refused", None, Some(reason.label())),
+            PlaceOutcome::Refused(reason @ (PlaceRefusal::Fullscreen | PlaceRefusal::Elevated)) => {
+                ("refused", None, Some(reason.label()))
+            }
             PlaceOutcome::Failed { reason, landed } => {
                 host.beep();
                 ("failed", landed, Some(reason.label()))
@@ -3431,11 +3429,6 @@ mod tests {
                 },
                 "failed id=1 want=[0,0,240,150] landed=[1,0,240,151] why=elevated",
                 1,
-            ),
-            (
-                PlaceOutcome::Refused(PlaceRefusal::Unsupported("enhanced-ui")),
-                "refused id=1 want=[0,0,240,150] landed=none why=enhanced-ui",
-                0,
             ),
             (
                 PlaceOutcome::Failed {

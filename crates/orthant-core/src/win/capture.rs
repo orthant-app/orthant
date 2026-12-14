@@ -131,11 +131,6 @@ pub fn decide_capture(desktop: &impl Desktop) -> Result<WindowFacts, CaptureRefu
     if front.pid == own_pid {
         return Err(CaptureRefusal::OwnProcess);
     }
-    // A maximized window's invisible border is not a restored one's, and
-    // restoring it first is not this app's (1.2.0's placement step 2).
-    if front.zoomed {
-        return Err(CaptureRefusal::Unsupported("maximized"));
-    }
     if !is_placeable(&front, own_pid) {
         return Err(CaptureRefusal::Unsupported("not-placeable"));
     }
@@ -462,16 +457,11 @@ mod tests {
     }
 
     #[test]
-    fn a_maximized_foreground_window_is_refused() {
-        let d = desktop(vec![with(WindowId(10), |w| w.zoomed = true)], WindowId(10));
-        assert_eq!(
-            decide_capture(&d),
-            Err(CaptureRefusal::Unsupported("maximized"))
-        );
-        assert!(
-            is_placeable(&with(WindowId(10), |w| w.zoomed = true), OWN),
-            "placeable, but refused as maximized"
-        );
+    fn a_maximized_foreground_window_is_captured() {
+        let front = with(WindowId(10), |w| w.zoomed = true);
+        let d = desktop(vec![front.clone()], front.hwnd);
+        assert!(is_placeable(&front, OWN));
+        assert_eq!(decide_capture(&d), Ok(front));
     }
 
     #[test]

@@ -1021,8 +1021,7 @@ mod place {
             for (i, ((case, twin), (_, w))) in
                 every_path().into_iter().zip(every_path()).enumerate()
             {
-                let (want, _) = place(&twin, LEFT_HALF, &FakeClock::default());
-                assert_eq!(label(want), case, "path {i}");
+                let (want, trace) = place(&twin, LEFT_HALF, &FakeClock::default());
                 let (tx, rx) = async_channel::unbounded();
                 let mut lines: Vec<String> = vec![];
                 run(place_and_answer(
@@ -1044,7 +1043,14 @@ mod place {
                     (SessionId(7), want),
                     "path {i} {case}: the placement's own outcome"
                 );
+                assert_eq!(label(outcome), case, "path {i}");
+                assert_eq!(
+                    w.beeps(),
+                    u32::from(matches!(outcome, PlaceOutcome::Refused(_))),
+                    "path {i} {case}"
+                );
                 assert_eq!(lines.len(), 1, "path {i} {case}: {lines:?}");
+                assert_eq!(lines[0], format!("[orthant] place trace: id=7 {trace}"));
                 assert!(
                     lines[0].starts_with("[orthant] place trace: id=7 target=[0,0,960,1040] "),
                     "{}",
@@ -1068,6 +1074,54 @@ mod place {
             }
             fn sleep(&self, _: Duration) -> impl Future<Output = ()> {
                 std::future::pending()
+            }
+        }
+
+        #[test]
+        fn dropped_or_cancelled_placement_future_sends_no_answer_fallback_exactly_once() {
+            // Cancellation can precede even the first poll, or happen
+            // while waiting for a maximized window to restore.
+            for poll in [false, true] {
+                let w = FakeWindow::maximized();
+                let (tx, rx) = async_channel::unbounded();
+                let mut lines = vec![];
+                let captured = target();
+                {
+                    let work = place_and_answer(
+                        &w,
+                        &captured,
+                        LEFT_HALF,
+                        &StuckClock,
+                        timing(),
+                        Answer::new(SessionId(3), tx),
+                        &mut lines,
+                    );
+                    let mut work = pin!(work);
+                    if poll {
+                        assert!(
+                            work.as_mut()
+                                .poll(&mut Context::from_waker(Waker::noop()))
+                                .is_pending()
+                        );
+                    }
+                    assert!(rx.try_recv().is_err());
+                }
+                assert!(w.writes().is_empty());
+                assert!(lines.is_empty());
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(NativeEvent::Placed {
+                        session: SessionId(3),
+                        outcome: PlaceOutcome::Failed {
+                            reason: PlaceFailure::NoAnswer,
+                            landed: None
+                        }
+                    })
+                ));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(async_channel::TryRecvError::Closed)
+                ));
             }
         }
 

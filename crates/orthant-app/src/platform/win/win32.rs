@@ -8,7 +8,7 @@
 //! `GetWindowRect`, `GetDpiForWindow` and `GetWindowDpiAwarenessContext` read
 //! window-manager state; `MonitorFromRect`, `MonitorFromWindow` and
 //! `GetDpiForMonitor` read display state; `DwmGetWindowAttribute` asks DWM;
-//! `SetWindowPos` with `SWP_ASYNCWINDOWPOS` posts.
+//! `ShowWindowAsync` and `SetWindowPos` with `SWP_ASYNCWINDOWPOS` post.
 
 use super::dpi;
 use orthant_core::win::capture::{Desktop, PxRect, WindowFacts, WindowId};
@@ -29,8 +29,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, MB_OK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    IsWindow, IsWindowVisible, IsZoomed, MB_OK, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
 };
 use windows::core::PWSTR;
 
@@ -169,6 +169,21 @@ impl Placer for SysWin32 {
         unsafe { IsWindow(Some(hwnd_of(hwnd))) }
             .as_bool()
             .then(|| facts(hwnd))
+    }
+
+    fn is_zoomed(&self, hwnd: WindowId) -> bool {
+        // SAFETY: a plain query on a window handle, false if gone.
+        unsafe { IsZoomed(hwnd_of(hwnd)) }.as_bool()
+    }
+
+    fn restore_async(&self, hwnd: WindowId) -> bool {
+        // SAFETY: the captured HWND is an opaque handle. This posts a
+        // documented show command and retains no caller-owned pointers.
+        unsafe { ShowWindowAsync(hwnd_of(hwnd), SW_RESTORE) }.as_bool()
+    }
+
+    fn beep(&self) -> bool {
+        beep()
     }
 
     fn window_rect(&self, hwnd: WindowId) -> Option<PxRect> {

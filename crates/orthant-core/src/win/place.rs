@@ -1,13 +1,7 @@
-//! Placement on Windows, decided over the [`Placer`] trait: 1.2.0's
-//! `placeWindow` (`lib/core/windows_placement.dart`), its steps 1, 3, 4 and 5.
-//! A maximized window is refused, not restored (step 2), and a placement that
-//! would cross onto a monitor of another DPI is refused before anything moves,
-//! not followed through the window's own resize (4a to 4c).
-//!
-//! Every read here is window-manager or DWM state and the writes are posted
-//! (`SWP_ASYNCWINDOWPOS`), so a hung target cannot hang the app: it costs at
-//! most two pass deadlines. `win32.rs` is the real placer.
-//!
+//! Windows placement over asynchronous writes and bounded polls of
+//! window-manager and DWM state. A window crossing a DPI boundary can land
+//! before it changes DPI, then resize itself after both. See `place_window`.
+
 use super::capture::{PxRect, WinTarget, WindowFacts, WindowId};
 use crate::geometry::WinRect;
 use crate::target::{PlaceFailure, PlaceOutcome, PlaceRefusal};
@@ -25,14 +19,22 @@ pub const ERROR_ACCESS_DENIED: u32 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlacementTiming {
     pub poll: Duration,
+    pub restore_deadline: Duration,
     pub pass_deadline: Duration,
+    pub dpi_settle: Duration,
+    /// A target still handling its DPI change can take a full normal
+    /// pass just to begin processing the correction.
+    pub crossing_pass_deadline: Duration,
 }
 
 impl Default for PlacementTiming {
     fn default() -> PlacementTiming {
         PlacementTiming {
             poll: Duration::from_millis(15),
+            restore_deadline: Duration::from_millis(500),
             pass_deadline: Duration::from_millis(300),
+            dpi_settle: Duration::from_millis(300),
+            crossing_pass_deadline: Duration::from_millis(800),
         }
     }
 }
@@ -49,6 +51,12 @@ pub struct SetPos {
 pub trait Placer {
     /// The window's facts now; None when `IsWindow` is false.
     fn facts(&self, hwnd: WindowId) -> Option<WindowFacts>;
+    /// Poll `IsZoomed` without re-reading the frame or process.
+    fn is_zoomed(&self, hwnd: WindowId) -> bool;
+    /// Post `ShowWindowAsync(SW_RESTORE)`.
+    fn restore_async(&self, hwnd: WindowId) -> bool;
+    /// Whether the system accepted the alert sound.
+    fn beep(&self) -> bool;
     /// `GetWindowRect`, which includes the invisible resize border. Read only
     /// to measure that border, never as the window's frame.
     fn window_rect(&self, hwnd: WindowId) -> Option<PxRect>;
@@ -120,11 +128,10 @@ pub fn frame_matches(landed: PxRect, want: PxRect) -> bool {
 /// 2. A write that changes nothing (the touch): UIPI refuses every write from
 ///    a lower integrity level, and says so, so an elevated target is
 ///    recognised before anything is posted to it.
-/// 3. A maximized window is refused, and a per-monitor-aware window bound for
-///    a monitor of another DPI, which would resize itself after the write.
-/// 4. A pass: measure the border now, write the target grown by it, and poll
-///    DWM's frame until it is stable. If the frame does not match, one
-///    correction pass with a re-measured border.
+/// 3. Restore a maximized window before measuring its invisible border.
+/// 4. Measure, post a write grown by the border, poll until stable. Watch
+///    for the window's own DPI resize before correcting a miss. If only
+///    the correction reveals the crossing, allow one last correction.
 /// 5. Placed if the final frame matches, or the window demonstrably moved and
 ///    the final origin is where it was asked to be.
 ///
@@ -145,7 +152,24 @@ pub async fn place_window(
         reason,
         landed: landed.map(PxRect::to_win_rect),
     };
-    let elevated = PlaceOutcome::Refused(PlaceRefusal::Elevated);
+    let denied = |trace: String, frame_written: bool| {
+        if frame_written {
+            // The controller reports failures audibly. Only a refusal
+            // before any frame write owns the beep here.
+            finish(
+                trace,
+                failed(PlaceFailure::Elevated, placer.extended_frame(hwnd)),
+                "why=elevated",
+            )
+        } else {
+            finish(
+                trace,
+                PlaceOutcome::Refused(PlaceRefusal::Elevated),
+                &format!("beep={} why=elevated", placer.beep()),
+            )
+        }
+    };
+    let mut frame_written = false;
 
     let Some(now) = placer.facts(hwnd) else {
         return finish(
@@ -164,7 +188,7 @@ pub async fn place_window(
     let touch = placer.set_window_pos_async(hwnd, 0, 0, 0, 0, true);
     if !touch.ok {
         if touch.error == ERROR_ACCESS_DENIED {
-            return finish(trace, elevated, "why=elevated");
+            return denied(trace, frame_written);
         }
         return finish(
             trace,
@@ -172,14 +196,31 @@ pub async fn place_window(
             &format!("why=write-refused-{}", touch.error),
         );
     }
-    // After the touch, so an elevated window that is also maximized says
-    // elevated, as 1.2.0 recognised it before it restored anything.
-    if now.zoomed {
-        return finish(
-            trace,
-            PlaceOutcome::Refused(PlaceRefusal::Unsupported("maximized")),
-            "why=maximized",
-        );
+    if placer.is_zoomed(hwnd) {
+        if !placer.restore_async(hwnd) {
+            return finish(
+                trace,
+                failed(PlaceFailure::RestoreNotPosted, None),
+                "why=restore-not-posted",
+            );
+        }
+        let started = clock.elapsed();
+        while placer.is_zoomed(hwnd) {
+            if clock.elapsed() - started >= timing.restore_deadline {
+                return finish(
+                    trace,
+                    failed(PlaceFailure::RestoreTimeout, None),
+                    "restored=timeout",
+                );
+            }
+            clock.sleep(timing.poll).await;
+        }
+        trace.push_str(&format!(
+            " restored={}ms",
+            (clock.elapsed() - started).as_millis()
+        ));
+    } else {
+        trace.push_str(" restored=no");
     }
     let Some(before) = placer.extended_frame(hwnd) else {
         return finish(
@@ -192,26 +233,24 @@ pub async fn place_window(
     // WM_DPICHANGED and resizes itself after the write lands.
     let dpi = placer.window_dpi(hwnd);
     let target_dpi = placer.monitor_dpi(want);
-    if dpi != 0 && target_dpi != 0 && target_dpi != dpi && placer.per_monitor_aware(hwnd) {
-        let token = format!("dpi={dpi}->{target_dpi} why=dpi-crossing");
-        return finish(
-            trace,
-            PlaceOutcome::Refused(PlaceRefusal::Unsupported("dpi-crossing")),
-            &token,
-        );
-    }
+    let expect_crossing =
+        dpi != 0 && target_dpi != 0 && target_dpi != dpi && placer.per_monitor_aware(hwnd);
 
     let first = pass(placer, hwnd, want, before, clock, timing, false).await;
     match first {
-        Pass::Denied => return finish(trace, elevated, "pass1=denied why=elevated"),
+        Pass::Denied => {
+            trace.push_str(" pass1=denied");
+            return denied(trace, frame_written);
+        }
         Pass::Error(code) => {
             return finish(
                 trace,
                 failed(PlaceFailure::WriteRefused(code), None),
-                &format!("pass1=error{code} why=write-refused"),
+                &format!("pass1=error{code} why=write-refused-{code}"),
             );
         }
-        _ => {}
+        Pass::Landed(_) => frame_written = true,
+        Pass::Unmeasured => {}
     }
     let first_landed = first.landed();
     // Whether the window has shown it is processing the writes at all. Only
@@ -226,82 +265,235 @@ pub async fn place_window(
         (Some(_), true) => " pass1=hit",
         (Some(_), false) => " pass1=miss",
     });
-    if let (Some(landed), true) = (first_landed, first_hit) {
-        return finish(
-            trace,
-            PlaceOutcome::Placed {
-                landed: landed.to_win_rect(),
-            },
-            &format!("final={landed}"),
-        );
-    }
-
-    // Origin settles the correction only from a window that responded.
-    let correction = pass(
+    let mut correct_from = first_landed.unwrap_or(before);
+    let watch = DpiWatch {
         placer,
         hwnd,
-        want,
-        first_landed.unwrap_or(before),
+        dpi,
         clock,
         timing,
-        responded,
-    )
-    .await;
-    let error = match correction {
-        // Refused only if pass 1 wrote nothing either: a write of its was
-        // accepted, and the window may have moved.
-        Pass::Denied if first == Pass::Unmeasured => {
-            return finish(trace, elevated, "correction=denied why=elevated");
-        }
-        Pass::Denied => {
-            return finish(
-                trace,
-                failed(PlaceFailure::Elevated, None),
-                "correction=denied why=elevated",
-            );
-        }
-        // The correction wrote nothing, so whatever the frame is now is the
-        // window's own doing.
-        Pass::Unmeasured => {
-            return finish(
-                trace,
-                failed(PlaceFailure::FrameUnreadable, None),
-                "correction=unreadable final=none why=frame-unreadable",
-            );
-        }
-        Pass::Error(code) => Some(code),
-        Pass::Landed(_) => None,
     };
-    let landed = correction.landed().or_else(|| placer.extended_frame(hwnd));
-    // Origin is enough only from a window that moved; a whole-frame match is
-    // enough from any window.
-    let moved = responded || landed.is_some_and(|f| f != before);
-    let arrived =
-        landed.is_some_and(|f| frame_matches(f, want) || (moved && origin_matches(f, want)));
-    match (error, landed, arrived) {
-        (Some(code), _, _) => trace.push_str(&format!(" correction=error{code}")),
-        (None, None, _) => trace.push_str(" correction=unreadable"),
-        (None, Some(_), true) => trace.push_str(" correction=hit"),
-        (None, Some(_), false) => trace.push_str(" correction=miss"),
+    let crossing = watch
+        .observe_crossing(correct_from, expect_crossing && responded, &mut trace)
+        .await;
+    let mut crossed = crossing != Crossing::None;
+    match crossing {
+        Crossing::Gone => return gone(trace),
+        Crossing::Unreadable => return unreadable(trace),
+        Crossing::Resized(frame) => correct_from = frame,
+        Crossing::None | Crossing::Kept if first_hit => return verdict(trace, correct_from, true),
+        Crossing::None | Crossing::Kept => {}
     }
-    match landed {
-        None => finish(
+
+    // Only a crossing first observed after a correction gets a second
+    // correction. A crossing makes the target's own resize our new baseline.
+    for name in ["correction", "correction2"] {
+        let mut budget = timing;
+        if crossed {
+            budget.pass_deadline = timing.crossing_pass_deadline;
+        }
+        let correction = pass(
+            placer,
+            hwnd,
+            want,
+            correct_from,
+            clock,
+            budget,
+            responded && !crossed,
+        )
+        .await;
+        match correction {
+            Pass::Denied => {
+                trace.push_str(&format!(" {name}=denied"));
+                return denied(trace, frame_written);
+            }
+            Pass::Unmeasured => {
+                // Nothing was written. Any movement is the window's own.
+                trace.push_str(&format!(" {name}=unreadable"));
+                return unreadable(trace);
+            }
+            Pass::Error(code) => trace.push_str(&format!(" {name}=error{code}")),
+            Pass::Landed(_) => frame_written = true,
+        }
+        let Some(landed) = correction.landed().or_else(|| placer.extended_frame(hwnd)) else {
+            if matches!(correction, Pass::Landed(_)) {
+                trace.push_str(&format!(" {name}=unreadable"));
+            }
+            return unreadable(trace);
+        };
+        // A minimum size can prevent an exact hit. After crossing, the
+        // app's own resize also keeps its origin, so only movement since
+        // that resize can be credited to this correction.
+        let moved = if crossed {
+            landed != correct_from
+        } else {
+            responded || landed != before
+        };
+        let arrived = frame_matches(landed, want) || (moved && origin_matches(landed, want));
+        if matches!(correction, Pass::Landed(_)) {
+            trace.push_str(&format!(" {name}={}", if arrived { "hit" } else { "miss" }));
+        }
+        if crossed || !expect_crossing || landed == correct_from {
+            return verdict(trace, landed, arrived);
+        }
+
+        // A busy thread can process both queued writes before the DPI
+        // flips. A kept frame can still be short by the border difference.
+        match watch.observe_crossing(landed, true, &mut trace).await {
+            Crossing::Gone => return gone(trace),
+            Crossing::Unreadable => return unreadable(trace),
+            Crossing::None => return verdict(trace, landed, arrived),
+            Crossing::Kept if frame_matches(landed, want) => return verdict(trace, landed, true),
+            Crossing::Kept => correct_from = landed,
+            Crossing::Resized(frame) => correct_from = frame,
+        }
+        crossed = true;
+    }
+    unreachable!("a correction after an observed crossing always returns")
+}
+
+fn gone(trace: String) -> (PlaceOutcome, String) {
+    finish(
+        trace,
+        PlaceOutcome::Failed {
+            reason: PlaceFailure::TargetGone,
+            landed: None,
+        },
+        "final=none why=window-gone",
+    )
+}
+
+fn unreadable(trace: String) -> (PlaceOutcome, String) {
+    finish(
+        trace,
+        PlaceOutcome::Failed {
+            reason: PlaceFailure::FrameUnreadable,
+            landed: None,
+        },
+        "final=none why=frame-unreadable",
+    )
+}
+
+fn verdict(trace: String, frame: PxRect, arrived: bool) -> (PlaceOutcome, String) {
+    let landed = frame.to_win_rect();
+    if arrived {
+        finish(
             trace,
-            failed(PlaceFailure::FrameUnreadable, None),
-            "final=none why=frame-unreadable",
-        ),
-        Some(f) if arrived => finish(
+            PlaceOutcome::Placed { landed },
+            &format!("final={frame}"),
+        )
+    } else {
+        finish(
             trace,
-            PlaceOutcome::Placed {
-                landed: f.to_win_rect(),
+            PlaceOutcome::Failed {
+                reason: PlaceFailure::DidNotLand,
+                landed: Some(landed),
             },
-            &format!("final={f}"),
-        ),
-        Some(f) => finish(
-            trace,
-            failed(PlaceFailure::DidNotLand, Some(f)),
-            &format!("final={f} why=did-not-land"),
-        ),
+            &format!("final={frame} why=did-not-land"),
+        )
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Crossing {
+    None,
+    Gone,
+    Kept,
+    Resized(PxRect),
+    Unreadable,
+}
+
+/// Both passes observe changes relative to the DPI before the first write.
+struct DpiWatch<'a, P, C> {
+    placer: &'a P,
+    hwnd: WindowId,
+    dpi: u32,
+    clock: &'a C,
+    timing: PlacementTiming,
+}
+
+impl<P: Placer, C: PlacementClock> DpiWatch<'_, P, C> {
+    /// Always check the current DPI. Wait for it to change only when a
+    /// per-monitor-aware window moved toward a differently scaled monitor.
+    async fn observe_crossing(&self, from: PxRect, wait: bool, trace: &mut String) -> Crossing {
+        let Self {
+            placer,
+            hwnd,
+            dpi,
+            clock,
+            timing,
+        } = *self;
+        let mut after = placer.window_dpi(hwnd);
+        if wait && after == dpi {
+            let started = clock.elapsed();
+            while after == dpi && clock.elapsed() - started < timing.dpi_settle {
+                clock.sleep(timing.poll).await;
+                after = placer.window_dpi(hwnd);
+            }
+            if after == dpi {
+                trace.push_str(" dpiflip=timeout");
+            } else if after == 0 {
+                trace.push_str(" dpiflip=unreadable");
+            } else {
+                trace.push_str(&format!(
+                    " dpiflip={}ms",
+                    (clock.elapsed() - started).as_millis()
+                ));
+            }
+        }
+        if after == 0 {
+            return Crossing::Gone;
+        }
+        if dpi == 0 || after == dpi {
+            return Crossing::None;
+        }
+        trace.push_str(&format!(" dpi={dpi}->{after}"));
+        match self.await_change(from).await {
+            Some(f) if f == from => {
+                trace.push_str(" dpiwait=none");
+                Crossing::Kept
+            }
+            Some(f) => {
+                trace.push_str(" dpiwait=resized");
+                Crossing::Resized(f)
+            }
+            None => {
+                trace.push_str(" dpiwait=unreadable");
+                Crossing::Unreadable
+            }
+        }
+    }
+
+    /// Unlike an ordinary pass, the window's own DPI layout can resize twice.
+    /// Require three consecutive equal reads of the new frame. On timeout
+    /// only the final read counts, even when it failed.
+    async fn await_change(&self, from: PxRect) -> Option<PxRect> {
+        let Self {
+            placer,
+            hwnd,
+            clock,
+            timing,
+            ..
+        } = *self;
+        let started = clock.elapsed();
+        let mut last = Some(from);
+        let mut consecutive = 0;
+        while clock.elapsed() - started < timing.dpi_settle {
+            clock.sleep(timing.poll).await;
+            let now = placer.extended_frame(hwnd);
+            if now.is_none() || now == Some(from) {
+                consecutive = 0;
+            } else if now == last {
+                consecutive += 1;
+            } else {
+                consecutive = 1;
+            }
+            last = now;
+            if consecutive == 3 {
+                break;
+            }
+        }
+        last
     }
 }
 
@@ -490,7 +682,7 @@ pub mod fake {
         }
     }
 
-    /// One window (`FakeWindow`), less its restore and its DPI crossing: an
+    /// One window (`FakeWindow`), including restore and DPI changes: an
     /// outer rect around a visible frame, writes that queue and land after a
     /// delay or never (hung), a size floor, UIPI, and the process and class
     /// that own the handle now.
@@ -508,13 +700,35 @@ pub mod fake {
         denied_touch: bool,
         /// Real writes from this index on are refused with access denied.
         deny_writes_from: Option<usize>,
-        /// Every real write refused with this code.
-        write_error: Option<u32>,
+        /// Real writes from this index on fail with the given code.
+        write_error: Option<(usize, u32)>,
         zoomed: bool,
+        restore_postable: bool,
+        restore_requested: bool,
+        zoom_reads: u32,
+        restored_frame: Option<PxRect>,
+        beeps: u32,
+        beep_ok: bool,
+        touch_error: Option<u32>,
         pid: u32,
         class_name: String,
         dpi: u32,
-        monitor_dpi: u32,
+        monitor_dpi: Option<u32>,
+        dpi_reads: u32,
+        gone_at_dpi_read: Option<u32>,
+        // The first queued write can trigger a DPI change. The DPI
+        // may lag the move, and the window's own resize may lag both.
+        dpi_resize: Option<f64>,
+        dpi_border: Option<Border>,
+        dpi_flip_reads: u32,
+        dpi_resize_delay_reads: u32,
+        dpi_second_step_reads: Option<u32>,
+        flip_countdown: u32,
+        resize_countdown: u32,
+        dpi_resized: bool,
+        lag_reads_after_resize: Option<u32>,
+        hang_after_writes: Option<usize>,
+        applied: usize,
         per_monitor_aware: bool,
         /// Reads before the window's thread gets to its queue of writes,
         /// counted from the write that found the queue empty.
@@ -555,10 +769,30 @@ pub mod fake {
                 deny_writes_from: None,
                 write_error: None,
                 zoomed: false,
+                restore_postable: true,
+                restore_requested: false,
+                zoom_reads: 0,
+                restored_frame: None,
+                beeps: 0,
+                beep_ok: true,
+                touch_error: None,
                 pid: 200,
                 class_name: "Notepad".into(),
                 dpi: 96,
-                monitor_dpi: 96,
+                monitor_dpi: None,
+                dpi_reads: 0,
+                gone_at_dpi_read: None,
+                dpi_resize: None,
+                dpi_border: None,
+                dpi_flip_reads: 0,
+                dpi_resize_delay_reads: 0,
+                dpi_second_step_reads: None,
+                flip_countdown: 0,
+                resize_countdown: 0,
+                dpi_resized: false,
+                lag_reads_after_resize: None,
+                hang_after_writes: None,
+                applied: 0,
                 per_monitor_aware: true,
                 lag_reads: 0,
                 min_outer_width: None,
@@ -586,6 +820,20 @@ pub mod fake {
             w.border.inside(w.outer)
         }
 
+        pub fn maximized() -> FakeWindow {
+            let frame = PxRect::new(0, 0, 1920, 1040);
+            FakeWindow::new(frame).with(|w| {
+                w.zoomed = true;
+                w.border = Border(8, 8, 8, 8);
+                w.outer = w.border.around(frame);
+                w.restored_frame = Some(PxRect::new(100, 100, 900, 700));
+            })
+        }
+
+        pub fn beeps(&self) -> u32 {
+            self.0.borrow().beeps
+        }
+
         pub fn writes(&self) -> Vec<PxRect> {
             self.0.borrow().writes.clone()
         }
@@ -603,6 +851,42 @@ pub mod fake {
                 .map_or(r.width(), |floor| r.width().max(floor));
             let top = self.min_outer_top.map_or(r.top, |floor| r.top.max(floor));
             self.outer = PxRect::new(r.left, top, r.left + width, top + r.height());
+            self.applied += 1;
+            if self.hang_after_writes == Some(self.applied) {
+                self.hung = true;
+            }
+            if self.applied == 1 && self.dpi_resize.is_some() {
+                if self.dpi_flip_reads == 0 {
+                    self.cross();
+                } else {
+                    self.flip_countdown = self.dpi_flip_reads;
+                }
+            }
+        }
+
+        fn advance_flip(&mut self) {
+            self.flip_countdown -= 1;
+            if self.flip_countdown == 0 {
+                self.cross();
+            }
+        }
+
+        fn cross(&mut self) {
+            self.dpi = 144;
+            self.resize_countdown = self.dpi_resize_delay_reads;
+            if self.resize_countdown == 0 {
+                self.resize();
+            }
+        }
+
+        fn resize(&mut self) {
+            self.dpi_resized = true;
+            self.border = self.dpi_border.unwrap_or(self.border);
+            let factor = self.dpi_resize.unwrap();
+            let r = self.outer;
+            self.outer.right = r.left + (f64::from(r.width()) * factor).round() as i32;
+            self.outer.bottom = r.top + (f64::from(r.height()) * factor).round() as i32;
+            self.resize_countdown = self.dpi_second_step_reads.take().unwrap_or(0);
         }
     }
 
@@ -619,6 +903,35 @@ pub mod fake {
                 zoomed: w.zoomed,
                 frame: w.frame_readable.then(|| w.border.inside(w.outer)),
             })
+        }
+
+        fn is_zoomed(&self, hwnd: WindowId) -> bool {
+            assert_eq!(hwnd, HWND);
+            let mut w = self.0.borrow_mut();
+            if w.zoomed && w.restore_requested && !w.hung {
+                w.zoom_reads += 1;
+                if w.zoom_reads >= 2 {
+                    let frame = w.restored_frame.unwrap_or_else(|| w.border.inside(w.outer));
+                    w.zoomed = false;
+                    w.border = Border(7, 0, 7, 7);
+                    w.outer = w.border.around(frame);
+                }
+            }
+            w.zoomed
+        }
+
+        fn restore_async(&self, hwnd: WindowId) -> bool {
+            assert_eq!(hwnd, HWND);
+            let mut w = self.0.borrow_mut();
+            assert_eq!(w.touches, 1);
+            w.restore_requested = w.restore_postable;
+            w.restore_postable
+        }
+
+        fn beep(&self) -> bool {
+            let mut w = self.0.borrow_mut();
+            w.beeps += 1;
+            w.beep_ok
         }
 
         fn window_rect(&self, _: WindowId) -> Option<PxRect> {
@@ -646,22 +959,43 @@ pub mod fake {
             }
             if !w.queue.is_empty() && !w.hung {
                 w.queue_reads += 1;
-                if w.queue_reads > w.queue_lag {
-                    while let Some(r) = w.queue.pop_front() {
-                        w.apply(r);
-                    }
+            }
+            if !w.queue.is_empty() && !w.hung && w.queue_reads > w.queue_lag {
+                while !w.hung
+                    && let Some(r) = w.queue.pop_front()
+                {
+                    w.apply(r);
+                }
+            } else if w.flip_countdown > 0 {
+                w.advance_flip();
+            } else if w.resize_countdown > 0 {
+                w.resize_countdown -= 1;
+                if w.resize_countdown == 0 {
+                    w.resize();
                 }
             }
             Some(w.border.inside(w.outer))
         }
 
         fn window_dpi(&self, _: WindowId) -> u32 {
-            let w = self.0.borrow();
-            if w.exists { w.dpi } else { 0 }
+            let mut w = self.0.borrow_mut();
+            w.dpi_reads += 1;
+            if w.gone_at_dpi_read == Some(w.dpi_reads) {
+                w.exists = false;
+            }
+            if !w.exists {
+                return 0;
+            }
+            if w.flip_countdown > 0 {
+                w.advance_flip();
+            }
+            w.dpi
         }
 
         fn monitor_dpi(&self, _: PxRect) -> u32 {
-            self.0.borrow().monitor_dpi
+            let w = self.0.borrow();
+            w.monitor_dpi
+                .unwrap_or(if w.dpi_resize.is_some() { 144 } else { w.dpi })
         }
 
         fn per_monitor_aware(&self, _: WindowId) -> bool {
@@ -686,6 +1020,9 @@ pub mod fake {
             }
             if touch_only {
                 w.touches += 1;
+                if let Some(error) = w.touch_error {
+                    return SetPos { ok: false, error };
+                }
                 return if w.denied_touch {
                     SetPos {
                         ok: false,
@@ -703,14 +1040,20 @@ pub mod fake {
                     error: ERROR_ACCESS_DENIED,
                 };
             }
-            if let Some(error) = w.write_error {
+            if let Some((from, error)) = w.write_error
+                && w.writes.len() >= from
+            {
                 return SetPos { ok: false, error };
             }
             let r = PxRect::new(x, y, x + width, y + height);
             w.writes.push(r);
             if w.queue.is_empty() {
                 w.queue_reads = 0;
-                w.queue_lag = w.lag_reads;
+                w.queue_lag = if w.dpi_resized {
+                    w.lag_reads_after_resize.unwrap_or(w.lag_reads)
+                } else {
+                    w.lag_reads
+                };
             }
             w.queue.push_back(r);
             SetPos { ok: true, error: 0 }
@@ -798,6 +1141,7 @@ pub mod fake {
             "the target grown by the invisible border"
         );
         assert!(trace.contains("pass1=hit"), "{trace}");
+        assert!(trace.contains("restored=no"), "{trace}");
     }
 
     #[test]
@@ -818,7 +1162,7 @@ pub mod fake {
         let w = FakeWindow::new(PxRect::new(100, 100, 900, 700)).with(|w| w.hung = true);
         let clock = FakeClock::default();
         let (outcome, trace) = place(&w, LEFT_HALF, &clock);
-        // Failed, not taken for an elevated window (1.2.0 beeped at those).
+        assert_eq!(w.beeps(), 0);
         assert_eq!(
             outcome,
             failed(
@@ -848,15 +1192,20 @@ pub mod fake {
             "nothing is posted to a window that refuses writes"
         );
         assert!(trace.contains("why=elevated"), "{trace}");
+        assert!(!w.0.borrow().restore_requested);
+        assert_eq!(w.beeps(), 1);
+        assert!(trace.contains("beep=true"), "{trace}");
     }
 
     #[test]
     fn access_denied_on_the_real_write_is_the_elevated_case_too() {
         let w =
             FakeWindow::new(PxRect::new(100, 100, 900, 700)).with(|w| w.deny_writes_from = Some(0));
-        let (outcome, _) = place(&w, LEFT_HALF, &FakeClock::default());
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
         assert_eq!(outcome, PlaceOutcome::Refused(PlaceRefusal::Elevated));
         assert!(w.writes().is_empty());
+        assert_eq!(w.beeps(), 1);
+        assert!(trace.contains("pass1=denied beep=true"), "{trace}");
     }
 
     #[test]
@@ -1044,58 +1393,556 @@ pub mod fake {
     }
 
     #[test]
-    fn a_maximized_window_is_refused_and_not_restored() {
-        let w = FakeWindow::new(PxRect::new(0, 0, 1920, 1040)).with(|w| w.zoomed = true);
+    fn a_maximized_window_is_restored_then_measured_then_placed() {
+        let w = FakeWindow::maximized();
         let clock = FakeClock::default();
         let (outcome, trace) = place(&w, LEFT_HALF, &clock);
-        assert_eq!(
-            outcome,
-            PlaceOutcome::Refused(PlaceRefusal::Unsupported("maximized"))
-        );
-        assert!(trace.contains("why=maximized"), "{trace}");
-        // Only the touch, which changes nothing, came before: its access check
-        // is what tells an elevated window from a maximized one.
-        assert!(w.writes().is_empty(), "zero writes");
+        assert_eq!(outcome, placed(LEFT_HALF));
+        assert!(w.0.borrow().restore_requested);
         assert_eq!(w.touches(), 1);
-        assert_eq!(w.frame(), PxRect::new(0, 0, 1920, 1040));
-        assert_eq!(clock.elapsed(), Duration::ZERO, "no wait for a restore");
+        assert_eq!(w.writes(), [PxRect::new(-7, 0, 967, 1047)]);
+        assert!(trace.contains("restored=15ms pass1=hit"), "{trace}");
+        assert_eq!(clock.elapsed(), Duration::from_millis(45));
     }
 
     #[test]
-    fn a_placement_that_would_cross_a_dpi_boundary_is_refused() {
-        let w = FakeWindow::new(PxRect::new(100, 100, 900, 700)).with(|w| w.monitor_dpi = 192);
+    fn a_hung_restore_times_out_without_writing() {
+        let w = FakeWindow::new(PxRect::new(0, 0, 1920, 1040)).with(|w| {
+            w.zoomed = true;
+            w.hung = true;
+        });
+        let clock = FakeClock::default();
+        let (outcome, trace) = place(&w, LEFT_HALF, &clock);
+        assert_eq!(outcome, failed(PlaceFailure::RestoreTimeout, None));
+        assert!(trace.contains("restored=timeout"), "{trace}");
+        assert!(w.writes().is_empty());
+        assert_eq!(clock.elapsed(), Duration::from_millis(510));
+    }
+
+    #[test]
+    fn an_unpostable_restore_fails_at_once() {
+        let w = FakeWindow::new(PxRect::new(0, 0, 1920, 1040)).with(|w| {
+            w.zoomed = true;
+            w.restore_postable = false;
+        });
+        let clock = FakeClock::default();
+        let (outcome, trace) = place(&w, LEFT_HALF, &clock);
+        assert_eq!(outcome, failed(PlaceFailure::RestoreNotPosted, None));
+        assert!(trace.contains("why=restore-not-posted"), "{trace}");
+        assert_eq!(clock.elapsed(), Duration::ZERO);
+        assert!(w.writes().is_empty());
+    }
+
+    #[test]
+    fn denied_correction_after_unmeasured_pass_one_refuses_and_beeps_once() {
+        let w = torn_first_pass().with(|w| w.deny_writes_from = Some(0));
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+        assert_eq!(outcome, PlaceOutcome::Refused(PlaceRefusal::Elevated));
+        assert!(w.writes().is_empty());
+        assert_eq!(w.beeps(), 1);
+        assert!(
+            trace.contains("pass1=unreadable correction=denied beep=true"),
+            "{trace}"
+        );
+    }
+
+    #[test]
+    fn denied_correction_after_accepted_pass_one_leaves_the_beep_to_the_controller() {
+        let w = normal().with(|w| {
+            w.min_outer_top = Some(50);
+            w.deny_writes_from = Some(1);
+        });
         let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
         assert_eq!(
             outcome,
-            PlaceOutcome::Refused(PlaceRefusal::Unsupported("dpi-crossing"))
+            failed(PlaceFailure::Elevated, Some(PxRect::new(0, 50, 960, 1090)))
         );
-        assert!(trace.contains("why=dpi-crossing"), "{trace}");
+        assert_eq!(w.writes().len(), 1);
+        assert_eq!(w.beeps(), 0);
+        assert!(trace.contains("correction=denied why=elevated"), "{trace}");
+    }
+
+    #[test]
+    fn an_unsounded_beep_is_traced_without_a_second_attempt() {
+        let w = normal().with(|w| {
+            w.denied_touch = true;
+            w.beep_ok = false;
+        });
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+        assert_eq!(outcome, PlaceOutcome::Refused(PlaceRefusal::Elevated));
+        assert_eq!(w.beeps(), 1);
+        assert!(trace.contains("beep=false"), "{trace}");
+    }
+
+    #[test]
+    fn both_touch_and_pass_one_trace_the_write_refusal_code() {
+        for touch in [false, true] {
+            let w = normal().with(|w| {
+                if touch {
+                    w.touch_error = Some(87)
+                } else {
+                    w.write_error = Some((0, 87))
+                }
+            });
+            let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+            assert_eq!(outcome, failed(PlaceFailure::WriteRefused(87), None));
+            assert!(trace.ends_with("why=write-refused-87"), "{trace}");
+            assert_eq!(trace.contains("pass1=error87"), !touch);
+        }
+    }
+
+    #[test]
+    fn correction2_denied_after_two_writes_reports_the_short_frame_without_beeping() {
+        let w = crossing(9, 0).with(|w| {
+            w.lag_reads = 21;
+            w.deny_writes_from = Some(2);
+        });
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
         assert_eq!(
-            (w.touches(), w.writes().len()),
-            (1, 0),
-            "only the touch was written"
+            outcome,
+            failed(PlaceFailure::Elevated, Some(PxRect::new(2, 0, 958, 1038)))
         );
-        // Not per-monitor aware: Windows scales its bitmap and never tells it,
-        // so it is placed. A DPI that cannot be read predicts no crossing.
-        let unaware = |w: &mut Win| (w.monitor_dpi, w.per_monitor_aware) = (192, false);
-        let unknown = |w: &mut Win| (w.monitor_dpi, w.dpi) = (0, 96);
-        let unread = |w: &mut Win| w.monitor_dpi = 0;
-        for change in [unaware as fn(&mut Win), unknown, unread] {
-            let w = FakeWindow::new(PxRect::new(100, 100, 900, 700)).with(change);
-            assert_eq!(
-                place(&w, LEFT_HALF, &FakeClock::default()).0,
-                placed(LEFT_HALF)
+        assert_eq!(w.writes().len(), 2);
+        assert_eq!(w.beeps(), 0);
+        assert!(trace.contains("correction2=denied why=elevated"), "{trace}");
+    }
+
+    #[test]
+    fn correction2_denial_counts_an_accepted_correction_even_when_pass_one_wrote_nothing() {
+        let w = torn_first_pass().with(|w| {
+            w.dpi_resize = Some(1.5);
+            w.dpi_border = Some(Border(9, 0, 9, 9));
+            w.deny_writes_from = Some(1);
+        });
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+        assert_eq!(
+            outcome,
+            failed(PlaceFailure::Elevated, Some(PxRect::new(2, 0, 1445, 1562)))
+        );
+        assert_eq!(w.writes().len(), 1);
+        assert_eq!(w.beeps(), 0);
+        assert!(
+            trace.contains(
+                "pass1=unreadable correction=hit dpi=96->144 dpiwait=none correction2=denied"
+            ),
+            "{trace}"
+        );
+    }
+
+    fn normal() -> FakeWindow {
+        FakeWindow::new(PxRect::new(100, 100, 900, 700))
+    }
+
+    fn torn_first_pass() -> FakeWindow {
+        normal().with(|w| {
+            let a = PxRect::new(-7, 0, 1307, 1147);
+            let b = PxRect::new(-7, 0, 1407, 1247);
+            w.tear_before_writes = true;
+            w.tears.extend([a, b, a, b, a, b]);
+        })
+    }
+
+    fn crossing(border: i32, delay: u32) -> FakeWindow {
+        normal().with(|w| {
+            w.dpi_resize = Some(1.5);
+            w.dpi_border = Some(Border(border, 0, border, border));
+            w.dpi_resize_delay_reads = delay;
+        })
+    }
+
+    #[cfg(test)]
+    const RIGHT: PxRect = PxRect::new(1920, 0, 3360, 1560);
+
+    #[cfg(test)]
+    fn check_stable(
+        w: &FakeWindow,
+        want: PxRect,
+        expected: PlaceOutcome,
+        tokens: &[&str],
+    ) -> Duration {
+        let clock = FakeClock::default();
+        let result = place(w, want, &clock);
+        let elapsed = clock.elapsed();
+        assert_eq!(result.0, expected, "{}", result.1);
+        for token in tokens {
+            assert!(
+                result.1.contains(token),
+                "{token} missing from {}",
+                result.1
+            );
+        }
+        expect_frame_stays(&result, w, want, &clock);
+        elapsed
+    }
+
+    #[test]
+    fn a_crossing_remeasures_the_new_border() {
+        let w = crossing(10, 0);
+        let clock = FakeClock::default();
+        let result = place(&w, RIGHT, &clock);
+        assert_eq!(result.0, placed(RIGHT));
+        assert_eq!(w.frame(), RIGHT);
+        assert_eq!(w.writes().len(), 2);
+        assert_eq!(w.writes()[1], PxRect::new(1910, 0, 3370, 1570));
+        assert!(
+            result
+                .1
+                .contains("pass1=miss dpi=96->144 dpiwait=none correction=hit"),
+            "{result:?}"
+        );
+        expect_frame_stays(&result, &w, RIGHT, &clock);
+    }
+
+    #[test]
+    fn a_late_resize_after_a_miss_settles_before_the_correction() {
+        let w = crossing(9, 4).with(|w| w.min_outer_width = Some(1214));
+        let minimum = PxRect::new(0, 0, 1196, 1040);
+        check_stable(
+            &w,
+            LEFT_HALF,
+            placed(minimum),
+            &["pass1=miss dpi=96->144 dpiwait=resized correction=hit"],
+        );
+        assert_eq!(w.frame(), minimum);
+    }
+
+    #[test]
+    fn a_late_resize_after_a_hit_needs_correction_too() {
+        let w = crossing(10, 4);
+        let clock = FakeClock::default();
+        let result = place(&w, RIGHT, &clock);
+        assert_eq!(result.0, placed(RIGHT));
+        assert!(
+            result
+                .1
+                .contains("pass1=hit dpi=96->144 dpiwait=resized correction=hit"),
+            "{result:?}"
+        );
+        assert_eq!(w.writes().len(), 2);
+        for _ in 0..10 {
+            w.extended_frame(HWND);
+        }
+        assert_eq!(w.frame(), RIGHT);
+        expect_frame_stays(&result, &w, RIGHT, &clock);
+    }
+
+    #[test]
+    fn a_two_step_resize_still_lands_on_target() {
+        // With 3 reads the second step tears the correction's measurement.
+        // Settling after only 2 lets that step land *after* our write.
+        for reads in [2, 3] {
+            let w = crossing(9, 4).with(|w| w.dpi_second_step_reads = Some(reads));
+            check_stable(
+                &w,
+                LEFT_HALF,
+                placed(LEFT_HALF),
+                &["pass1=hit", "dpiwait=resized", "final=[0,0,960,1040]"],
+            );
+            assert_eq!(w.frame(), LEFT_HALF);
+        }
+    }
+
+    #[test]
+    fn a_crossing_that_keeps_its_frame_gets_one_bounded_wait() {
+        let w = normal().with(|w| w.dpi_resize = Some(1.0));
+        let clock = FakeClock::default();
+        let result = place(&w, LEFT_HALF, &clock);
+        assert_eq!(result.0, placed(LEFT_HALF));
+        assert!(result.1.contains("dpiwait=none"), "{result:?}");
+        assert_eq!(w.writes().len(), 1);
+        assert_eq!(clock.elapsed(), Duration::from_millis(330));
+        expect_frame_stays(&result, &w, LEFT_HALF, &clock);
+    }
+
+    #[test]
+    fn a_dpi_flip_after_pass_one_settled_is_observed() {
+        let w = crossing(9, 3).with(|w| w.dpi_flip_reads = 3);
+        check_stable(
+            &w,
+            LEFT_HALF,
+            placed(LEFT_HALF),
+            &[
+                "dpiflip=15ms dpi=96->144 dpiwait=resized",
+                "final=[0,0,960,1040]",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_slow_correction_after_crossing_has_longer_than_a_normal_pass() {
+        let w = crossing(9, 4).with(|w| w.lag_reads_after_resize = Some(20));
+        let elapsed = check_stable(
+            &w,
+            LEFT_HALF,
+            placed(LEFT_HALF),
+            &["correction=hit final=[0,0,960,1040]"],
+        );
+        assert!(elapsed > timing().pass_deadline);
+    }
+
+    #[test]
+    fn a_busy_window_can_cross_only_after_the_correction_moves_it() {
+        for busy in [21, 30] {
+            let w = crossing(10, 3).with(|w| {
+                w.lag_reads = busy;
+                w.dpi_flip_reads = 3;
+                w.lag_reads_after_resize = Some(17);
+            });
+            check_stable(
+                &w,
+                RIGHT,
+                placed(RIGHT),
+                &[
+                    "pass1=miss",
+                    "dpi=96->144",
+                    "correction2=hit final=[1920,0,3360,1560]",
+                ],
             );
         }
     }
 
-    /// The fakes for every outcome path, each with the outcome it ends on:
-    /// placed; refused as elevated (touch and write), maximized, DPI
-    /// crossing, and on the correction after a pass 1 that wrote nothing;
-    /// failed as gone, changed, unreadable, not landed, write refused,
-    /// unmeasured, elevated after pass 1 wrote, and gone mid-pass.
+    #[test]
+    fn a_late_chrome_crossing_keeps_a_frame_four_pixels_short_and_needs_correction2() {
+        // Both queued writes land before the DPI read. The second write
+        // still assumed a 7px border, but the new border is 9px.
+        let w = crossing(9, 0).with(|w| w.lag_reads = 21);
+        let clock = FakeClock::default();
+        let result = place(&w, LEFT_HALF, &clock);
+        assert_eq!(result.0, placed(LEFT_HALF));
+        assert!(!result.1.contains("dpiflip="), "{result:?}");
+        assert!(
+            result
+                .1
+                .contains("dpi=96->144 dpiwait=none correction2=hit"),
+            "{result:?}"
+        );
+        assert_eq!(w.writes().len(), 3);
+        assert_eq!(w.frame(), LEFT_HALF);
+        expect_frame_stays(&result, &w, LEFT_HALF, &clock);
+    }
+
+    #[test]
+    fn a_late_crossing_that_keeps_the_exact_frame_needs_no_correction2() {
+        let w = normal().with(|w| {
+            w.dpi_resize = Some(1.0);
+            w.lag_reads = 21;
+        });
+        let clock = FakeClock::default();
+        let result = place(&w, LEFT_HALF, &clock);
+        assert_eq!(result.0, placed(LEFT_HALF));
+        assert!(result.1.contains("dpi=96->144 dpiwait=none"), "{result:?}");
+        assert!(!result.1.contains("correction2="), "{result:?}");
+        assert_eq!(w.writes().len(), 2);
+        expect_frame_stays(&result, &w, LEFT_HALF, &clock);
+    }
+
+    #[test]
+    fn a_second_correction_that_never_lands_fails() {
+        let w = crossing(9, 3).with(|w| {
+            w.lag_reads = 21;
+            w.dpi_flip_reads = 3;
+            w.hang_after_writes = Some(2);
+        });
+        check_stable(
+            &w,
+            LEFT_HALF,
+            failed(
+                PlaceFailure::DidNotLand,
+                Some(PxRect::new(2, 0, 1445, 1562)),
+            ),
+            &["dpiwait=resized correction2=miss"],
+        );
+    }
+
+    #[test]
+    fn a_prediction_that_never_comes_costs_one_wait_after_the_moving_pass() {
+        for lag in [0, 21] {
+            let w = normal().with(|w| {
+                w.monitor_dpi = Some(144);
+                w.lag_reads = lag;
+            });
+            let clock = FakeClock::default();
+            let result = place(&w, LEFT_HALF, &clock);
+            assert_eq!(result.0, placed(LEFT_HALF));
+            let pass = if lag == 0 { "pass1" } else { "correction" };
+            assert!(
+                result.1.contains(&format!("{pass}=hit dpiflip=timeout")),
+                "{result:?}"
+            );
+            assert!(!result.1.contains(" dpi="), "{result:?}");
+            assert!(!result.1.contains("correction2="), "{result:?}");
+            assert_eq!(
+                clock.elapsed(),
+                Duration::from_millis(if lag == 0 { 330 } else { 630 })
+            );
+            expect_frame_stays(&result, &w, LEFT_HALF, &clock);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_correction_never_repeats_the_wait_for_pass_one_movement() {
+        let w = normal().with(|w| {
+            w.monitor_dpi = Some(144);
+            w.min_outer_width = Some(1214);
+        });
+        let elapsed = check_stable(
+            &w,
+            LEFT_HALF,
+            placed(PxRect::new(0, 0, 1200, 1040)),
+            &["pass1=miss dpiflip=timeout correction=hit final="],
+        );
+        assert_eq!(elapsed, Duration::from_millis(360));
+    }
+
+    #[test]
+    fn gone_on_the_first_dpi_read_after_pass_one_or_during_either_flip_wait() {
+        for (read, lag) in [(2, 0), (3, 0), (4, 21)] {
+            let w = normal().with(|w| {
+                if read > 2 {
+                    w.monitor_dpi = Some(144);
+                }
+                w.lag_reads = lag;
+                w.gone_at_dpi_read = Some(read);
+            });
+            let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+            assert_eq!(outcome, failed(PlaceFailure::TargetGone, None), "{trace}");
+            assert!(trace.contains("final=none why=window-gone"), "{trace}");
+            assert_eq!(trace.contains("dpiflip=unreadable"), read > 2, "{trace}");
+            assert_eq!(trace.contains("correction=hit"), lag == 21, "{trace}");
+        }
+    }
+
+    #[test]
+    fn busy_on_the_same_display_gets_no_late_wait() {
+        let w = normal().with(|w| w.lag_reads = 21);
+        let clock = FakeClock::default();
+        let result = place(&w, LEFT_HALF, &clock);
+        assert_eq!(result.0, placed(LEFT_HALF));
+        assert!(result.1.contains("pass1=miss"), "{result:?}");
+        assert!(!result.1.contains("dpiflip="), "{result:?}");
+        assert!(clock.elapsed() <= timing().pass_deadline + 2 * timing().poll);
+        expect_frame_stays(&result, &w, LEFT_HALF, &clock);
+    }
+
+    #[test]
+    fn unaware_or_unknown_dpi_predicts_no_crossing() {
+        for (dpi, monitor, aware) in [
+            (96, 144, false),
+            (96, 192, false),
+            (96, 0, true),
+            (0, 192, true),
+        ] {
+            let w = normal().with(|w| {
+                w.dpi = dpi;
+                w.monitor_dpi = Some(monitor);
+                w.per_monitor_aware = aware;
+            });
+            let clock = FakeClock::default();
+            let (outcome, trace) = place(&w, LEFT_HALF, &clock);
+            // Unknown at prediction time, then zero again after the write:
+            // GetDpiForWindow now says the window has gone.
+            let expected = if dpi == 0 {
+                failed(PlaceFailure::TargetGone, None)
+            } else {
+                placed(LEFT_HALF)
+            };
+            assert_eq!(outcome, expected, "{trace}");
+            assert!(!trace.contains("dpiflip="), "{trace}");
+            assert!(!trace.contains(" dpi="), "{trace}");
+            assert!(clock.elapsed() <= 2 * timing().poll);
+        }
+    }
+
+    #[test]
+    fn a_hung_window_gets_no_predicted_crossing_wait() {
+        let w = normal().with(|w| {
+            w.hung = true;
+            w.monitor_dpi = Some(144);
+        });
+        let clock = FakeClock::default();
+        let (outcome, trace) = place(&w, LEFT_HALF, &clock);
+        assert_eq!(
+            outcome,
+            failed(
+                PlaceFailure::DidNotLand,
+                Some(PxRect::new(100, 100, 900, 700))
+            )
+        );
+        assert!(!trace.contains("dpiflip="), "{trace}");
+        assert_eq!(clock.elapsed(), Duration::from_millis(600));
+    }
+
+    #[test]
+    fn after_a_crossing_only_the_corrections_own_write_can_settle_it() {
+        let w = crossing(9, 0).with(|w| {
+            w.dpi_resize = Some(1.25);
+            w.lag_reads = 3;
+        });
+        check_stable(&w, LEFT_HALF, placed(LEFT_HALF), &["final=[0,0,960,1040]"]);
+    }
+
+    #[test]
+    fn a_correction_that_never_lands_after_an_immediate_or_late_resize_fails() {
+        for delay in [0, 4] {
+            let w = crossing(9, delay).with(|w| w.hang_after_writes = Some(1));
+            let elapsed = check_stable(
+                &w,
+                LEFT_HALF,
+                failed(
+                    PlaceFailure::DidNotLand,
+                    Some(PxRect::new(2, 0, 1445, 1562)),
+                ),
+                &[
+                    "correction=miss",
+                    if delay == 0 {
+                        "pass1=miss"
+                    } else {
+                        "pass1=hit dpi=96->144 dpiwait=resized"
+                    },
+                ],
+            );
+            // The correction polls to the 800ms deadline, crossing it at 810ms.
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(if delay == 0 { 1140 } else { 915 })
+            );
+        }
+    }
+
+    #[test]
+    fn gone_during_resize_cannot_leave_a_stale_hit() {
+        let w = normal().with(|w| {
+            w.dpi_resize = Some(1.5);
+            w.dpi_resize_delay_reads = 50;
+            w.gone_after_reads = Some(6);
+        });
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+        assert_eq!(outcome, failed(PlaceFailure::FrameUnreadable, None));
+        assert!(
+            trace.contains("pass1=hit dpi=96->144 dpiwait=unreadable"),
+            "{trace}"
+        );
+    }
+
+    #[test]
+    fn an_unmeasured_correction_after_crossing_cannot_claim_the_windows_resize() {
+        let w = crossing(9, 4).with(|w| {
+            let a = PxRect::new(-7, 0, 1500, 1600);
+            let b = PxRect::new(-7, 0, 1600, 1700);
+            w.tears.extend([a, b, a, b, a, b]);
+        });
+        let (outcome, trace) = place(&w, LEFT_HALF, &FakeClock::default());
+        assert_eq!(outcome, failed(PlaceFailure::FrameUnreadable, None));
+        assert!(
+            trace.contains("dpiwait=resized correction=unreadable final=none why=frame-unreadable"),
+            "{trace}"
+        );
+        assert_eq!(w.writes().len(), 1);
+    }
+
+    /// Scripted paths shared with the application delivery tests.
     pub fn every_path() -> Vec<(&'static str, FakeWindow)> {
-        let w = || FakeWindow::new(PxRect::new(100, 100, 900, 700));
+        let w = normal;
         let (a, b) = (
             PxRect::new(-7, 0, 1307, 1147),
             PxRect::new(-7, 0, 1407, 1247),
@@ -1107,8 +1954,8 @@ pub mod fake {
                 "refused elevated",
                 w().with(|w| w.deny_writes_from = Some(0)),
             ),
-            ("refused maximized", w().with(|w| w.zoomed = true)),
-            ("refused dpi-crossing", w().with(|w| w.monitor_dpi = 192)),
+            ("placed", w().with(|w| w.zoomed = true)),
+            ("placed", w().with(|w| w.monitor_dpi = Some(192))),
             ("failed target-gone", w().with(|w| w.exists = false)),
             ("failed target-changed", w().with(|w| w.pid = 300)),
             (
@@ -1118,7 +1965,7 @@ pub mod fake {
             ("failed did-not-land", w().with(|w| w.hung = true)),
             (
                 "failed write-refused-87",
-                w().with(|w| w.write_error = Some(87)),
+                w().with(|w| w.write_error = Some((0, 87))),
             ),
             (
                 "failed frame-unreadable",
@@ -1132,14 +1979,82 @@ pub mod fake {
             ),
             (
                 "refused elevated",
+                torn_first_pass().with(|w| w.deny_writes_from = Some(0)),
+            ),
+            (
+                "failed target-gone",
+                w().with(|w| w.gone_after_reads = Some(3)),
+            ),
+            (
+                "failed write-refused-87",
+                w().with(|w| w.touch_error = Some(87)),
+            ),
+            (
+                "failed restore-not-posted",
+                FakeWindow::maximized().with(|w| w.restore_postable = false),
+            ),
+            (
+                "failed restore-timeout",
+                FakeWindow::maximized().with(|w| w.hung = true),
+            ),
+            ("placed", torn_first_pass()),
+            (
+                "failed did-not-land",
                 w().with(|w| {
-                    (w.tear_before_writes, w.tears) = (true, [a, b, a, b, a, b].into());
-                    w.deny_writes_from = Some(0);
+                    w.min_outer_top = Some(50);
+                    w.write_error = Some((1, 87));
+                }),
+            ),
+            ("placed", w().with(|w| w.dpi_resize = Some(1.0))),
+            ("placed", crossing(9, 4)),
+            ("placed", crossing(9, 0).with(|w| w.lag_reads = 21)),
+            (
+                "placed",
+                w().with(|w| {
+                    w.dpi_resize = Some(1.0);
+                    w.lag_reads = 21;
+                }),
+            ),
+            (
+                "placed",
+                w().with(|w| {
+                    w.monitor_dpi = Some(144);
+                    w.lag_reads = 21;
+                }),
+            ),
+            (
+                "failed target-gone",
+                w().with(|w| {
+                    w.monitor_dpi = Some(144);
+                    w.lag_reads = 21;
+                    w.gone_at_dpi_read = Some(4);
                 }),
             ),
             (
                 "failed frame-unreadable",
-                w().with(|w| w.gone_after_reads = Some(3)),
+                crossing(9, 50).with(|w| w.gone_after_reads = Some(6)),
+            ),
+            (
+                "failed frame-unreadable",
+                crossing(9, 50).with(|w| {
+                    w.lag_reads = 21;
+                    w.dpi_flip_reads = 3;
+                    w.gone_after_reads = Some(27);
+                }),
+            ),
+            (
+                "failed frame-unreadable",
+                w().with(|w| {
+                    w.min_outer_top = Some(50);
+                    w.gone_after_reads = Some(5);
+                }),
+            ),
+            (
+                "failed elevated",
+                crossing(9, 0).with(|w| {
+                    w.lag_reads = 21;
+                    w.deny_writes_from = Some(2);
+                }),
             ),
         ]
     }
@@ -1156,7 +2071,12 @@ pub mod fake {
                 }
                 PlaceOutcome::Failed { reason, .. } => format!("failed {}", reason.label()),
             };
-            assert_eq!(label, case);
+            assert_eq!(label, case, "{trace}");
+            assert_eq!(
+                w.beeps(),
+                u32::from(matches!(outcome, PlaceOutcome::Refused(_))),
+                "{trace}"
+            );
             assert!(trace.starts_with("target=[0,0,960,1040] "), "{trace}");
         }
     }

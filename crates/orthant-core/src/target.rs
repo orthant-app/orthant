@@ -24,8 +24,7 @@ pub enum CaptureRefusal {
     NotAnswering,
     /// The window's frame could not be read.
     FrameUnreadable,
-    /// A window this app does not place (fullscreen, maximized, ...), or a
-    /// host that captures nothing yet; the token says which.
+    /// A window or display unavailable for capture. The token says why.
     Unsupported(&'static str),
 }
 
@@ -52,7 +51,7 @@ pub struct Captured<T> {
     pub pid: u32,
     /// Its frame at capture, in global placement units.
     pub frame: WinRect,
-    /// The display it was on at capture: a commit on another is refused.
+    /// The display at capture. A commit can target another display.
     pub display: DisplayId,
 }
 
@@ -60,8 +59,6 @@ pub struct Captured<T> {
 pub enum PlaceRefusal {
     Fullscreen,
     Elevated,
-    /// Temporary until all placement paths are supported.
-    Unsupported(&'static str),
 }
 
 impl PlaceRefusal {
@@ -69,7 +66,6 @@ impl PlaceRefusal {
         match self {
             Self::Fullscreen => "fullscreen",
             Self::Elevated => "elevated",
-            Self::Unsupported(token) => token,
         }
         .into()
     }
@@ -239,10 +235,6 @@ mod tests {
     fn place_refusal_and_failure_labels_are_stable_kebab_case() {
         assert_eq!(PlaceRefusal::Fullscreen.label(), "fullscreen");
         assert_eq!(PlaceRefusal::Elevated.label(), "elevated");
-        assert_eq!(
-            PlaceRefusal::Unsupported("other-display").label(),
-            "other-display"
-        );
         for (reason, token) in [
             (PlaceFailure::TargetGone, "target-gone"),
             (PlaceFailure::TargetChanged, "target-changed"),

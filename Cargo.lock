@@ -3878,6 +3878,7 @@ dependencies = [
  "block2 0.6.2",
  "gpui-pre",
  "gpui-pre-platform",
+ "libc",
  "objc2 0.6.5",
  "orthant-core",
  "raw-window-handle",

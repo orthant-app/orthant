@@ -6,6 +6,7 @@
 //! `kAXErrorCannotComplete`, one full messaging timeout at a time, and that
 //! error is the only sign it has stopped answering (1.2.0's `boolAttribute`).
 
+use super::eui::{AppIncarnation, AxOutcome};
 use crate::geometry::WinRect;
 
 /// `kAXErrorCannotComplete`: messaging failed, usually an app not answering.
@@ -90,6 +91,10 @@ pub trait Ax {
     fn role(&self, el: &Self::El) -> Result<String, AxError>;
     /// A boolean attribute; `None`: the element has no such attribute.
     fn flag(&self, el: &Self::El, name: &str) -> Result<Option<bool>, AxError>;
+    /// The pid and kernel start time, if the process can be identified.
+    fn incarnation(&self, pid: i32) -> Option<AppIncarnation>;
+    fn set_flag(&mut self, el: &Self::El, name: &str, value: bool) -> AxOutcome;
+    fn beep(&mut self);
     /// `AXPosition` then `AXSize`; stops after a `CannotComplete` position.
     fn frame(&self, el: &Self::El) -> Result<WinRect, AxError>;
     /// Writes `AXSize`.
@@ -118,23 +123,31 @@ pub mod fake {
         Role(u32),
         Flag(u32, String),
         Frame(u32),
+        Beep,
+        SetFlag(u32, String, bool),
         SetSize(u32, f64, f64),
         SetPosition(u32, f64, f64),
     }
 
     impl Call {
         pub fn is_write(&self) -> bool {
-            matches!(self, Call::SetSize(..) | Call::SetPosition(..))
+            matches!(
+                self,
+                Call::SetSize(..) | Call::SetPosition(..) | Call::SetFlag(..)
+            )
         }
 
         /// The element a call was made on, if any.
         fn element(&self) -> Option<u32> {
             match self {
-                Call::Trusted | Call::Frontmost | Call::App(_) => None,
+                Call::Trusted | Call::Frontmost | Call::App(_) | Call::Beep => None,
                 Call::FocusedWindow(e) | Call::Windows(e) | Call::Role(e) | Call::Frame(e) => {
                     Some(*e)
                 }
-                Call::Flag(e, _) | Call::SetSize(e, ..) | Call::SetPosition(e, ..) => Some(*e),
+                Call::Flag(e, _)
+                | Call::SetFlag(e, ..)
+                | Call::SetSize(e, ..)
+                | Call::SetPosition(e, ..) => Some(*e),
             }
         }
     }
@@ -143,6 +156,9 @@ pub mod fake {
     /// writes move a window's modelled frame unless scripted not to.
     pub struct FakeAx {
         pub trusted: Cell<bool>,
+        pub incarnation: Option<AppIncarnation>,
+        /// A one-off frame returned by the first read (e.g. a scale change).
+        pub first_frame: Option<WinRect>,
         pub frontmost: Option<(i32, String)>,
         pub focused: Result<Option<u32>, AxError>,
         pub windows: Result<Vec<u32>, AxError>,
@@ -181,6 +197,8 @@ pub mod fake {
         pub fn with_window(pid: i32, name: &str, window: u32, frame: WinRect) -> FakeAx {
             FakeAx {
                 trusted: Cell::new(true),
+                incarnation: None,
+                first_frame: None,
                 frontmost: Some((pid, name.to_string())),
                 focused: Ok(Some(window)),
                 windows: Ok(vec![window]),
@@ -291,11 +309,32 @@ pub mod fake {
             }
         }
 
+        fn incarnation(&self, pid: i32) -> Option<AppIncarnation> {
+            self.incarnation.filter(|app| app.pid == pid)
+        }
+
+        fn set_flag(&mut self, el: &u32, name: &str, value: bool) -> AxOutcome {
+            match self.call(Call::SetFlag(*el, name.into(), value)) {
+                None => AxOutcome::Ok,
+                Some(error) => error.into(),
+            }
+        }
+
+        fn beep(&mut self) {
+            self.call(Call::Beep);
+        }
+
         fn frame(&self, el: &u32) -> Result<WinRect, AxError> {
             let error = self
                 .call(Call::Frame(*el))
                 .or_else(|| self.unreadable.get(el).copied());
-            self.last_frame_ok.set(Some(error.is_none()));
+            let first = self.last_frame_ok.replace(Some(error.is_none())).is_none();
+            if first
+                && error.is_none()
+                && let Some(frame) = self.first_frame
+            {
+                return Ok(frame);
+            }
             match error {
                 Some(error) => Err(error),
                 None => Ok(self.frame_of(*el)),

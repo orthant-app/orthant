@@ -29,7 +29,16 @@ use hotkeys::CarbonHotkeys;
 use objc2::encode::{Encode, Encoding};
 use orthant_core::fading::{self, Fading, Removal};
 use orthant_core::geometry::WinRect;
-use orthant_core::mac::{ax::Ax, windows};
+use orthant_core::mac::{
+    Generation,
+    ax::Ax,
+    eui::{
+        AppIncarnation, AxOutcome, EUI_RESTORE_DELAYS, EuiDebtStore, EuiRestoreLedger,
+        IncarnationCheck, MainRetryAction, ProbeAction, RestoreVerdict, on_main_retry,
+        on_probe_incarnation, restore_verdict,
+    },
+    windows::{self, DeferredEuiRestore},
+};
 use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
 use std::cell::RefCell;
@@ -95,6 +104,8 @@ type FadingPanels = Rc<RefCell<Fading<FadingPanel>>>;
 /// The overlay, for the life of the app.
 struct MacOverlay {
     controller: Controller<CarbonHotkeys, PanelSlot<MacPanel>, Target>,
+    /// Main-thread ownership outlives both the placement and its host.
+    eui: EuiRetryState<ax_sys::Element>,
     events: async_channel::Sender<NativeEvent>,
     flags: Flags,
     clicks: Option<monitors::ClickAway>,
@@ -142,6 +153,7 @@ pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEv
     let screens = monitors::ScreenWatch::install(events.clone());
     let panels: Rc<RefCell<Vec<usize>>> = Rc::default();
     cx.set_global(MacOverlay {
+        eui: EuiRetryState::default(),
         controller: Controller::with_config(
             hotkeys,
             ControllerConfig {
@@ -201,6 +213,7 @@ fn with_host(
     let events = cx.update_global::<MacOverlay, _>(|overlay, cx| {
         let MacOverlay {
             controller,
+            eui,
             events,
             flags,
             clicks,
@@ -211,6 +224,7 @@ fn with_host(
         } = overlay;
         let mut host = MacHost {
             cx,
+            eui,
             opens: &mut opens,
             flags,
             events,
@@ -263,6 +277,7 @@ pub fn native_left_mouse() -> bool {
 }
 
 struct MacHost<'a> {
+    eui: &'a mut EuiRetryState<ax_sys::Element>,
     cx: &'a mut App,
     opens: &'a mut OpenBatch,
     flags: &'a Flags,
@@ -624,39 +639,182 @@ impl WindowControl for MacHost<'_> {
     /// Placed now, and answered once on the host's event channel, on every
     /// path; the controller hears it on its next event.
     fn place(&mut self, session: SessionId, target: Target, rect: orthant_core::geometry::WinRect) {
-        place_and_answer(&mut ax_sys::SysAx, session, target, rect, self.events);
+        if let Some(debt) = place_and_answer(
+            &mut ax_sys::SysAx,
+            self.eui,
+            session,
+            target,
+            rect,
+            self.events,
+        ) {
+            schedule_restore(self.cx, debt);
+        }
     }
 }
+
 /// One placement and its one answer: `apply_frame`'s outcome, sent once as
 /// `NativeEvent::Placed` for `session`. The controller refuses every summon
 /// until that answer arrives. The target is released when this returns.
 fn place_and_answer<A: Ax>(
     ax: &mut A,
+    eui: &mut EuiRetryState<A::El>,
     session: SessionId,
     target: windows::MacTarget<A::El>,
     rect: WinRect,
     events: &async_channel::Sender<NativeEvent>,
-) {
-    let outcome = windows::apply_frame(ax, &target, rect);
+) -> Option<DeferredEuiRestore> {
+    let (outcome, deferred) = windows::apply_frame(ax, eui, &target, rect);
     if let Err(error) = events.try_send(NativeEvent::Placed { session, outcome }) {
         log::line(
             "place: unsent",
             &[("id", session.to_string()), ("error", error.to_string())],
         );
     }
+    deferred
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeResult {
+    Responsive,
+    Gone,
+    Retry,
+}
+
+fn probe_result(check: IncarnationCheck, probe: impl FnOnce() -> bool) -> ProbeResult {
+    match on_probe_incarnation(check) {
+        ProbeAction::Probe if probe() => ProbeResult::Responsive,
+        ProbeAction::Probe | ProbeAction::RetryNext => ProbeResult::Retry,
+        ProbeAction::SettleWithoutWrite => ProbeResult::Gone,
+    }
+}
+
+fn debt_fields(debt: DeferredEuiRestore) -> [(&'static str, String); 2] {
+    [
+        ("pid", debt.incarnation.pid.to_string()),
+        ("gen", debt.generation.0.to_string()),
+    ]
+}
+
+/// Only the process identity crosses into the background task. Resuming the
+/// foreground task serializes completions with placements on the main thread.
+fn schedule_restore(cx: &mut App, debt: DeferredEuiRestore) {
+    log::line("eui: deferred", &debt_fields(debt));
+    cx.spawn(async move |cx| {
+        for (attempt, delay) in EUI_RESTORE_DELAYS.into_iter().enumerate() {
+            cx.background_executor().timer(delay).await;
+            let app = debt.incarnation;
+            let probe = cx
+                .background_spawn(async move {
+                    probe_result(ax_sys::check_incarnation(app), || {
+                        ax_sys::probe_eui_for_pid(app.pid)
+                    })
+                })
+                .await;
+            let retry = cx.update_global::<MacOverlay, _>(|overlay, _| {
+                overlay.eui.complete(
+                    debt,
+                    attempt,
+                    probe,
+                    ax_sys::check_incarnation,
+                    |el| ax_sys::set_bool(el, c"AXEnhancedUserInterface", true),
+                    &mut log::Stdout,
+                )
+            });
+            if !retry {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+struct EuiRetryState<H> {
+    ledger: EuiRestoreLedger,
+    handles: std::collections::HashMap<AppIncarnation, H>,
+}
+
+impl<H> Default for EuiRetryState<H> {
+    fn default() -> Self {
+        Self {
+            ledger: EuiRestoreLedger::default(),
+            handles: Default::default(),
+        }
+    }
+}
+
+impl<H> EuiDebtStore<H> for EuiRetryState<H> {
+    fn claim(&mut self, app: AppIncarnation) -> bool {
+        self.handles.remove(&app);
+        self.ledger.claim(app)
+    }
+
+    fn defer(&mut self, app: AppIncarnation, app_el: H) -> Generation {
+        self.handles.insert(app, app_el);
+        self.ledger.owe(app)
+    }
+}
+
+impl<H> EuiRetryState<H> {
+    /// Returns true only when another delayed attempt is still owed.
+    fn complete(
+        &mut self,
+        debt: DeferredEuiRestore,
+        attempt: usize,
+        probe: ProbeResult,
+        recheck: impl FnOnce(AppIncarnation) -> IncarnationCheck,
+        write: impl FnOnce(&H) -> AxOutcome,
+        sink: &mut dyn Sink,
+    ) -> bool {
+        let app = debt.incarnation;
+        let owns = self.ledger.owns(app, debt.generation);
+        // A stale probe needs neither a lookup nor a handle. An earlier match
+        // on the background thread cannot vouch for the process now.
+        if owns {
+            let [pid, generation] = debt_fields(debt);
+            sink.line(
+                "eui: retry",
+                &[pid, generation, ("attempt", (attempt + 1).to_string())],
+            );
+        }
+        let check = match probe {
+            ProbeResult::Responsive if owns => recheck(app),
+            ProbeResult::Gone => IncarnationCheck::Different,
+            ProbeResult::Responsive | ProbeResult::Retry => IncarnationCheck::Unavailable,
+        };
+        let retry = match on_main_retry(owns, check) {
+            MainRetryAction::DiscardStale => return false,
+            MainRetryAction::SettleWithoutWrite => false,
+            MainRetryAction::RetryNext => true,
+            MainRetryAction::WriteRestore => {
+                restore_verdict(write(&self.handles[&app])) == RestoreVerdict::Retry
+            }
+        };
+        if retry && attempt + 1 < EUI_RESTORE_DELAYS.len() {
+            return true;
+        }
+        if self.ledger.settle(app, debt.generation) {
+            self.handles.remove(&app);
+            if retry {
+                sink.line("eui: exhausted", &debt_fields(debt));
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orthant_core::mac::ax::AxError;
     use orthant_core::{
         mac::ax::{
             AxError::{CannotComplete, InvalidElement, Other},
             FAILURE,
-            fake::FakeAx,
+            fake::FakeAx as ChannelAx,
         },
         target::{PlaceFailure, PlaceOutcome},
     };
+    use std::cell::Cell;
     const WANT: WinRect = WinRect::new(0.0, 25.0, 720.0, 875.0);
     const NO_VALUE: i32 = -25212;
     #[test]
@@ -671,7 +829,7 @@ mod tests {
                     Other(FAILURE),
                     Other(NO_VALUE),
                 ] {
-                    let mut ax = FakeAx::with_window(
+                    let mut ax = ChannelAx::with_window(
                         4242,
                         "Text Editor",
                         10,
@@ -680,17 +838,20 @@ mod tests {
                     ax.frozen = frozen;
                     ax.fail_at = Some((at, error));
                     let (tx, rx) = async_channel::unbounded();
-                    place_and_answer(
+                    let mut eui = EuiRetryState::default();
+                    let restore = place_and_answer(
                         &mut ax,
+                        &mut eui,
                         SessionId(7),
                         windows::MacTarget {
-                            app: FakeAx::APP,
+                            app: ChannelAx::APP,
                             window: 10,
                             pid: 4242,
                         },
                         WANT,
                         &tx,
                     );
+                    assert_eq!(restore, None);
                     let case = format!("frozen={frozen} at={at} {error:?}");
                     let answers: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
                     assert_eq!(answers.len(), 1, "{case}");
@@ -744,5 +905,362 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_hung_placement_answers_once_and_returns_the_owned_restore_to_schedule() {
+        let mut ax = ChannelAx::with_window(APP.pid, "Editor", 10, WANT);
+        ax.incarnation = Some(APP);
+        ax.flags
+            .insert((ChannelAx::APP, windows::ENHANCED_UI), Ok(Some(true)));
+        ax.fail_at = Some((3, CannotComplete));
+        let target = windows::MacTarget {
+            app: ChannelAx::APP,
+            window: 10,
+            pid: APP.pid,
+        };
+        let mut state = EuiRetryState::default();
+        let (tx, rx) = async_channel::unbounded();
+        let debt = place_and_answer(&mut ax, &mut state, SessionId(7), target, WANT, &tx)
+            .expect("return retry to the scheduler");
+        assert_eq!(debt.incarnation, APP);
+        assert!(state.ledger.owns(APP, debt.generation));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NativeEvent::Placed {
+                session: SessionId(7),
+                outcome: PlaceOutcome::Failed {
+                    reason: PlaceFailure::NotAnswering,
+                    landed: None
+                }
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    const APP: AppIncarnation = AppIncarnation {
+        pid: 501,
+        started_at_us: 1234,
+    };
+
+    struct TrackedHandle(Rc<Cell<usize>>);
+
+    impl TrackedHandle {
+        fn new(live: &Rc<Cell<usize>>) -> Self {
+            live.set(live.get() + 1);
+            Self(live.clone())
+        }
+    }
+
+    impl Clone for TrackedHandle {
+        fn clone(&self) -> Self {
+            Self::new(&self.0)
+        }
+    }
+
+    impl Drop for TrackedHandle {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    fn defer(
+        state: &mut EuiRetryState<TrackedHandle>,
+        live: &Rc<Cell<usize>>,
+    ) -> DeferredEuiRestore {
+        DeferredEuiRestore {
+            incarnation: APP,
+            generation: state.defer(APP, TrackedHandle::new(live)),
+        }
+    }
+
+    fn assert_stale(state: &mut EuiRetryState<TrackedHandle>, debt: DeferredEuiRestore) {
+        let mut lines = Vec::<String>::new();
+        assert!(!state.complete(
+            debt,
+            2,
+            ProbeResult::Responsive,
+            |_| panic!("stale completion rechecked identity"),
+            |_| panic!("stale completion wrote"),
+            &mut lines
+        ));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn eui_retry_state_retains_handle_on_defer_and_drops_on_settle() {
+        let live = Rc::default();
+        let mut state = EuiRetryState::default();
+        let debt = defer(&mut state, &live);
+        assert_eq!(live.get(), 1);
+        let mut writes = 0;
+        let mut lines = Vec::<String>::new();
+        assert!(!state.complete(
+            debt,
+            0,
+            ProbeResult::Responsive,
+            |app| {
+                assert_eq!(app, APP);
+                IncarnationCheck::Same
+            },
+            |handle| {
+                assert!(Rc::ptr_eq(&handle.0, &live));
+                writes += 1;
+                AxOutcome::Ok
+            },
+            &mut lines
+        ));
+        assert_eq!(writes, 1);
+        assert_eq!(live.get(), 0);
+        assert!(!state.claim(APP));
+        assert_eq!(lines, ["[orthant] eui: retry pid=501 gen=1 attempt=1"]);
+    }
+
+    #[test]
+    fn eui_retry_state_drops_handle_on_claim_followed_by_inline_restore_and_discards_stale_completion()
+     {
+        let live = Rc::default();
+        let mut state = EuiRetryState::default();
+        let debt = defer(&mut state, &live);
+        assert!(state.claim(APP));
+        assert_eq!(live.get(), 0);
+        assert_stale(&mut state, debt);
+        assert!(!state.claim(APP));
+    }
+
+    #[test]
+    fn eui_retry_state_replaces_handle_on_claim_and_re_defer_without_leaking_first() {
+        let (first, second) = (Rc::default(), Rc::default());
+        let mut state = EuiRetryState::default();
+        let a = defer(&mut state, &first);
+        assert!(state.claim(APP));
+        assert_eq!(first.get(), 0);
+        let b = defer(&mut state, &second);
+        assert_ne!(a.generation, b.generation);
+        assert_eq!(second.get(), 1);
+        assert!(state.claim(APP));
+        assert_eq!(second.get(), 0);
+    }
+
+    #[test]
+    fn eui_retry_state_stale_completion_never_drops_newer_generations_handle() {
+        let live = Rc::default();
+        let mut state = EuiRetryState::default();
+        let old = defer(&mut state, &live);
+        assert!(state.claim(APP));
+        let current = defer(&mut state, &live);
+        assert_stale(&mut state, old);
+        assert_eq!(live.get(), 1);
+        assert!(state.ledger.owns(APP, current.generation));
+        assert!(state.claim(APP));
+        assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn eui_retry_state_exhaustion_drops_handle_and_logs_exhausted_only_for_owning_generation() {
+        let live = Rc::default();
+        let mut state = EuiRetryState::default();
+        let stale = defer(&mut state, &live);
+        assert!(state.claim(APP));
+        let current = defer(&mut state, &live);
+        let mut lines = Vec::<String>::new();
+        let mut fail = |state: &mut EuiRetryState<TrackedHandle>, debt, attempt| {
+            state.complete(
+                debt,
+                attempt,
+                ProbeResult::Retry,
+                |_| panic!("probe failed"),
+                |_| panic!("no restore until responsive"),
+                &mut lines,
+            )
+        };
+        assert!(!fail(&mut state, stale, 2));
+        assert_eq!(live.get(), 1);
+        assert!(fail(&mut state, current, 0));
+        assert!(fail(&mut state, current, 1));
+        assert_eq!(live.get(), 1);
+        assert!(!fail(&mut state, current, 2));
+        assert_eq!(live.get(), 0);
+        assert!(!state.claim(APP));
+        assert_eq!(
+            lines,
+            [
+                "[orthant] eui: retry pid=501 gen=2 attempt=1",
+                "[orthant] eui: retry pid=501 gen=2 attempt=2",
+                "[orthant] eui: retry pid=501 gen=2 attempt=3",
+                "[orthant] eui: exhausted pid=501 gen=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_confirmed_match_probes_and_a_timeout_retries() {
+        use IncarnationCheck::*;
+        let never = || panic!("an unidentified app was probed");
+        assert_eq!(probe_result(Different, never), ProbeResult::Gone);
+        assert_eq!(probe_result(Unavailable, never), ProbeResult::Retry);
+        assert_eq!(probe_result(Same, || false), ProbeResult::Retry);
+        assert_eq!(probe_result(Same, || true), ProbeResult::Responsive);
+    }
+
+    #[test]
+    fn retry_rechecks_identity_and_keeps_a_debt_only_for_transient_failures() {
+        use IncarnationCheck::*;
+        use ProbeResult::*;
+        for (probe, main, result, retry) in [
+            (Gone, None, None, false),
+            (Responsive, Some(Different), None, false),
+            (Responsive, Some(Unavailable), None, true),
+            (Responsive, Some(Same), Some(AxOutcome::Gone), false),
+            (Responsive, Some(Same), Some(AxOutcome::Unavailable), true),
+        ] {
+            let live = Rc::default();
+            let mut state = EuiRetryState::default();
+            let debt = defer(&mut state, &live);
+            let mut checked = false;
+            let mut wrote = false;
+            assert_eq!(
+                state.complete(
+                    debt,
+                    0,
+                    probe,
+                    |_| {
+                        checked = true;
+                        main.expect("unexpected recheck")
+                    },
+                    |_| {
+                        wrote = true;
+                        result.expect("unexpected write")
+                    },
+                    &mut Vec::<String>::new()
+                ),
+                retry
+            );
+            assert_eq!((checked, wrote), (main.is_some(), result.is_some()));
+            assert_eq!(live.get(), usize::from(retry));
+            assert_eq!(state.claim(APP), retry);
+            assert_eq!(live.get(), 0);
+        }
+    }
+
+    /// An application that hangs on the first size write and recovers for
+    /// the next placement, still carrying the EUI setting we wrote.
+    struct FakeAx {
+        enabled: bool,
+        hang: bool,
+        writes: Vec<bool>,
+        app: Rc<Cell<usize>>,
+    }
+
+    impl Ax for FakeAx {
+        type El = TrackedHandle;
+
+        fn trusted(&self) -> bool {
+            unreachable!()
+        }
+        fn frontmost(&self) -> Option<(i32, String)> {
+            unreachable!()
+        }
+        fn app(&self, _: i32) -> TrackedHandle {
+            unreachable!()
+        }
+        fn focused_window(&self, _: &TrackedHandle) -> Result<Option<TrackedHandle>, AxError> {
+            unreachable!()
+        }
+        fn windows(&self, _: &TrackedHandle) -> Result<Vec<TrackedHandle>, AxError> {
+            unreachable!()
+        }
+        fn role(&self, _: &TrackedHandle) -> Result<String, AxError> {
+            unreachable!()
+        }
+
+        fn incarnation(&self, pid: i32) -> Option<AppIncarnation> {
+            assert_eq!(pid, APP.pid);
+            Some(APP)
+        }
+
+        fn flag(&self, el: &TrackedHandle, name: &str) -> Result<Option<bool>, AxError> {
+            match name {
+                windows::FULL_SCREEN => Ok(Some(false)),
+                windows::ENHANCED_UI => {
+                    assert!(Rc::ptr_eq(&el.0, &self.app));
+                    assert_eq!(self.app.get(), 1, "previous handle dropped before EUI read");
+                    Ok(Some(self.enabled))
+                }
+                _ => panic!("unexpected attribute"),
+            }
+        }
+
+        fn set_flag(&mut self, el: &TrackedHandle, name: &str, value: bool) -> AxOutcome {
+            assert!(Rc::ptr_eq(&el.0, &self.app));
+            assert_eq!(name, windows::ENHANCED_UI);
+            self.writes.push(value);
+            self.enabled = value;
+            AxOutcome::Ok
+        }
+
+        fn beep(&mut self) {
+            panic!("no placement refusal")
+        }
+
+        fn frame(&self, _: &TrackedHandle) -> Result<WinRect, AxError> {
+            Ok(WANT)
+        }
+
+        fn set_size(&mut self, _: &TrackedHandle, _: f64, _: f64) -> Result<(), AxError> {
+            assert!(!self.enabled);
+            if std::mem::take(&mut self.hang) {
+                Err(CannotComplete)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn set_position(&mut self, _: &TrackedHandle, _: f64, _: f64) -> Result<(), AxError> {
+            assert!(!self.enabled);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn apply_frame_through_eui_retry_state_releases_retained_handle_on_inline_restore_and_ignores_stale_retry()
+     {
+        let live = Rc::default();
+        let windows = Rc::default();
+        let target = || windows::MacTarget {
+            app: TrackedHandle::new(&live),
+            window: TrackedHandle::new(&windows),
+            pid: APP.pid,
+        };
+        let mut state = EuiRetryState::default();
+        let mut ax = FakeAx {
+            enabled: true,
+            hang: true,
+            writes: vec![],
+            app: live.clone(),
+        };
+        let (outcome, deferred) = windows::apply_frame(&mut ax, &mut state, &target(), WANT);
+        assert_eq!(
+            outcome,
+            PlaceOutcome::Failed {
+                reason: PlaceFailure::NotAnswering,
+                landed: None
+            }
+        );
+        let stale = deferred.expect("first placement must defer");
+        assert_eq!(stale.incarnation, APP);
+        assert_eq!(stale.generation, Generation(1));
+        assert_eq!(ax.writes, [false]);
+        assert_eq!((live.get(), windows.get()), (1, 0));
+
+        assert_eq!(
+            windows::apply_frame(&mut ax, &mut state, &target(), WANT),
+            (PlaceOutcome::Placed { landed: WANT }, None)
+        );
+        assert_eq!(ax.writes, [false, true]);
+        assert_eq!((live.get(), windows.get()), (0, 0));
+        assert_stale(&mut state, stale);
+        assert_eq!((live.get(), windows.get()), (0, 0));
+        assert!(!state.claim(APP));
     }
 }

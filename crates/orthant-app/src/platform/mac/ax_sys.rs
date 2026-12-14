@@ -15,7 +15,8 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use orthant_core::geometry::WinRect;
-use orthant_core::mac::ax::{Ax, AxError, FAILURE, flag_error, frame_reads};
+use orthant_core::mac::ax::{Ax, AxError, CANNOT_COMPLETE, FAILURE, flag_error, frame_reads};
+use orthant_core::mac::eui::{AppIncarnation, AxOutcome, IncarnationCheck};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{NonNull, null};
 
@@ -74,12 +75,16 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// A `CFBooleanRef` constant.
     static kCFBooleanTrue: CFTypeRef;
+    static kCFBooleanFalse: CFTypeRef;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     fn CFArrayGetTypeID() -> CFTypeID;
     fn CFArrayGetCount(array: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: CFIndex) -> *const c_void;
+    fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFNumberIsFloatType(number: CFTypeRef) -> Boolean;
+    fn CFNumberGetValue(number: CFTypeRef, kind: CFIndex, value: *mut c_void) -> Boolean;
     fn CFBooleanGetTypeID() -> CFTypeID;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> Boolean;
     fn CFStringGetTypeID() -> CFTypeID;
@@ -176,11 +181,15 @@ impl Drop for Cf {
 /// released on drop; a clone retains. `None` only for an app element AX did
 /// not make, which every call answers as an illegal argument.
 #[derive(Clone)]
-pub struct Element(Option<Cf>);
+pub struct Element {
+    value: Option<Cf>,
+    /// Originating application, for logging writes without another AX call.
+    pid: i32,
+}
 
 impl Element {
     fn raw(&self) -> Result<CFTypeRef, Unread> {
-        self.0.as_ref().map(Cf::raw).ok_or(Unread::NoElement)
+        self.value.as_ref().map(Cf::raw).ok_or(Unread::NoElement)
     }
 }
 
@@ -292,6 +301,110 @@ fn size_of(value: &Cf) -> Option<CGSize> {
     read.then_some(size)
 }
 
+fn bool_of(value: &Cf) -> Option<bool> {
+    if value.is(boolean_type()) {
+        // SAFETY: a CFBoolean, checked by its type ID above.
+        return Some(unsafe { CFBooleanGetValue(value.raw()) } != 0);
+    }
+    // SAFETY: constant type identifier, no arguments.
+    if !value.is(unsafe { CFNumberGetTypeID() }) {
+        return None;
+    }
+    // A lossy conversion returns false even for a nonzero number. Keep
+    // integers exact, and do not truncate fractional values to zero.
+    const SINT64: CFIndex = 4; // kCFNumberSInt64Type
+    const FLOAT64: CFIndex = 6; // kCFNumberFloat64Type
+    // SAFETY: a checked CFNumber and writable storage matching each type.
+    unsafe {
+        if CFNumberIsFloatType(value.raw()) != 0 {
+            let mut number = 0.0_f64;
+            let ok = CFNumberGetValue(value.raw(), FLOAT64, (&raw mut number).cast());
+            (ok != 0).then_some(number != 0.0)
+        } else {
+            let mut number = 0_i64;
+            let ok = CFNumberGetValue(value.raw(), SINT64, (&raw mut number).cast());
+            (ok != 0).then_some(number != 0)
+        }
+    }
+}
+
+pub(super) fn set_bool(el: &Element, key: &CStr, value: bool) -> AxOutcome {
+    // SAFETY: immortal CFBoolean constants. The retain belongs to the Cf
+    // passed to set, which drops it after the synchronous call.
+    let flag = unsafe {
+        Cf::take(CFRetain(if value {
+            kCFBooleanTrue
+        } else {
+            kCFBooleanFalse
+        }))
+    };
+    match set(el, key, flag) {
+        Ok(()) => {
+            let event = if value {
+                "eui: restored"
+            } else {
+                "eui: disabled"
+            };
+            Stdout.line(event, &[("pid", el.pid.to_string())]);
+            AxOutcome::Ok
+        }
+        Err(error) => error.into(),
+    }
+}
+
+fn application(pid: i32) -> Element {
+    // SAFETY: any pid. The element follows the Create rule.
+    let value = unsafe { Cf::take(AXUIElementCreateApplication(pid)) };
+    Element { value, pid }
+}
+
+/// A single read for responsiveness. This thread owns and drops both the
+/// fresh application element and any copied result before returning.
+pub(super) fn probe_eui_for_pid(pid: i32) -> bool {
+    match copy(&application(pid), c"AXEnhancedUserInterface") {
+        Ok(_) => true,
+        Err(Unread::Code(code)) => code != CANNOT_COMPLETE,
+        Err(_) => false, // Failed to construct the probe, no answer yet.
+    }
+}
+
+fn lookup_incarnation(pid: i32) -> std::io::Result<AppIncarnation> {
+    use std::io::{Error, ErrorKind};
+    if pid <= 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: proc_bsdinfo contains only integer and byte array fields.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: the flavor matches the exact layout and length of the writable
+    // buffer. The kernel does not retain it.
+    let count =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if count <= 0 {
+        return Err(Error::last_os_error());
+    }
+    if count != size {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    Ok(AppIncarnation {
+        pid,
+        started_at_us: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+    })
+}
+
+pub(super) fn app_incarnation(pid: i32) -> Option<AppIncarnation> {
+    lookup_incarnation(pid).ok()
+}
+
+pub(super) fn check_incarnation(expected: AppIncarnation) -> IncarnationCheck {
+    match lookup_incarnation(expected.pid) {
+        Ok(actual) if actual == expected => IncarnationCheck::Same,
+        Ok(_) => IncarnationCheck::Different,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => IncarnationCheck::Different,
+        Err(_) => IncarnationCheck::Unavailable,
+    }
+}
+
 /// The event a flag read that gave no boolean is logged under.
 const UNREADABLE: &str = "ax: unreadable";
 
@@ -310,12 +423,10 @@ fn flag_value(
         },
         Err(unread) => (unread.token(), unread.error()),
         Ok(None) => return Ok(None),
-        Ok(Some(value)) if value.is(boolean_type()) => {
-            // SAFETY: a CFBoolean, checked by its type ID above.
-            return Ok(Some(unsafe { CFBooleanGetValue(value.raw()) } != 0));
-        }
-        // A value that is not a boolean cannot be read as one.
-        Ok(Some(_)) => ("not-a-boolean".to_string(), AxError::Other(FAILURE)),
+        Ok(Some(value)) => match bool_of(&value) {
+            Some(flag) => return Ok(Some(flag)),
+            None => ("not-a-boolean".to_string(), AxError::Other(FAILURE)),
+        },
     };
     // Escaped, so a name holding a NUL still logs as one line of text.
     sink.line(
@@ -351,6 +462,7 @@ fn frame_with(
 pub(super) fn beep() {
     // SAFETY: NSBeep takes no arguments and needs no caller-owned state.
     unsafe { NSBeep() };
+    Stdout.line("beep: emitted", &[]);
 }
 
 /// `AXIsProcessTrusted`: this process's own grant, read now; prompts nothing.
@@ -427,15 +539,15 @@ impl Ax for SysAx {
     }
 
     fn app(&self, pid: i32) -> Element {
-        // SAFETY: any pid; the element it returns follows the Create rule.
-        Element(unsafe { Cf::take(AXUIElementCreateApplication(pid)) })
+        application(pid)
     }
 
     fn focused_window(&self, app: &Element) -> Result<Option<Element>, AxError> {
         let value = copy(app, c"AXFocusedWindow").map_err(Unread::error)?;
-        Ok(value
-            .filter(|v| v.is(element_type()))
-            .map(|v| Element(Some(v))))
+        Ok(value.filter(|v| v.is(element_type())).map(|v| Element {
+            value: Some(v),
+            pid: app.pid,
+        }))
     }
 
     fn windows(&self, app: &Element) -> Result<Vec<Element>, AxError> {
@@ -456,7 +568,10 @@ impl Ax for SysAx {
             unsafe {
                 let item = CFArrayGetValueAtIndex(list.raw(), index);
                 if !item.is_null() && CFGetTypeID(item) == element_type() {
-                    windows.push(Element(Cf::take(CFRetain(item))));
+                    windows.push(Element {
+                        value: Cf::take(CFRetain(item)),
+                        pid: app.pid,
+                    });
                 }
             }
         }
@@ -480,6 +595,21 @@ impl Ax for SysAx {
             .map_err(|_| Unread::NameHoldsNul)
             .and_then(|c| copy(el, &c));
         flag_value(&mut Stdout, name, read)
+    }
+
+    fn incarnation(&self, pid: i32) -> Option<AppIncarnation> {
+        app_incarnation(pid)
+    }
+
+    fn set_flag(&mut self, el: &Element, name: &str, value: bool) -> AxOutcome {
+        match CString::new(name) {
+            Ok(key) => set_bool(el, &key, value),
+            Err(_) => AxOutcome::Unavailable,
+        }
+    }
+
+    fn beep(&mut self) {
+        beep();
     }
 
     fn frame(&self, el: &Element) -> Result<WinRect, AxError> {
@@ -516,9 +646,12 @@ mod tests {
     fn the_calls_link_and_answer_without_messaging_another_process() {
         // The system-wide element: an AXUIElement, retained by a clone and
         // released by each drop.
-        // SAFETY: no arguments; the element follows the Create rule.
-        let system = Element(unsafe { Cf::take(AXUIElementCreateSystemWide()) });
-        assert!(system.0.as_ref().is_some_and(|e| e.is(element_type())));
+        let system = Element {
+            // SAFETY: no arguments. The element follows the Create rule.
+            value: unsafe { Cf::take(AXUIElementCreateSystemWide()) },
+            pid: 0,
+        };
+        assert!(system.value.as_ref().is_some_and(|e| e.is(element_type())));
         let again = system.clone();
         drop(system);
         drop(again);
@@ -732,8 +865,97 @@ mod tests {
         }
         // An element AX never made is refused before any message is sent.
         assert!(matches!(
-            copy(&Element(None), c"AXFullScreen"),
+            copy(
+                &Element {
+                    value: None,
+                    pid: 0
+                },
+                c"AXFullScreen"
+            ),
             Err(Unread::NoElement)
         ));
+    }
+
+    #[test]
+    fn this_process_is_identifiable() {
+        let pid = std::process::id() as i32;
+        let app = app_incarnation(pid).expect("kernel describes this process");
+        assert_eq!(app.pid, pid);
+        assert!(app.started_at_us > 0);
+    }
+
+    #[test]
+    fn same_process_identifies_identically() {
+        let pid = std::process::id() as i32;
+        let first = app_incarnation(pid).expect("kernel describes this process");
+        assert_eq!(app_incarnation(pid), Some(first));
+    }
+
+    #[test]
+    fn pid_zero_has_no_identity() {
+        assert_eq!(app_incarnation(0), None);
+    }
+
+    #[test]
+    fn check_incarnation_distinguishes_same_and_different_timestamp_and_gone_pid() {
+        let app = app_incarnation(std::process::id() as i32).expect("current process");
+        assert_eq!(check_incarnation(app), IncarnationCheck::Same);
+        assert_eq!(
+            check_incarnation(AppIncarnation {
+                started_at_us: app.started_at_us + 1,
+                ..app
+            }),
+            IncarnationCheck::Different
+        );
+        assert_eq!(
+            check_incarnation(AppIncarnation {
+                pid: i32::MAX,
+                ..app
+            }),
+            IncarnationCheck::Different
+        );
+    }
+
+    #[test]
+    fn bool_of_reads_both_cfboolean_and_cfnumber() {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFNumberCreate(alloc: CFTypeRef, kind: CFIndex, value: *const c_void) -> CFTypeRef;
+        }
+
+        // SAFETY: two immortal CFBoolean constants. Retain once for each Cf.
+        let booleans = unsafe { [kCFBooleanTrue, kCFBooleanFalse] };
+        for (raw, expected) in booleans.into_iter().zip([true, false]) {
+            // SAFETY: raw is the live CFBoolean above. Cf owns the new retain.
+            let value = unsafe { Cf::take(CFRetain(raw)) }.expect("a CFBoolean");
+            assert_eq!(bool_of(&value), Some(expected));
+        }
+        for (n, expected) in [(1_i32, true), (0, false), (42, true), (-1, true)] {
+            // SAFETY: kCFNumberSInt32Type (3) matches n. CFNumberCreate
+            // copies the integer, returning an owned reference.
+            let value = unsafe { Cf::take(CFNumberCreate(null(), 3, (&raw const n).cast())) }
+                .expect("a CFNumber");
+            assert_eq!(bool_of(&value), Some(expected));
+            let mut lines = Vec::<String>::new();
+            assert_eq!(
+                flag_value(&mut lines, "AXFullScreen", Ok(Some(value))),
+                Ok(Some(expected))
+            );
+            assert!(lines.is_empty());
+        }
+        // A nonzero integer can lose precision when converted to f64.
+        for large in [i64::MAX, (1 << 60) + 1] {
+            // SAFETY: kCFNumberSInt64Type (4) matches large. Create rule.
+            let value = unsafe { Cf::take(CFNumberCreate(null(), 4, (&raw const large).cast())) }
+                .expect("a CFNumber");
+            assert_eq!(bool_of(&value), Some(true), "{large}");
+        }
+        for (n, expected) in [(0.25_f64, true), (-0.0, false)] {
+            // SAFETY: kCFNumberFloat64Type (6) matches n. Create rule.
+            let value = unsafe { Cf::take(CFNumberCreate(null(), 6, (&raw const n).cast())) }
+                .expect("a CFNumber");
+            assert_eq!(bool_of(&value), Some(expected));
+        }
+        assert_eq!(bool_of(&cf_string(c"1").unwrap()), None);
     }
 }

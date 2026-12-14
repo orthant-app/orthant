@@ -1,4 +1,5 @@
 pub mod ax;
+pub mod eui;
 pub mod monitors;
 pub mod windows;
 

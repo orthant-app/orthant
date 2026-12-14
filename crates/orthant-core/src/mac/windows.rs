@@ -1,12 +1,16 @@
 //! macOS capture and placement decisions over the [`Ax`] trait.
-//! Native fullscreen and enhanced UI currently prevent placement.
+//! Refuse fullscreen at commit. Restore enhanced UI even after a failed placement.
 //!
 //! Every message here is synchronous IPC to the target app on the main
 //! thread, each bounded by [`MESSAGING_TIMEOUT_S`]; the first
 //! `CannotComplete` ends the capture or the placement, so a hung app costs one
 //! timeout, not one per message.
 
+use super::Generation;
 use super::ax::{Ax, AxError};
+use super::eui::{
+    AppIncarnation, AxOutcome, EuiDebtStore, EuiPlan, RestoreVerdict, eui_plan, restore_verdict,
+};
 use crate::geometry::WinRect;
 use crate::platform::DisplayInfo;
 use crate::target::{
@@ -24,7 +28,7 @@ pub const PLACEMENT_TOLERANCE: f64 = 2.0;
 pub const WINDOW_ROLE: &str = "AXWindow";
 /// Native fullscreen, read on the window.
 pub const FULL_SCREEN: &str = "AXFullScreen";
-/// Read on the app, never written.
+/// Read and restored on the application element.
 pub const ENHANCED_UI: &str = "AXEnhancedUserInterface";
 
 /// A captured window: its app's element, its own, and its process.
@@ -72,15 +76,7 @@ pub fn capture<A: Ax>(
         Some(window) => window,
         None => first_window(ax, &app)?,
     };
-    // From here the window is chosen: one that closed meanwhile is no window.
-    match ax.flag(&window, FULL_SCREEN) {
-        Ok(Some(true)) => return Err(CaptureRefusal::Unsupported("fullscreen")),
-        Err(AxError::CannotComplete) => return Err(CaptureRefusal::NotAnswering),
-        Err(AxError::InvalidElement) => return Err(CaptureRefusal::NoWindow),
-        // Absent, false, or unreadable for any other reason: not fullscreen,
-        // as 1.2.0's `boolAttribute` reads it.
-        Ok(_) | Err(AxError::Other(_)) => {}
-    }
+    // Fullscreen is checked only at commit. A readable window opens the grid.
     let frame = match ax.frame(&window) {
         Ok(frame) => frame,
         Err(AxError::CannotComplete) => return Err(CaptureRefusal::NotAnswering),
@@ -141,39 +137,94 @@ fn ended(error: AxError) -> Option<PlaceOutcome> {
     }
 }
 
-/// Places the captured window at `rect` (`applyFrame`), and says what
-/// happened. Every path returns an outcome. In order: fullscreen, refused;
-/// `AXEnhancedUserInterface` on the app, refused when on or unreadable; one
-/// pass; a verify read, and one more pass if the frame did not match on origin
-/// and size; a final read, placed when the origin matches. Nothing is ever
-/// written but the window's size and position.
-pub fn apply_frame<A: Ax>(ax: &mut A, target: &MacTarget<A::El>, rect: WinRect) -> PlaceOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferredEuiRestore {
+    pub incarnation: AppIncarnation,
+    pub generation: Generation,
+}
+
+pub type ApplyResult = (PlaceOutcome, Option<DeferredEuiRestore>);
+
+/// Place synchronously. On failure, leave any still-owed restore with the
+/// store and return its token to the host for off-main probing.
+pub fn apply_frame<A: Ax, S: EuiDebtStore<A::El>>(
+    ax: &mut A,
+    store: &mut S,
+    target: &MacTarget<A::El>,
+    rect: WinRect,
+) -> ApplyResult {
+    let fail = |reason| PlaceOutcome::Failed {
+        reason,
+        landed: None,
+    };
     let window = &target.window;
-    // The first message, so the cheapest place to learn the app stopped answering.
     match ax.flag(window, FULL_SCREEN) {
-        Ok(Some(true)) => return PlaceOutcome::Refused(PlaceRefusal::Fullscreen),
-        Ok(_) => {}
-        // Any other error reads as not fullscreen.
-        Err(error) => {
-            if let Some(outcome) = ended(error) {
-                return outcome;
-            }
+        Ok(Some(true)) => {
+            ax.beep();
+            return (PlaceOutcome::Refused(PlaceRefusal::Fullscreen), None);
         }
+        Err(error) if let Some(outcome) = ended(error) => return (outcome, None),
+        _ => {}
     }
-    // Ordinary apps answer an absent code here, not false. On, or unreadable:
-    // the writes would run against it, and the app never turns it off.
-    match ax.flag(&target.app, ENHANCED_UI) {
-        Ok(None | Some(false)) => {}
-        Ok(Some(true)) => return PlaceOutcome::Refused(PlaceRefusal::Unsupported("enhanced-ui")),
-        Err(error) => {
-            return ended(error).unwrap_or(PlaceOutcome::Refused(PlaceRefusal::Unsupported(
-                "enhanced-ui-unreadable",
-            )));
+
+    let app = ax.incarnation(target.pid);
+    let owed = app.is_some_and(|id| store.claim(id));
+    let mut defer = || {
+        app.map(|incarnation| DeferredEuiRestore {
+            incarnation,
+            generation: store.defer(incarnation, target.app.clone()),
+        })
+    };
+
+    let read = ax.flag(&target.app, ENHANCED_UI);
+    let (is_on, outcome) = match read {
+        Ok(Some(value)) => (value, AxOutcome::Ok),
+        Ok(None) => (false, AxOutcome::Gone),
+        Err(AxError::InvalidElement) => return (fail(PlaceFailure::TargetGone), None),
+        Err(error) => (false, error.into()),
+    };
+    let must_restore = match eui_plan(owed, outcome, is_on, app.is_some()) {
+        EuiPlan::Abandon { re_defer } => {
+            let reason = if read == Err(AxError::CannotComplete) {
+                PlaceFailure::NotAnswering
+            } else {
+                PlaceFailure::EuiUnavailable
+            };
+            return (fail(reason), if re_defer { defer() } else { None });
         }
+        EuiPlan::PlaceOnly => false,
+        EuiPlan::RestoreAfter => true,
+        EuiPlan::DisableThenRestore => match ax.set_flag(&target.app, ENHANCED_UI, false) {
+            AxOutcome::Ok => true,
+            AxOutcome::Gone => false,
+            AxOutcome::Unavailable => return (fail(PlaceFailure::EuiDisableFailed), None),
+        },
+    };
+
+    // Never spend another messaging timeout on a restore after a hang.
+    if let Err(outcome) = write_frame(ax, window, rect) {
+        return (outcome, if must_restore { defer() } else { None });
     }
-    if let Err(outcome) = set_frame_once(ax, window, rect) {
-        return outcome;
+    if must_restore
+        && restore_verdict(ax.set_flag(&target.app, ENHANCED_UI, true)) == RestoreVerdict::Retry
+    {
+        return (fail(PlaceFailure::EuiRestoreDeferred), defer());
     }
+
+    // What landed decides, by origin: an app at its minimum size is placed.
+    let outcome = match ax.frame(window) {
+        Ok(landed) if origin_matches(landed, rect) => PlaceOutcome::Placed { landed },
+        Ok(landed) => PlaceOutcome::Failed {
+            reason: PlaceFailure::DidNotLand,
+            landed: Some(landed),
+        },
+        Err(error) => ended(error).unwrap_or_else(|| fail(PlaceFailure::DidNotLand)),
+    };
+    (outcome, None)
+}
+
+fn write_frame<A: Ax>(ax: &mut A, window: &A::El, rect: WinRect) -> Result<(), PlaceOutcome> {
+    set_frame_once(ax, window, rect)?;
     // Verify, and re-assert once if the frame did not take: a move onto a
     // display of another backing scale lets macOS resize the window after the
     // position lands. One retry only, as an app at its minimum size never
@@ -181,25 +232,14 @@ pub fn apply_frame<A: Ax>(ax: &mut A, target: &MacTarget<A::El>, rect: WinRect) 
     let took = match ax.frame(window) {
         Ok(frame) => frame_matches(frame, rect),
         Err(error) => match ended(error) {
-            Some(outcome) => return outcome,
+            Some(outcome) => return Err(outcome),
             None => false,
         },
     };
-    if !took && let Err(outcome) = set_frame_once(ax, window, rect) {
-        return outcome;
+    if !took {
+        set_frame_once(ax, window, rect)?;
     }
-    // What landed decides, by origin: an app at its minimum size is placed.
-    match ax.frame(window) {
-        Ok(landed) if origin_matches(landed, rect) => PlaceOutcome::Placed { landed },
-        Ok(landed) => PlaceOutcome::Failed {
-            reason: PlaceFailure::DidNotLand,
-            landed: Some(landed),
-        },
-        Err(error) => ended(error).unwrap_or(PlaceOutcome::Failed {
-            reason: PlaceFailure::DidNotLand,
-            landed: None,
-        }),
-    }
+    Ok(())
 }
 
 /// One size, position, size, position pass (`setFrameOnce`). The leading size
@@ -243,11 +283,16 @@ mod tests {
     use super::*;
     use crate::mac::ax::fake::{Call, FakeAx};
     use crate::mac::ax::{FAILURE, attribute_absent, flag_error};
+    use crate::mac::eui::{AppIncarnation, EuiRestoreLedger};
     use crate::platform::Rect;
     use crate::session::DisplayId;
     use AxError::{CannotComplete, InvalidElement, Other};
 
     const PID: i32 = 4242;
+    const PROCESS: AppIncarnation = AppIncarnation {
+        pid: PID,
+        started_at_us: 123,
+    };
     /// This process.
     const OWN: i32 = 77;
     const APP: u32 = FakeAx::APP;
@@ -274,7 +319,26 @@ mod tests {
     }
 
     fn fake() -> FakeAx {
-        FakeAx::with_window(PID, "Text Editor", WIN, FRAME)
+        let mut ax = FakeAx::with_window(PID, "Text Editor", WIN, FRAME);
+        ax.incarnation = Some(PROCESS);
+        ax
+    }
+
+    fn enhanced() -> FakeAx {
+        let mut ax = fake();
+        ax.flags.insert((APP, ENHANCED_UI), Ok(Some(true)));
+        ax
+    }
+
+    fn eui(value: bool) -> Call {
+        Call::SetFlag(APP, ENHANCED_UI.into(), value)
+    }
+
+    fn place(ax: &mut FakeAx) -> PlaceOutcome {
+        let (outcome, deferred) =
+            apply_frame(ax, &mut EuiRestoreLedger::default(), &target(), WANT);
+        assert_eq!(deferred, None, "unexpected pending restore");
+        outcome
     }
 
     fn target() -> MacTarget<u32> {
@@ -320,7 +384,6 @@ mod tests {
             Call::App(PID),
             Call::FocusedWindow(APP),
             Call::Role(window),
-            flag(window, FULL_SCREEN),
             Call::Frame(window),
         ]
     }
@@ -412,7 +475,6 @@ mod tests {
                 Call::Windows(APP),
                 Call::Role(DESKTOP),
                 Call::Role(REAL),
-                flag(REAL, FULL_SCREEN),
                 Call::Frame(REAL),
             ]
         );
@@ -453,21 +515,23 @@ mod tests {
             Some(CaptureRefusal::NoWindow)
         );
         assert_eq!(ax.calls(), [Call::Trusted, Call::Frontmost]);
-        // The chosen window closes while it is captured: at its fullscreen
-        // read, then at its frame read. No window, not an unreadable frame.
-        for at in [5, 6] {
+        // The chosen window closes at its frame read, either on the focused
+        // path or after falling back to the window list.
+        for fallback in [false, true] {
             let mut ax = fake();
+            let mut path = focused_path(WIN);
+            if fallback {
+                ax.focused = Ok(None);
+                path.insert(4, Call::Windows(APP));
+            }
+            let at = path.len() - 1;
             ax.fail_at = Some((at, InvalidElement));
             assert_eq!(
                 capture(&ax, OWN, &displays()).err(),
                 Some(CaptureRefusal::NoWindow),
                 "closed at call {at}"
             );
-            assert_eq!(
-                ax.calls(),
-                focused_path(WIN)[..=at],
-                "nothing read after it"
-            );
+            assert_eq!(ax.calls(), path, "nothing read after it");
         }
     }
 
@@ -494,8 +558,9 @@ mod tests {
         for at in 3..10 {
             let mut ax = FakeAx::with_window(PID, "Finder", 11, FRAME);
             ax.focused = Ok(Some(5));
-            ax.windows = Ok(vec![5, 11]);
+            ax.windows = Ok(vec![5, 6, 11]);
             ax.roles.insert(5, Ok("AXScrollArea".into()));
+            ax.roles.insert(6, Ok("AXGroup".into()));
             ax.fail_at = Some((at, CannotComplete));
             assert_eq!(
                 capture(&ax, OWN, &displays()).err(),
@@ -512,33 +577,43 @@ mod tests {
     }
 
     #[test]
-    fn capture_refuses_a_fullscreen_window_and_an_unreadable_frame() {
+    fn capture_allows_fullscreen_window_and_apply_refuses_with_beep() {
         let mut ax = fake();
         ax.flags.insert((WIN, FULL_SCREEN), Ok(Some(true)));
+        let captured = capture(&ax, OWN, &displays()).expect("fullscreen opens the grid");
+        assert_eq!(captured.frame, FRAME);
+        assert_eq!(ax.calls(), focused_path(WIN));
+        ax.calls.borrow_mut().clear();
         assert_eq!(
-            capture(&ax, OWN, &displays()).err(),
-            Some(CaptureRefusal::Unsupported("fullscreen"))
+            apply_frame(
+                &mut ax,
+                &mut EuiRestoreLedger::default(),
+                &captured.target,
+                WANT
+            ),
+            (PlaceOutcome::Refused(PlaceRefusal::Fullscreen), None)
         );
-        assert_eq!(
-            ax.calls(),
-            focused_path(WIN)[..6],
-            "no frame read for a fullscreen window"
-        );
-        let mut ax = fake();
-        ax.unreadable.insert(WIN, Other(FAILURE));
-        assert_eq!(
-            capture(&ax, OWN, &displays()).err(),
-            Some(CaptureRefusal::FrameUnreadable)
-        );
+        assert_eq!(ax.calls(), [flag(WIN, FULL_SCREEN), Call::Beep]);
+    }
+
+    #[test]
+    fn capture_refuses_an_unreadable_frame_even_when_fullscreen() {
+        for fullscreen in [false, true] {
+            let mut ax = fake();
+            ax.flags.insert((WIN, FULL_SCREEN), Ok(Some(fullscreen)));
+            ax.unreadable.insert(WIN, Other(FAILURE));
+            assert_eq!(
+                capture(&ax, OWN, &displays()).err(),
+                Some(CaptureRefusal::FrameUnreadable)
+            );
+            assert_eq!(ax.calls(), focused_path(WIN));
+        }
     }
 
     #[test]
     fn apply_sets_size_position_size_position() {
         let mut ax = fake();
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            PlaceOutcome::Placed { landed: WANT }
-        );
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
         // Matched after the first pass: no second pass; the final read decides.
         assert_eq!(
             ax.calls(),
@@ -547,13 +622,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_stops_at_the_first_cannot_complete() {
+    fn apply_stops_immediately_on_cannot_complete_and_returns_not_answering() {
         let mut ax = fake();
         ax.fail_at = Some((2, CannotComplete));
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::NotAnswering, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::NotAnswering, None));
         assert_eq!(ax.writes().len(), 1, "one write counted");
         assert_eq!(ax.calls().len(), 3, "nothing after it");
         // Anywhere on the longest path (a window that never moves: two
@@ -563,7 +635,7 @@ mod tests {
             ax.frozen = true;
             ax.fail_at = Some((at, CannotComplete));
             assert_eq!(
-                apply_frame(&mut ax, &target(), WANT),
+                place(&mut ax),
                 failed(PlaceFailure::NotAnswering, None),
                 "at call {at}"
             );
@@ -577,10 +649,7 @@ mod tests {
         // An app that stopped answering after the capture: no write at all.
         let mut ax = fake();
         ax.dead.insert(APP, CannotComplete);
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::NotAnswering, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::NotAnswering, None));
         assert_eq!(ax.calls(), preflight());
     }
 
@@ -589,7 +658,7 @@ mod tests {
         let mut ax = fake();
         ax.frozen = true;
         assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
+            place(&mut ax),
             failed(PlaceFailure::DidNotLand, Some(FRAME))
         );
         assert_eq!(ax.writes().len(), 8, "two passes, not three");
@@ -612,10 +681,7 @@ mod tests {
         let mut ax = fake();
         ax.size_refused = Some(Other(FAILURE));
         let landed = WinRect::new(WANT.x, WANT.y, FRAME.width, FRAME.height);
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            PlaceOutcome::Placed { landed }
-        );
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed });
         assert_eq!(
             ax.writes().len(),
             8,
@@ -629,7 +695,7 @@ mod tests {
         ax.nudge = (0.0, 3.0);
         let landed = WinRect::new(WANT.x, WANT.y + 3.0, WANT.width, WANT.height);
         assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
+            place(&mut ax),
             failed(PlaceFailure::DidNotLand, Some(landed))
         );
         assert_eq!(ax.writes().len(), 8);
@@ -640,30 +706,32 @@ mod tests {
         let mut ax = fake();
         ax.flags.insert((WIN, FULL_SCREEN), Ok(Some(true)));
         assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
+            place(&mut ax),
             PlaceOutcome::Refused(PlaceRefusal::Fullscreen)
         );
-        assert_eq!(ax.calls(), [flag(WIN, FULL_SCREEN)]);
+        assert_eq!(ax.calls(), [flag(WIN, FULL_SCREEN), Call::Beep]);
     }
 
     #[test]
-    fn apply_refuses_enhanced_ui_and_never_writes_it() {
-        // On: refused. The calls are only the two reads: no write of any
-        // kind, to the app or the window.
-        let mut ax = fake();
-        ax.flags.insert((APP, ENHANCED_UI), Ok(Some(true)));
+    fn apply_disables_eui_before_writes_and_restores_after() {
+        let mut ax = enhanced();
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
         assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            PlaceOutcome::Refused(PlaceRefusal::Unsupported("enhanced-ui"))
+            ax.calls(),
+            calls_of(&[
+                &preflight(),
+                &[eui(false)],
+                &pass(),
+                &[Call::Frame(WIN), eui(true), Call::Frame(WIN)],
+            ])
         );
-        assert_eq!(ax.calls(), preflight());
-        // Unreadable for any reason but the two that end a placement: refused.
+    }
+
+    #[test]
+    fn apply_reports_eui_unavailable_without_any_writes_on_unexplained_read_failure() {
         let mut ax = fake();
         ax.flags.insert((APP, ENHANCED_UI), Err(Other(FAILURE)));
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            PlaceOutcome::Refused(PlaceRefusal::Unsupported("enhanced-ui-unreadable"))
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::EuiUnavailable, None));
         assert_eq!(ax.calls(), preflight());
     }
 
@@ -672,27 +740,18 @@ mod tests {
         // The window closed after the capture: its first read says so.
         let mut ax = fake();
         ax.dead.insert(WIN, InvalidElement);
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::TargetGone, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::TargetGone, None));
         assert_eq!(ax.calls(), [flag(WIN, FULL_SCREEN)], "zero writes");
         // The app quit: its flag read says so.
         let mut ax = fake();
         ax.dead.insert(APP, InvalidElement);
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::TargetGone, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::TargetGone, None));
         assert_eq!(ax.calls(), preflight(), "zero writes");
         // The window closes mid-pass: its first write is refused, and nothing
         // more is written, to it or to any other element.
         let mut ax = fake();
         ax.fail_at = Some((2, InvalidElement));
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::TargetGone, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::TargetGone, None));
         assert_eq!(ax.calls(), calls_of(&[&preflight(), &pass()[..1]]));
     }
 
@@ -702,18 +761,12 @@ mod tests {
         // pass is re-asserted, and the final read decides nothing landed.
         let mut ax = fake();
         ax.unreadable.insert(WIN, Other(FAILURE));
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::DidNotLand, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::DidNotLand, None));
         assert_eq!(ax.writes().len(), 8);
         // The verify read matched and the final read fails: still not placed.
         let mut ax = fake();
         ax.fail_at = Some((7, Other(FAILURE)));
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            failed(PlaceFailure::DidNotLand, None)
-        );
+        assert_eq!(place(&mut ax), failed(PlaceFailure::DidNotLand, None));
         assert_eq!(
             ax.calls(),
             calls_of(&[&preflight(), &pass(), &[Call::Frame(WIN), Call::Frame(WIN)]])
@@ -802,7 +855,6 @@ mod tests {
                 Call::FocusedWindow(APP),
                 Call::Windows(APP),
                 Call::Role(WIN),
-                flag(WIN, FULL_SCREEN),
                 Call::Frame(WIN),
             ]
         );
@@ -839,7 +891,7 @@ mod tests {
             let mut ax = fake();
             ax.flags.insert((APP, ENHANCED_UI), answer);
             assert_eq!(
-                apply_frame(&mut ax, &target(), WANT),
+                place(&mut ax),
                 PlaceOutcome::Placed { landed: WANT },
                 "{answer:?}"
             );
@@ -853,12 +905,10 @@ mod tests {
         ax.flags.insert((WIN, FULL_SCREEN), Err(Other(FAILURE)));
         let c = capture(&ax, OWN, &displays()).expect("captured");
         assert_eq!(c.target.window, WIN);
+        assert_eq!(ax.calls(), focused_path(WIN));
         let mut ax = fake();
         ax.flags.insert((WIN, FULL_SCREEN), Err(Other(FAILURE)));
-        assert_eq!(
-            apply_frame(&mut ax, &target(), WANT),
-            PlaceOutcome::Placed { landed: WANT }
-        );
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
         assert_eq!(ax.writes(), pass());
     }
 
@@ -877,7 +927,7 @@ mod tests {
                     let mut ax = fake();
                     ax.frozen = frozen;
                     ax.fail_at = Some((at, error));
-                    let outcome = apply_frame(&mut ax, &target(), WANT);
+                    let outcome = place(&mut ax);
                     let case = format!("frozen={frozen} at={at} {error:?}");
                     let calls = ax.calls();
                     assert!(
@@ -910,6 +960,177 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn apply_aborts_without_frame_writes_when_eui_disable_is_unavailable() {
+        for error in [CannotComplete, Other(FAILURE)] {
+            let mut ax = enhanced();
+            ax.fail_at = Some((2, error));
+            assert_eq!(place(&mut ax), failed(PlaceFailure::EuiDisableFailed, None));
+            assert_eq!(ax.calls(), calls_of(&[&preflight(), &[eui(false)]]));
+        }
+    }
+
+    #[test]
+    fn apply_defers_eui_restore_when_target_hangs_mid_placement() {
+        // Either pass, or the verify read. A timeout must be the final message.
+        let calls = calls_of(&[
+            &preflight(),
+            &[eui(false)],
+            &pass(),
+            &[Call::Frame(WIN)],
+            &pass(),
+        ]);
+        for at in 3..calls.len() {
+            let mut ax = enhanced();
+            ax.frozen = true;
+            ax.fail_at = Some((at, CannotComplete));
+            let mut ledger = EuiRestoreLedger::default();
+            let (outcome, deferred) = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+            assert_eq!(outcome, failed(PlaceFailure::NotAnswering, None));
+            assert_eq!(ax.calls(), calls[..=at]);
+            let restore = deferred.expect("hung with EUI off");
+            assert_eq!(restore.incarnation, PROCESS);
+            assert!(ledger.owns(PROCESS, restore.generation));
+        }
+    }
+
+    #[test]
+    fn apply_claims_owed_debt_and_restores_without_extra_disable_when_still_off() {
+        let mut ax = fake();
+        ax.flags.insert((APP, ENHANCED_UI), Ok(Some(false)));
+        let mut ledger = EuiRestoreLedger::default();
+        let old = ledger.owe(PROCESS);
+        assert_eq!(
+            apply_frame(&mut ax, &mut ledger, &target(), WANT),
+            (PlaceOutcome::Placed { landed: WANT }, None)
+        );
+        assert!(!ledger.owns(PROCESS, old));
+        assert!(!ledger.claim(PROCESS));
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[
+                &preflight(),
+                &pass(),
+                &[Call::Frame(WIN), eui(true), Call::Frame(WIN)]
+            ])
+        );
+    }
+
+    #[test]
+    fn apply_disables_again_when_owed_debt_was_turned_back_on_externally() {
+        let mut ax = enhanced();
+        let mut ledger = EuiRestoreLedger::default();
+        let old = ledger.owe(PROCESS);
+        assert_eq!(
+            apply_frame(&mut ax, &mut ledger, &target(), WANT),
+            (PlaceOutcome::Placed { landed: WANT }, None)
+        );
+        assert!(!ledger.owns(PROCESS, old));
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[
+                &preflight(),
+                &[eui(false)],
+                &pass(),
+                &[Call::Frame(WIN), eui(true), Call::Frame(WIN)]
+            ])
+        );
+    }
+
+    #[test]
+    fn apply_defers_eui_restore_when_final_restore_write_returns_unavailable() {
+        for error in [CannotComplete, Other(FAILURE)] {
+            let mut ax = enhanced();
+            ax.fail_at = Some((8, error));
+            let mut ledger = EuiRestoreLedger::default();
+            let (outcome, deferred) = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+            assert_eq!(outcome, failed(PlaceFailure::EuiRestoreDeferred, None));
+            assert_eq!(
+                ax.calls(),
+                calls_of(&[
+                    &preflight(),
+                    &[eui(false)],
+                    &pass(),
+                    &[Call::Frame(WIN), eui(true)]
+                ])
+            );
+            let restore = deferred.expect("restore did not land");
+            assert_eq!(restore.incarnation, PROCESS);
+            assert!(ledger.owns(PROCESS, restore.generation));
+        }
+    }
+
+    #[test]
+    fn apply_leaves_eui_untouched_when_incarnation_is_unidentifiable() {
+        let mut ax = enhanced();
+        ax.incarnation = None;
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[&preflight(), &pass(), &[Call::Frame(WIN), Call::Frame(WIN)]])
+        );
+    }
+
+    #[test]
+    fn apply_reasserts_once_on_cross_display_size_mismatch_then_restores_eui() {
+        let mut ax = enhanced();
+        // macOS retained the old height on a cross-scale move.
+        ax.first_frame = Some(WinRect::new(WANT.x, WANT.y, WANT.width, FRAME.height));
+        assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
+        assert_eq!(
+            ax.calls(),
+            calls_of(&[
+                &preflight(),
+                &[eui(false)],
+                &pass(),
+                &[Call::Frame(WIN)],
+                &pass(),
+                &[eui(true), Call::Frame(WIN)]
+            ])
+        );
+    }
+
+    #[test]
+    fn unreadable_eui_re_defers_claimed_debt_but_a_missing_attribute_clears_it() {
+        for (error, reason) in [
+            (CannotComplete, PlaceFailure::NotAnswering),
+            (Other(FAILURE), PlaceFailure::EuiUnavailable),
+        ] {
+            let mut ax = fake();
+            ax.flags.insert((APP, ENHANCED_UI), Err(error));
+            let mut ledger = EuiRestoreLedger::default();
+            let old = ledger.owe(PROCESS);
+            let (outcome, deferred) = apply_frame(&mut ax, &mut ledger, &target(), WANT);
+            assert_eq!(outcome, failed(reason, None));
+            assert_eq!(ax.calls(), preflight());
+            let restore = deferred.expect("inherited debt");
+            assert!(!ledger.owns(PROCESS, old));
+            assert!(ledger.owns(PROCESS, restore.generation));
+            let mut ax = fake();
+            assert_eq!(
+                apply_frame(&mut ax, &mut ledger, &target(), WANT),
+                (PlaceOutcome::Placed { landed: WANT }, None)
+            );
+            assert_eq!(ax.writes(), pass());
+            assert!(!ledger.claim(PROCESS));
+        }
+    }
+
+    #[test]
+    fn a_disappearing_attribute_leaves_nothing_to_restore() {
+        for at in [2, 8] {
+            let mut ax = enhanced();
+            ax.fail_at = Some((at, Other(UNSUPPORTED)));
+            assert_eq!(place(&mut ax), PlaceOutcome::Placed { landed: WANT });
+            let mut calls = calls_of(&[&preflight(), &[eui(false)], &pass(), &[Call::Frame(WIN)]]);
+            if at == 8 {
+                calls.push(eui(true));
+            }
+            calls.push(Call::Frame(WIN));
+            assert_eq!(ax.calls(), calls);
         }
     }
 }

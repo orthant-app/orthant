@@ -11,6 +11,7 @@ use crate::target::{CaptureRefusal, Captured, PlaceOutcome, PlaceRefusal, Window
 use crate::timing::Press;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ControllerConfig {
@@ -595,6 +596,32 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         );
     }
 
+    fn summon_hotkey<X>(
+        &mut self,
+        host: &mut X,
+        pressed: Instant,
+        windows_now: Option<Instant>,
+        sink: &mut dyn Sink,
+    ) where
+        X: PanelHost<Panel = P> + WindowControl<Target = T>,
+    {
+        // A queued Windows hotkey may predate the current foreground app.
+        // Check the original Instant before Press clamps pre-start stamps.
+        // Leave busy and pending summons to their usual silent handling.
+        if self.live.is_none()
+            && self.pending.is_none()
+            && let Some(now) = windows_now
+            && now
+                .checked_duration_since(pressed)
+                .is_none_or(|age| age > Duration::from_secs(1))
+        {
+            sink.line("summon: outcome=stale", &[]);
+            host.beep();
+            return;
+        }
+        self.summon_now(host, Press::at(pressed), sink);
+    }
+
     /// Acts on one event from the foreground task.
     pub fn on_event<X>(&mut self, event: NativeEvent, host: &mut X, sink: &mut dyn Sink)
     where
@@ -602,7 +629,12 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
     {
         match event {
             NativeEvent::Hotkey { id, pressed } if id == HotkeyId::SUMMON => {
-                self.summon_now(host, Press::at(pressed), sink);
+                self.summon_hotkey(
+                    host,
+                    pressed,
+                    cfg!(target_os = "windows").then(Instant::now),
+                    sink,
+                );
             }
             NativeEvent::Hotkey { id, .. } => {
                 sink.line("hotkey: unknown", &[("id", id.0.to_string())]);
@@ -1385,6 +1417,74 @@ mod tests {
             ctl.summon(&mut host, P0, &ControllerConfig::default(), &mut lines),
             Summon::Shown { panels: 2, .. }
         ));
+    }
+
+    #[test]
+    fn only_windows_discards_a_delayed_native_summon() {
+        let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
+        let event = NativeEvent::Hotkey {
+            id: HotkeyId::SUMMON,
+            pressed: Instant::now() - Duration::from_secs(2),
+        };
+        ctl.on_event(event, &mut host, &mut Vec::new());
+        if cfg!(target_os = "windows") {
+            assert!(host.order.borrow().is_empty());
+            assert_eq!(host.beeps, 1);
+        } else {
+            assert_eq!((host.captures, host.opened, host.beeps), (1, 2, 0));
+        }
+    }
+
+    #[test]
+    fn windows_hotkeys_expire_only_after_one_second_and_reject_future_times() {
+        let now = Instant::now();
+        for (age_ms, accepted) in [(-1, false), (999, true), (1000, true), (1001, false)] {
+            let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
+            let mut lines = Vec::new();
+            let pressed = if age_ms < 0 {
+                now + Duration::from_millis(1)
+            } else {
+                now - Duration::from_millis(age_ms as u64)
+            };
+            ctl.summon_hotkey(&mut host, pressed, Some(now), &mut lines);
+            if accepted {
+                assert_eq!(
+                    (host.captures, host.opened, host.beeps),
+                    (1, 2, 0),
+                    "{age_ms}"
+                );
+                assert!(!ctl.hotkeys().grabbed.is_empty());
+            } else {
+                assert_eq!(
+                    (host.captures, host.opened, host.beeps),
+                    (0, 0, 1),
+                    "{age_ms}"
+                );
+                assert!(host.order.borrow().is_empty(), "no capture or grab");
+                assert_eq!(ctl.live_session(), None);
+                assert_eq!(lines, ["[orthant] summon: outcome=stale"]);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_stale_hotkeys_stay_silent_while_busy_or_placing() {
+        let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
+        let mut lines = Vec::new();
+        let now = Instant::now();
+        let old = now - Duration::from_secs(2);
+        // Carbon passes the handler entry time and has no Windows age limit.
+        ctl.summon_hotkey(&mut host, old, None, &mut lines);
+        assert_eq!(ctl.live_session(), Some(SessionId(1)));
+        ctl.summon_hotkey(&mut host, old, Some(now), &mut lines);
+        assert_eq!(lines.last().unwrap(), "[orthant] summon: outcome=busy id=1");
+        ctl.on_event(released(SessionId(1), commit_on(1)), &mut host, &mut lines);
+        ctl.summon_hotkey(&mut host, old, Some(now), &mut lines);
+        assert_eq!(
+            lines.last().unwrap(),
+            "[orthant] summon: outcome=busy-placing id=1"
+        );
+        assert_eq!((host.captures, host.opened, host.beeps), (1, 2, 0));
     }
 
     #[test]

@@ -428,6 +428,20 @@ impl Session {
         changed
     }
 
+    /// Abandon an interrupted pointer gesture without placing or dismissing.
+    /// A keyboard selection has no press lock and survives this check.
+    pub fn cancel_drag(&mut self) -> bool {
+        let Some(owner) = self.locked.take() else {
+            return false;
+        };
+        if let Some(panel) = self.panel_mut(owner) {
+            panel.anchor = None;
+            panel.focus = None;
+        }
+        self.spoken = None;
+        true
+    }
+
     /// A release (`_onPointerUp`): the block a press on `d` selected, or None
     /// when no press began a selection there.
     pub fn release(&mut self, d: DisplayId) -> Option<Commit> {

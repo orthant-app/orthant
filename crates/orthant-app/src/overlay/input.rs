@@ -43,8 +43,6 @@ pub struct PanelInput {
     session: SessionId,
     display: DisplayId,
     shared: SharedSession,
-    /// The button of the press that began a selection here, until its release.
-    held: Cell<Option<MouseButton>>,
     /// GPUI's window-hover flag as [`window_hover`](Self::window_hover) last
     /// read it.
     hovered: Cell<bool>,
@@ -60,7 +58,6 @@ impl PanelInput {
             session,
             display,
             shared,
-            held: Cell::new(None),
             hovered: Cell::new(false),
         }
     }
@@ -91,12 +88,8 @@ impl PanelInput {
         if self.ended() {
             return Step::default();
         }
-        // A press while one is held (another button, or a second pointing
-        // device) neither starts a selection nor cancels: the drag goes on.
-        if self.held.get().is_some() {
-            self.log_press(gpui, button, local, PressOutcome::Ignored, sink);
-            return Step::default();
-        }
+        // Only a primary press can start a drag. Its one shared lock lets
+        // every panel observe a cancellation, including the starting panel.
         // An inactive panel ignores the press, as Orthant's does (`if
         // (!widget.active) return`), decided before anything else changes.
         let primary = button == MouseButton::Left;
@@ -130,13 +123,10 @@ impl PanelInput {
                 send: Some(OverlayEvent::Dismissed(DismissReason::Hide)),
                 redraw: false,
             },
-            PressOutcome::Begin => {
-                self.held.set(Some(button));
-                Step {
-                    send: None,
-                    redraw: true,
-                }
-            }
+            PressOutcome::Begin => Step {
+                send: None,
+                redraw: true,
+            },
             PressOutcome::Ignored => Step::default(),
         }
     }
@@ -175,15 +165,24 @@ impl PanelInput {
         if self.ended() {
             return Step::default();
         }
+        if pressed {
+            return Step {
+                send: None,
+                redraw: self.shared.borrow_mut().drag(self.display, local),
+            };
+        }
+        // A physical move with no buttons means the primary up was lost.
+        let cancelled = self.shared.borrow_mut().cancel_drag();
+        let mut step = self.hover(local, sink);
+        step.redraw |= cancelled;
+        step
+    }
+
+    fn hover(&self, local: (f64, f64), sink: &mut dyn Sink) -> Step {
         let (entered, changed) = {
             let mut s = self.shared.borrow_mut();
-            if pressed {
-                (false, s.drag(self.display, local))
-            } else {
-                // `MouseRegion.onEnter` -> `becameActive`, then the hover.
-                let entered = s.pointer_entered(self.display);
-                (entered, s.hover(self.display, local))
-            }
+            let entered = s.pointer_entered(self.display);
+            (entered, s.hover(self.display, local))
         };
         if entered {
             // How the panel became active, so a grader can require hover.
@@ -214,29 +213,32 @@ impl PanelInput {
         sink: &mut dyn Sink,
     ) -> Step {
         let was = self.hovered.replace(hovered);
-        if !hover_entered(was, hovered, windows) {
+        if self.ended() || !hover_entered(was, hovered, windows) {
             return Step::default();
         }
-        self.moved(false, local, sink)
+        // The flag says nothing about buttons. A synthetic entry during a
+        // drag must leave the press lock alone.
+        self.hover(local, sink)
     }
 
     /// A release of `button` (as [`down`](Self::down) resolves it).
     pub fn up(&self, button: MouseButton) -> Step {
-        if self.ended() {
+        if self.ended() || button != MouseButton::Left {
             return Step::default();
         }
-        // Only the release of the button that began the selection ends it.
-        if self.held.get() != Some(button) {
-            return Step::default();
-        }
-        self.held.set(None);
-        let commit = self.shared.borrow_mut().release(self.display);
-        match commit {
-            Some(c) => Step {
-                send: Some(OverlayEvent::Commit(c)),
+        // GPUI on Windows calls ReleaseCapture before dispatching every
+        // up, including a secondary one. A primary up on a different panel
+        // ends the gesture but cannot commit the original panel's block.
+        let mut s = self.shared.borrow_mut();
+        match s.release(self.display) {
+            Some(commit) => Step {
+                send: Some(OverlayEvent::Commit(commit)),
                 redraw: true,
             },
-            None => Step::default(),
+            None => Step {
+                send: None,
+                redraw: s.cancel_drag(),
+            },
         }
     }
 }
@@ -580,6 +582,78 @@ mod tests {
         );
         assert!(lines.is_empty(), "{lines:?}");
         assert_eq!(s.borrow().active(), A);
+    }
+
+    #[test]
+    fn interrupted_drag_released_on_another_panel_never_places_on_a_later_click() {
+        use MouseButton::{Left, Right};
+
+        let s = shared();
+        let a = PanelInput::new(SessionId(1), A, s.clone());
+        let b = PanelInput::new(SessionId(1), B, s.clone());
+        let mut lines = Vec::new();
+        let start = cell(&s, A, 1, 1);
+        a.down(Left, Left, start, &mut lines);
+        a.moved(true, cell(&s, A, 3, 3), &mut lines);
+        // GPUI on Windows releases capture for the secondary up too.
+        assert_eq!(a.down(Right, Right, start, &mut lines), Step::default());
+        assert_eq!(a.up(Right), Step::default());
+        let across = cell(&s, B, 2, 2);
+        assert_eq!(
+            b.window_hover(true, true, across, &mut lines),
+            Step::default()
+        );
+        assert_eq!(b.moved(true, across, &mut lines), Step::default());
+        assert!(s.borrow().panel(A).unwrap().dragging);
+        let released = b.up(Left);
+        assert_eq!(released.send, None);
+        let outside = a.down(Left, Left, (4.0, 4.0), &mut lines);
+        assert_eq!(a.up(Left).send, None, "must not place the interrupted drag");
+        assert_eq!(
+            outside.send,
+            Some(OverlayEvent::Dismissed(DismissReason::Hide))
+        );
+        assert!(released.redraw);
+        assert_eq!(s.borrow().commit_current(), None);
+        assert!(!s.borrow().panel(A).unwrap().dragging);
+    }
+
+    #[test]
+    fn interrupted_drag_without_an_up_returns_to_hover_on_a_physical_move() {
+        use MouseButton::Left;
+
+        for display in [A, B] {
+            let s = shared();
+            let a = PanelInput::new(SessionId(1), A, s.clone());
+            let next = PanelInput::new(SessionId(1), display, s.clone());
+            let mut lines = Vec::new();
+            a.down(Left, Left, cell(&s, A, 1, 1), &mut lines);
+            let point = cell(&s, display, 3, 4);
+            assert_eq!(
+                next.window_hover(true, true, point, &mut lines),
+                Step::default()
+            );
+            assert!(s.borrow().panel(A).unwrap().dragging);
+            let step = next.moved(false, point, &mut lines);
+            assert!(step.redraw);
+            assert_eq!(step.send, None);
+            assert_eq!(s.borrow().active(), display);
+            assert!(!s.borrow().panel(A).unwrap().dragging);
+            assert_eq!(
+                s.borrow().panel(display).unwrap().block,
+                Some(CellBlock {
+                    c0: 3,
+                    c1: 3,
+                    r0: 4,
+                    r1: 4,
+                })
+            );
+            assert_eq!(a.up(Left).send, None);
+            next.down(Left, Left, point, &mut lines);
+            assert!(
+                matches!(next.up(Left).send, Some(OverlayEvent::Commit(c)) if c.display == display)
+            );
+        }
     }
 
     #[test]

@@ -19,9 +19,15 @@ without a trip through System Settings. Orthant needs **macOS 13+**.
 
 ### On Windows
 
-[Download the installer](/download/windows) (or `Orthant-…-setup.exe` from
-[the latest release](https://github.com/orthant-app/orthant/releases/latest)) and run it. It
-installs Orthant for your account only, with no administrator rights. Orthant needs
+If you have WinGet, run this command in PowerShell or Command Prompt.
+
+```powershell
+winget install Orthant.Orthant
+```
+
+Or [download and run the installer](/download/windows). You can also find it as
+`Orthant-…-setup.exe` on [the latest release](https://github.com/orthant-app/orthant/releases/latest).
+Both methods install Orthant for your account only, with no administrator rights. Orthant needs
 **Windows 11** or **Windows 10 (version 1809 or later)**, 64-bit.
 
 At first, Microsoft Defender SmartScreen may stop the installer with **Windows protected your
@@ -40,10 +46,10 @@ Every launch after this one is quieter: once permission is granted, Orthant star
 straight into the menu bar and gets on with it, which is what you want from something
 that is always running.
 
-**On Windows**, the installer's last page offers to launch Orthant, and the Start menu has it
-from then on. The first launch opens a short window showing the shortcuts to try; after that,
-Orthant lives in the **notification area** at the right of the taskbar. Windows 11 puts a new
-icon behind the **^** arrow there at first.
+**On Windows**, open Orthant from the **Start menu**. If you ran the installer by hand, you
+can also launch Orthant from its last page. The first launch shows you a few shortcuts to try.
+After that, Orthant lives in the **notification area** at the right of the taskbar. Windows 11
+puts a new icon behind the **^** arrow there at first.
 
 ## Grant Accessibility permission
 

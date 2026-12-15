@@ -36,8 +36,12 @@ clicking **−**.
 
 ## Windows
 
-Open **Settings ▸ Apps ▸ Installed apps** (**Apps & features** on older versions), find Orthant,
-and choose **Uninstall**. The uninstaller quits Orthant if it is running, then removes it
+```powershell
+winget uninstall Orthant.Orthant
+```
+
+Or open **Settings ▸ Apps ▸ Installed apps** (**Apps & features** on older versions), find
+Orthant, and choose **Uninstall**. The uninstaller quits Orthant if it is running, then removes it
 along with its "Launch at login" entry and the settings it keeps in the registry: the settings
 window's size and position, and the update settings. There is nothing to turn off first.
 

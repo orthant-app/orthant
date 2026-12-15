@@ -38,8 +38,8 @@ export function attachCopy(root: ParentNode): void {
         () => {
           // A rejected write is the one case where saying nothing would leave
           // the user believing they hold a command they do not.
-          button.textContent = 'Press ⌘C';
-          live.textContent = 'Copying failed. Select the command and press Command-C.';
+          button.textContent = 'Copy manually';
+          live.textContent = 'Copying failed. Select the command and copy it manually.';
         },
       );
       clearTimeout(reset);

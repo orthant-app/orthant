@@ -20,6 +20,15 @@ its tray menu gains **Update to Orthant …** with the new version's number, and
 the update and install it. Orthant closes, updates, and starts again with your settings as
 they were.
 
+If you installed with WinGet, you can still update from the tray. You can also use WinGet
+from the command line.
+
+```powershell
+winget upgrade Orthant.Orthant
+```
+
+New releases can appear in Orthant before they reach the WinGet catalog.
+
 ## Turning it off
 
 **Settings ▸ About ▸ Check for updates automatically.** With it off, Orthant never contacts

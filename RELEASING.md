@@ -192,8 +192,8 @@ When it finishes, verify:
   `Get-AuthenticodeSignature` reports it `Valid` with a `TimeStamperCertificate`;
 - `appcast-win.xml` (or `appcast-win-beta.xml`) lists the new `<sparkle:version>` with an
   `edSignature`;
-- for a stable, `bump-winget` opened a pull request to `microsoft/winget-pkgs`. Microsoft
-  validates and merges it, hours to days later; it is not part of this verification.
+- for a stable, `bump-winget` opened a pull request to `microsoft/winget-pkgs`. Microsoft's
+  review and catalog publication happen separately. Continue with step 7 while they run.
 
 **If a job fails after publication, use "Re-run failed jobs", never "Re-run all".** The
 first job deliberately rejects a tag whose release is already public rather than
@@ -249,6 +249,19 @@ miss.** It resolves the appcast live on a 5 minute TTL, so downloads keep workin
 the homepage shows the previous version. Do not use "the download works" as evidence
 that the site is up to date.
 
+## 9. Check WinGet after Microsoft publishes a stable update
+
+After the manifest merges, the WinGet catalog can still show the previous version.
+Once Microsoft marks the pull request as published, run these commands on Windows.
+
+```powershell
+winget source update --name winget
+winget show --id Orthant.Orthant --exact --source winget
+```
+
+Check the version, installer URL and SHA-256 against the Windows installer on the
+GitHub release.
+
 ---
 
 ## Things that have actually gone wrong
@@ -282,6 +295,6 @@ GitHub's certificate issuance. `npm run verify:live` checks this on every deploy
 On Windows the feed is compiled in the same way (`appcast-win.xml`, or
 `appcast-win-beta.xml` in a beta), and so is the installer's `AppId`, by which Windows and
 winget know an installed copy; a new one would install a second Orthant beside the first.
-The winget identifier, `Orthant.Orthant`, is permanent once Microsoft merges it. The
+The WinGet identifier, `Orthant.Orthant`, is permanent. The
 Authenticode signer is the one thing that can change without breaking an installed copy:
 nothing on Windows is keyed to it, though SmartScreen's reputation starts again.

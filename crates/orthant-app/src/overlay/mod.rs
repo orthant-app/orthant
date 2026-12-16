@@ -34,6 +34,13 @@ pub(crate) struct OpenBatch {
 }
 
 impl OpenBatch {
+    /// Called after closing every panel for the session. A synchronous
+    /// failure on a later display can leave earlier tasks queued. Drop
+    /// them and their shared deadline before another summon in this update.
+    pub(crate) fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
     pub(crate) fn session(&self) -> Option<SessionId> {
         self.tasks.first().map(|entry| entry.0)
     }
@@ -241,6 +248,10 @@ pub(crate) mod tests {
     }
 
     fn panel_open(id: u32) -> PanelOpen {
+        session_panel(SessionId(42), id)
+    }
+
+    fn session_panel(session: SessionId, id: u32) -> PanelOpen {
         use crate::platform::{DisplayInfo, Rect};
         use orthant_core::{controller::session_display, session::Session, timing::Press};
         let bounds = Rect {
@@ -255,7 +266,6 @@ pub(crate) mod tests {
             visible: bounds,
             scale: 1.0,
         };
-        let session = SessionId(42);
         let shared = Rc::new(std::cell::RefCell::new(Session::new(
             session,
             vec![session_display(&display)],
@@ -299,7 +309,7 @@ pub(crate) mod tests {
         batch: &mut OpenBatch,
         open: &PanelOpen,
         reveal: impl Fn() -> Result<(), String> + 'static,
-    ) {
+    ) -> gpui::AnyWindowHandle {
         use gpui::AppContext;
         let handle = cx.add_window(|_, _| gpui::Empty);
         let (events, _) = async_channel::unbounded();
@@ -314,6 +324,202 @@ pub(crate) mod tests {
                 })
                 .unwrap()
         });
+        handle.into()
+    }
+
+    #[gpui::test]
+    async fn partial_sync_failure_cannot_strand_the_next_queued_summon(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, RegisterError};
+        use orthant_core::{
+            bindings::default_bindings,
+            chord::KeyChord,
+            engine::{AppEngine, AppState, EngineHost},
+            geometry::WinRect,
+            identity::{AppIdentity, PlatformKind},
+            target::{CaptureRefusal, Captured, PlaceOutcome, WindowControl},
+            tray::TrayEntry,
+        };
+        use std::time::Instant;
+
+        struct Keys(Rc<Cell<bool>>);
+
+        impl Hotkeys for Keys {
+            fn register(&mut self, _: HotkeyId, _: &KeyChord) -> Result<(), RegisterError> {
+                Ok(())
+            }
+            fn unregister(&mut self, _: HotkeyId) {}
+            fn unregister_all_shortcuts(&mut self) {}
+            fn grab_overlay_keys(&mut self) -> bool {
+                !self.0.replace(true)
+            }
+            fn release_overlay_keys(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        struct Host<'a> {
+            cx: &'a mut gpui::TestAppContext,
+            opens: OpenBatch,
+        }
+
+        impl PanelHost for Host<'_> {
+            type Panel = gpui::AnyWindowHandle;
+            fn displays(&mut self) -> Vec<DisplayInfo> {
+                vec![panel_open(1).display, panel_open(2).display]
+            }
+            fn opens_async(&self) -> bool {
+                self.opens.session().is_some()
+            }
+            fn open(&mut self, open: &PanelOpen, _: &mut dyn Sink) -> Result<Self::Panel, String> {
+                if open.session == SessionId(2) && open.display.id == DisplayId(2) {
+                    return Err("disconnected".into());
+                }
+                Ok(replace(self.cx, &mut self.opens, open, || Ok(())))
+            }
+            fn close(&mut self, panel: Self::Panel) {
+                self.cx
+                    .update(|cx| panel.update(cx, |_, window, _| window.remove_window()))
+                    .unwrap();
+            }
+            fn end(&mut self) {
+                self.opens.cancel();
+            }
+            fn watch_clicks(&mut self, _: Option<u32>) {}
+            fn beep(&mut self) {}
+        }
+
+        const FRAME: WinRect = WinRect::new(0., 0., 720., 900.);
+        impl WindowControl for Host<'_> {
+            type Target = ();
+            fn capture(&mut self, _: &[DisplayInfo]) -> Result<Captured<()>, CaptureRefusal> {
+                Ok(Captured {
+                    target: (),
+                    app_name: "Editor".into(),
+                    pid: 42,
+                    frame: FRAME,
+                    display: DisplayId(1),
+                })
+            }
+            fn place(&mut self, _: SessionId, _: (), _: WinRect) {}
+        }
+
+        impl EngineHost for Host<'_> {
+            fn active_display(&mut self) -> Option<DisplayInfo> {
+                None
+            }
+            fn is_accessibility_trusted(&mut self) -> bool {
+                true
+            }
+            fn sync_tray(&mut self, _: &[TrayEntry]) {}
+            fn show_tray_menu(&mut self) {}
+            fn set_ax_polling(&mut self, _: bool) {}
+            fn request_or_open_accessibility(&mut self, _: bool) -> bool {
+                false
+            }
+            fn read_keyboard_labels(&mut self) -> std::collections::HashMap<u64, String> {
+                Default::default()
+            }
+            fn persist_state(&mut self, _: &AppState) {}
+            fn request_quit(&mut self, _: &'static str) {}
+        }
+
+        let identity = AppIdentity::dev();
+        let platform = PlatformKind::current();
+        let state = AppState {
+            settings: Default::default(),
+            bindings: default_bindings(platform, identity.hotkey_profile),
+            regions: Vec::new(),
+            onboarding: Default::default(),
+        };
+        let grabbed = Rc::new(Cell::new(false));
+        let mut engine = AppEngine::new(
+            identity,
+            platform,
+            state,
+            Keys(grabbed.clone()),
+            0.,
+            a11y::AnnouncePath::Off,
+        );
+        let mut host = Host {
+            cx,
+            opens: OpenBatch::default(),
+        };
+        let mut lines = Vec::<String>::new();
+        engine.start(&mut host, &mut lines);
+        let now = Instant::now();
+        // Both summons queue behind a direct placement. Its answer runs
+        // both opens in the same host update, before the pump can await.
+        for id in [1, 0, 0] {
+            engine.on_event(
+                NativeEvent::Hotkey {
+                    id: HotkeyId(id),
+                    pressed: now,
+                },
+                &mut host,
+                now,
+                &mut lines,
+            );
+        }
+        assert!(host.cx.windows().is_empty());
+        engine.on_event(
+            NativeEvent::Placed {
+                session: SessionId(1),
+                outcome: PlaceOutcome::Placed { landed: FRAME },
+            },
+            &mut host,
+            now,
+            &mut lines,
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|s| s.contains("summon: outcome=failed id=2 display=2"))
+        );
+        assert_eq!(
+            host.cx.windows().len(),
+            2,
+            "rollback left the first panel open"
+        );
+        crate::drain_open_batches(std::mem::take(&mut host.opens), |id, result| {
+            engine.finish_open(id, result, &mut host, now, &mut lines);
+            std::mem::take(&mut host.opens)
+        })
+        .await;
+        assert!(
+            lines
+                .iter()
+                .any(|s| s.contains("summon: outcome=shown id=3 panels=2")),
+            "{lines:?}"
+        );
+        engine.on_event(NativeEvent::ClickAway, &mut host, now, &mut lines);
+        assert!(!grabbed.get());
+        assert!(host.cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    async fn cancelled_reveal_does_not_shorten_the_next_sessions_deadline(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::time::Duration;
+        cx.skip_drawing();
+        let mut batch = OpenBatch::default();
+        let first = panel_open(1);
+        replace(cx, &mut batch, &first, || panic!("no frame"));
+        first.shared.borrow_mut().end();
+        batch.cancel();
+        let executor = cx.executor();
+        executor.advance_clock(Duration::from_millis(100));
+        let start = executor.now();
+        let second = session_panel(SessionId(43), 2);
+        replace(cx, &mut batch, &second, || panic!("no frame"));
+        let result = batch.finish().await;
+        assert_eq!(executor.now() - start, Duration::from_millis(750));
+        assert_eq!(
+            result,
+            Err((DisplayId(2), "resident reveal timed out".into()))
+        );
     }
 
     #[gpui::test]

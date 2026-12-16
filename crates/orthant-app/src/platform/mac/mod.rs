@@ -465,6 +465,7 @@ impl PanelHost for MacAppHost<'_> {
     }
 
     fn end(&mut self) {
+        self.opens.cancel();
         *self.notifier = None;
     }
 

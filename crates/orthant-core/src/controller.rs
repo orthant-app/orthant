@@ -2,7 +2,7 @@
 //! shared by all panels until dismissal or placement.
 
 use crate::a11y::{self, A11yAction, AnnounceKind, AnnouncePath, Words};
-use crate::geometry::WinRect;
+use crate::geometry::{DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, WinRect};
 use crate::log::{Sink, format_rect};
 use crate::platform::{self, Direction, HotkeyId, Hotkeys, NativeEvent, OverlayKey};
 use crate::selection::GridDirection;
@@ -13,10 +13,24 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ControllerConfig {
     /// Applied to both coordinates of the requested placement.
     pub rect_offset: f64,
+    pub grid_cols: u32,
+    pub grid_rows: u32,
+    pub gap: f64,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            rect_offset: 0.0,
+            grid_cols: DEFAULT_GRID_COLS,
+            grid_rows: DEFAULT_GRID_ROWS,
+            gap: 0.0,
+        }
+    }
 }
 
 /// The session every panel of one summon reads and feeds.
@@ -297,6 +311,29 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         &self.config
     }
 
+    /// Updates the settings for subsequent summons.
+    pub fn set_grid(&mut self, cols: u32, rows: u32, gap: f64) {
+        self.config.grid_cols = cols;
+        self.config.grid_rows = rows;
+        self.config.gap = gap;
+    }
+
+    pub fn is_placing(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn is_opening(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.opening.is_some())
+    }
+
+    /// Reserves an id from the sequence shared by summons and direct placements.
+    pub fn next_session_id(&mut self) -> SessionId {
+        self.last_id.0 += 1;
+        self.last_id
+    }
+
     /// The live session's id, if one is up.
     pub fn live_session(&self) -> Option<SessionId> {
         self.live.as_ref().map(|live| live.id)
@@ -368,8 +405,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
                 return Summon::NoTarget(refusal);
             }
         };
-        self.last_id.0 += 1;
-        let id = self.last_id;
+        let id = self.next_session_id();
         sink.line(
             "capture: outcome=captured",
             &[
@@ -400,7 +436,14 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         let active = pointer
             .filter(|p| displays.iter().any(|d| d.id == *p))
             .unwrap_or(displays[0].id);
-        let session = Session::new(id, displays.iter().map(session_display).collect(), active);
+        let session = Session::with_grid(
+            id,
+            displays.iter().map(session_display).collect(),
+            active,
+            config.grid_cols,
+            config.grid_rows,
+            config.gap,
+        );
         let shared = Rc::new(RefCell::new(session));
         // How the active panel was chosen; hover changes it later
         // (`overlay active: ... via=hover`, from the panel).
@@ -1638,7 +1681,10 @@ mod tests {
         // Through the controller: the offset is the summon's.
         let (mut ctl, mut host) = recorded(1, ControllerConfig::default());
         let mut lines: Vec<String> = Vec::new();
-        let config = ControllerConfig { rect_offset: 20.0 };
+        let config = ControllerConfig {
+            rect_offset: 20.0,
+            ..ControllerConfig::default()
+        };
         ctl.summon(&mut host, P0, &config, &mut lines);
         ctl.on_event(arrow(Direction::Right, false), &mut host, &mut lines);
         ctl.on_event(key(OverlayKey::Commit), &mut host, &mut lines);
@@ -2642,6 +2688,87 @@ mod tests {
     }
 
     #[test]
+    fn next_summon_uses_live_grid_settings_for_accessibility_and_placement() {
+        let (mut ctl, mut host) = recorded(1, ControllerConfig::default());
+        let mut lines = Vec::new();
+        ctl.set_grid(4, 4, 12.0);
+        assert_eq!(
+            ctl.summon_now(&mut host, P0, &mut lines),
+            Summon::Shown {
+                id: SessionId(1),
+                panels: 1
+            }
+        );
+        assert!(host.announced[0].2.contains("4 columns, 4 rows"));
+        let shared = ctl.session().unwrap();
+        // Changing settings while open applies to the next summon only.
+        ctl.set_grid(5, 3, 0.0);
+        {
+            let session = shared.borrow();
+            let panel = session.panel(DisplayId(1)).unwrap();
+            let facts = a11y::GridFacts {
+                app: FAKE_APP,
+                grid: session.grid(),
+                words: Words::current(),
+                a11y_active: true,
+            };
+            let node = a11y::grid_node(&panel, None, &facts, None).unwrap();
+            assert_eq!(
+                node.label,
+                format!("Window grid for {FAKE_APP}, 4 columns, 4 rows")
+            );
+        }
+
+        ctl.on_event(arrow(Direction::Right, false), &mut host, &mut lines);
+        ctl.on_event(key(OverlayKey::Commit), &mut host, &mut lines);
+        let want = if cfg!(target_os = "windows") {
+            WinRect::new(24.0, 24.0, 330.0, 195.0)
+        } else {
+            WinRect::new(12.0, 12.0, 345.0, 210.0)
+        };
+        assert_eq!(places(&host), [Op::Place(SessionId(1), FAKE_TARGET, want)]);
+        assert!(ctl.is_placing());
+        ctl.on_event(
+            NativeEvent::Placed {
+                session: SessionId(1),
+                outcome: PlaceOutcome::Placed { landed: want },
+            },
+            &mut host,
+            &mut lines,
+        );
+        assert!(!ctl.is_placing());
+
+        assert_eq!(
+            ctl.summon_now(&mut host, P0, &mut lines),
+            Summon::Shown {
+                id: SessionId(2),
+                panels: 1
+            }
+        );
+        assert_eq!(ctl.session().unwrap().borrow().grid(), (5, 3));
+    }
+
+    #[test]
+    fn reserved_session_ids_are_shared_and_opening_ends_on_completion() {
+        let (mut ctl, mut host) = recorded(1, ControllerConfig::default());
+        let mut lines = Vec::new();
+        host.opens_async = true;
+        assert!(!ctl.is_opening());
+        assert_eq!(ctl.next_session_id(), SessionId(1));
+        let id = SessionId(2);
+        assert_eq!(
+            ctl.summon_now(&mut host, P0, &mut lines),
+            Summon::Opening { id }
+        );
+        assert!(ctl.is_opening());
+        assert_eq!(
+            ctl.finish_open(id, Ok(()), &mut host, &mut lines),
+            Some(Summon::Shown { id, panels: 1 })
+        );
+        assert!(!ctl.is_opening());
+    }
+
+    #[test]
     fn async_panels_are_announced_only_after_the_entire_batch_opens() {
         let (ctl, mut host) = recorded(2, ControllerConfig::default());
         let mut ctl = ctl.with_announce(AnnouncePath::Native);
@@ -3349,7 +3476,13 @@ mod tests {
         // Capture on display 1, then use display 2's grid over a smaller,
         // inset work area with a negative origin and a different scale.
         for by_key in [false, true] {
-            let (mut ctl, mut host) = recorded(2, ControllerConfig { rect_offset: 11.0 });
+            let (mut ctl, mut host) = recorded(
+                2,
+                ControllerConfig {
+                    rect_offset: 11.0,
+                    ..ControllerConfig::default()
+                },
+            );
             host.displays[1].frame = Rect {
                 x: -1950.0,
                 y: -300.0,

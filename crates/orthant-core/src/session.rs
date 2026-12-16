@@ -225,7 +225,25 @@ impl Session {
     /// Orthant's default grid (6 by 6) with gaps off. An `active` that is not
     /// among `displays` falls back to the first.
     pub fn new(id: SessionId, displays: Vec<DisplayInfo>, active: DisplayId) -> Session {
-        let rows = DEFAULT_GRID_ROWS;
+        Self::with_grid(
+            id,
+            displays,
+            active,
+            DEFAULT_GRID_COLS,
+            DEFAULT_GRID_ROWS,
+            0.0,
+        )
+    }
+
+    /// Captures the live grid dimensions and gap for the lifetime of a summon.
+    pub fn with_grid(
+        id: SessionId,
+        displays: Vec<DisplayInfo>,
+        active: DisplayId,
+        cols: u32,
+        rows: u32,
+        gap: f64,
+    ) -> Session {
         let active = if displays.iter().any(|d| d.id == active) {
             active
         } else {
@@ -245,9 +263,9 @@ impl Session {
             panels,
             active,
             locked: None,
-            cols: DEFAULT_GRID_COLS,
+            cols,
             rows,
-            gap: 0.0,
+            gap,
             ended: false,
             spoken: None,
             spoken_seq: 0,
@@ -576,6 +594,30 @@ mod tests {
             scale: 1.5,
         };
         assert_eq!(Layout::for_display(&w, 6).size, (1920.0, 1200.0));
+    }
+
+    #[test]
+    fn custom_grid_changes_panel_layout_and_drag_geometry() {
+        let display = DisplayInfo {
+            id: A,
+            frame: WinRect::new(-300.0, 100.0, 1200.0, 360.0),
+            scale: 1.5,
+        };
+        let mut session = Session::with_grid(SessionId(7), vec![display], A, 4, 4, 12.0);
+        assert_eq!(session.grid(), (4, 4));
+        // The 4-row height floor wins over the proportional height (84).
+        assert_eq!(
+            session.panel(A).unwrap().layout.cells,
+            WinRect::new(260.0, 88.0, 280.0, 88.0)
+        );
+        assert_eq!(session.press(A, (365.0, 121.0), true), PressOutcome::Begin);
+        assert!(session.drag(A, (435.0, 143.0)));
+        let panel = session.panel(A).unwrap();
+        assert_eq!(panel.block, Some(block(1, 1, 2, 2)));
+        assert_eq!(panel.preview, Some(WinRect::new(209.0, 69.0, 382.0, 102.0)));
+        let commit = session.release(A).unwrap();
+        assert_eq!(commit.block, block(1, 1, 2, 2));
+        assert_eq!(commit.rect, WinRect::new(13.5, 203.5, 573.0, 153.0));
     }
 
     #[test]

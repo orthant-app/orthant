@@ -158,6 +158,7 @@ pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEv
             hotkeys,
             ControllerConfig {
                 rect_offset: flags.seed_rect_offset,
+                ..ControllerConfig::default()
             },
         )
         .with_announce(overlay::a11y::announce_path()),

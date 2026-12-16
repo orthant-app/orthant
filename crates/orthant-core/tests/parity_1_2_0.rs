@@ -1,6 +1,7 @@
 //! Temporary checks against the 1.2.0 sources. Retire at the 2.0 cutover.
 
 use orthant_core::chord::WINDOWS_OVERLAY_GRABS;
+use orthant_core::identity::AppIdentity;
 use orthant_core::win::foreground::{
     ForegroundMove, NOT_PLACEABLE_CLASSES, SHELL_SURFACES, describe, is_shell_surface,
 };
@@ -84,4 +85,36 @@ fn display_changes_match_the_1_2_0_runner() {
     assert!(source.contains("overlay_set_->OnDisplayChange(\"WM_DISPLAYCHANGE\")"));
     assert!(source.contains("if (wparam == SPI_SETWORKAREA && overlay_set_)"));
     assert!(source.contains("overlay_set_->OnDisplayChange(\"SPI_SETWORKAREA\")"));
+}
+
+#[test]
+fn production_identity_keeps_the_1_2_0_os_identifiers() {
+    let identity = AppIdentity::prod();
+    let main = include_str!("../../../windows/runner/main.cpp");
+    assert!(main.contains(&format!(
+        "CreateMutexW(nullptr, FALSE, L\"{}\")",
+        identity.win_mutex_name
+    )));
+    let runner = include_str!("../../../windows/runner/flutter_window.cpp");
+    assert!(runner.contains(&format!(
+        "RegisterWindowMessageW(L\"{}\")",
+        identity.win_quit_message
+    )));
+    let installer = include_str!("../../../windows/installer/orthant.iss");
+    assert!(installer.contains(&format!(
+        "RegisterWindowMessage('{}')",
+        identity.win_quit_message
+    )));
+    let login_item = include_str!("../../../lib/core/windows_login_item.dart");
+    assert!(login_item.contains(&format!(
+        "const kStartupValueName = '{}';",
+        identity.win_startup_value
+    )));
+    let hotkeys = include_str!("../../../macos/Runner/HotkeyManager.swift");
+    let (_, signature) = hotkeys.split_once("let signature: OSType = 0x").unwrap();
+    let signature = signature.split_whitespace().next().unwrap();
+    assert_eq!(
+        u32::from_str_radix(signature, 16).unwrap().to_be_bytes(),
+        identity.carbon_signature
+    );
 }

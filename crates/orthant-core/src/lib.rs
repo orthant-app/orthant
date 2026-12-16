@@ -3,15 +3,18 @@
 
 pub mod a11y;
 pub mod chord;
+pub mod commands;
 pub mod controller;
 pub mod fading;
 pub mod geometry;
+pub mod identity;
 pub mod log;
 pub mod mac;
 pub mod mods;
 pub mod platform;
 pub mod selection;
 pub mod session;
+pub mod settings;
 pub mod target;
 pub mod timing;
 pub mod win;

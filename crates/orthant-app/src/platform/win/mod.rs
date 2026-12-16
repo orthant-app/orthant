@@ -169,6 +169,7 @@ mod host {
                 keys,
                 ControllerConfig {
                     rect_offset: flags.seed_rect_offset,
+                    ..ControllerConfig::default()
                 },
             )
             .with_announce(overlay::a11y::announce_path()),

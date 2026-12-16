@@ -2,7 +2,7 @@ name: Rust
 
 on:
   push:
-    branches: [main]
+    branches: [main, rewrite]
     paths: &rust-paths
       - Cargo.toml
       - Cargo.lock
@@ -11,9 +11,18 @@ on:
       - 'tool/rust_*.sh'
       - .github/workflows/rust.yml
       # Inputs to the temporary 1.2.0 parity tests.
+      - assets/tray_icon.png
+      - assets/tray_icon.ico
       - lib/core/windows_capture.dart
+      - lib/core/windows_keys.dart
+      - lib/core/windows_login_item.dart
+      - lib/shortcuts/bindings.dart
+      - lib/shortcuts/region_commands.dart
+      - macos/Runner/HotkeyManager.swift
       - macos/Runner/OverlayPanel.swift
       - macos/Runner/Accessibility.swift
+      - windows/installer/orthant.iss
+      - windows/runner/main.cpp
       - windows/runner/flutter_window.cpp
       - windows/runner/windows_overlay_set.cpp
   pull_request:

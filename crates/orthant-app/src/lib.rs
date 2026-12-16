@@ -41,3 +41,20 @@ pub const MACHINE: &str = if cfg!(target_os = "windows") {
 
 /// The source commit `build.rs` embedded, when git was available at build time.
 pub const SOURCE: Option<&str> = option_env!("ORTHANT_SOURCE");
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tray_png_matches_original() {
+        let png: &[u8] = include_bytes!("../assets/tray_icon.png");
+        assert!(png == include_bytes!("../../../assets/tray_icon.png"));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn tray_ico_matches_original() {
+        let ico: &[u8] = include_bytes!("../assets/tray_icon.ico");
+        assert!(ico == include_bytes!("../../../assets/tray_icon.ico"));
+        assert!(ico.starts_with(&[0, 0, 1, 0]));
+    }
+}

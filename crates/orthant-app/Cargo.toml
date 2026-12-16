@@ -20,10 +20,16 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features =
 ] }
 async-channel = "=2.5.0"
 raw-window-handle = "=0.6.2"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.154"
+dirs = "=5.0.1"
+png = "=0.18.1"
+plist = "=1.10.5"
+tray-icon = { version = "=0.26.1", default-features = false }
+muda = { version = "=0.21.2", default-features = false }
 
 [dev-dependencies]
 orthant-core = { path = "../orthant-core", features = ["test-support"] }
-serde_json = "=1.0.154"
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

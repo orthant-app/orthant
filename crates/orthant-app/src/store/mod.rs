@@ -47,6 +47,34 @@ impl OsBaseDirs {
             Self::Windows { app_data } => app_data.join("Orthant").join(identity.win_app_dir),
         }
     }
+
+    // A production link can point out of a protected directory. Its target
+    // may look like an ordinary, single-link dev file, or not exist yet.
+    fn production_file_targets(&self) -> io::Result<Vec<PathBuf>> {
+        let identity = AppIdentity::prod();
+        let dir = self.state_dir(&identity);
+        let legacy = match self {
+            Self::Mac { library } => library
+                .join("Preferences")
+                .join(format!("{}.plist", identity.mac_bundle_id)),
+            Self::Windows { .. } => dir.join("shared_preferences.json"),
+        };
+        let mut targets = Vec::new();
+        for path in [dir.join("state.json"), dir.join("instance.lock"), legacy] {
+            let target = match fs::canonicalize(&path) {
+                Ok(target) => target,
+                Err(e) if confirmed_missing(&path, &e) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    // Resolve a dangling link relative to its own parent.
+                    let link = fs::read_link(&path)?;
+                    normalize(&path.with_file_name(link), &[])?
+                }
+                Err(e) => return Err(e),
+            };
+            targets.push(folded(&target)?);
+        }
+        Ok(targets)
+    }
 }
 
 pub type PathGuardError = io::Error;
@@ -89,14 +117,18 @@ impl StorePaths {
         let state_file = dir.join("state.json");
         let lock_file = dir.join("instance.lock");
         if !identity.auto_migrate_legacy {
-            for path in [&state_file, &lock_file] {
+            let targets = dirs.production_file_targets()?;
+            for path in [&state_file, &lock_file].into_iter().chain(source.iter()) {
+                let candidate = folded(path)?;
+                if targets.iter().any(|target| candidate.starts_with(target)) {
+                    return Err(invalid("dev path aliases a production file"));
+                }
                 check_file(path)?;
             }
-            if let Some(src) = &source {
-                check_file(src)?;
-                if folded(src)? == folded(&state_file)? || folded(src)? == folded(&lock_file)? {
-                    return Err(invalid("--migrate-from overlaps app files"));
-                }
+            if let Some(src) = &source
+                && (folded(src)? == folded(&state_file)? || folded(src)? == folded(&lock_file)?)
+            {
+                return Err(invalid("--migrate-from overlaps app files"));
             }
         }
         Ok(Self {
@@ -705,6 +737,91 @@ mod tests {
         link_file(&legacy, &alias).unwrap();
         reject(&dirs, &alias, false);
         assert_eq!(fs::read(&legacy).unwrap(), b"private");
+    }
+
+    #[test]
+    fn dev_rejects_external_targets_of_production_state_and_lock_links() {
+        let fixture = Fixture::new();
+        let outside = fixture.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        for (dirs, prod) in [
+            (
+                fixture.mac(),
+                "Library/Application Support/app.orthant.orthant",
+            ),
+            (fixture.windows(), "Roaming/Orthant/Orthant"),
+        ] {
+            let prod = fixture.0.join(prod);
+            fs::create_dir_all(&prod).unwrap();
+            for leaf in ["state.json", "instance.lock"] {
+                let target = outside.join(leaf);
+                fs::write(&target, "private").unwrap();
+                link_file(&target, prod.join(leaf)).unwrap();
+                reject(&dirs, &outside, true);
+                reject(&dirs, &target, false);
+                assert!(StorePaths::resolve(&AppIdentity::dev(), &Flags::default(), &dirs).is_ok());
+                assert_eq!(fs::read(&target).unwrap(), b"private");
+                fs::remove_file(prod.join(leaf)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn dev_rejects_external_targets_of_production_preferences_links() {
+        let fixture = Fixture::new();
+        for (dirs, prod, name) in [
+            (
+                fixture.mac(),
+                "Library/Preferences/app.orthant.orthant.plist",
+                "snapshot.plist",
+            ),
+            (
+                fixture.windows(),
+                "Roaming/Orthant/Orthant/shared_preferences.json",
+                "snapshot.json",
+            ),
+        ] {
+            let prod = fixture.0.join(prod);
+            fs::create_dir_all(prod.parent().unwrap()).unwrap();
+            let target = fixture.0.join(name);
+            fs::write(&target, "private").unwrap();
+            link_file(&target, &prod).unwrap();
+            reject(&dirs, &target, false);
+            assert!(StorePaths::resolve(&AppIdentity::dev(), &Flags::default(), &dirs).is_ok());
+            assert_eq!(fs::read(&target).unwrap(), b"private");
+        }
+    }
+
+    #[test]
+    fn dev_rejects_external_targets_of_dangling_production_links_before_creation() {
+        let fixture = Fixture::new();
+        let outside = fixture.0.join("missing");
+        for (dirs, prod) in [
+            (
+                fixture.mac(),
+                "Library/Application Support/app.orthant.orthant/state.json",
+            ),
+            (fixture.windows(), "Roaming/Orthant/Orthant/state.json"),
+        ] {
+            let prod = fixture.0.join(prod);
+            fs::create_dir_all(prod.parent().unwrap()).unwrap();
+            let relative = Path::new("..")
+                .join("..")
+                .join("..")
+                .join("missing")
+                .join("state.json");
+            for target in [outside.join("state.json"), relative] {
+                link_file(&target, &prod).unwrap();
+                reject(&dirs, &outside, true);
+                // Creating an ancestor directory at the link target also
+                // changes what production would find when it opens the link.
+                reject(&dirs, &outside.join("state.json").join("nested"), true);
+                assert!(!outside.exists());
+                assert!(fs::symlink_metadata(&prod).unwrap().is_symlink());
+                assert!(StorePaths::resolve(&AppIdentity::dev(), &Flags::default(), &dirs).is_ok());
+                fs::remove_file(&prod).unwrap();
+            }
+        }
     }
 
     #[test]

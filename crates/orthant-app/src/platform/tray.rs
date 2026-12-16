@@ -1,0 +1,275 @@
+//! Native tray owned by the main thread. Only the event sender crosses into
+//! the process-wide callbacks.
+
+use std::sync::OnceLock;
+
+use async_channel::Sender;
+use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use orthant_core::identity::AppIdentity;
+use orthant_core::platform::NativeEvent;
+use orthant_core::tray::{TrayAction, TrayEntry};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(target_os = "macos")]
+use tray_icon::{MouseButton, MouseButtonState};
+
+pub(crate) struct AppTray {
+    icon: Option<TrayIcon>,
+    menu: Menu,
+    last_entries: Vec<TrayEntry>,
+}
+
+impl AppTray {
+    /// Call once from the main event loop after the application launches.
+    pub(crate) fn new(
+        identity: &AppIdentity,
+        entries: &[TrayEntry],
+        tooltip: Option<&str>,
+        events: Sender<NativeEvent>,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let png = include_bytes!("../../assets/tray_icon.png");
+        #[cfg(target_os = "windows")]
+        let png = windows_icon_png()?;
+        let icon = Icon::from_rgba(decode_png(png)?, 32, 32).map_err(|e| e.to_string())?;
+        let menu = build_menu(entries)?;
+        let mut builder = TrayIconBuilder::new()
+            .with_id(identity.display_name)
+            .with_menu(Box::new(menu.clone()));
+        if let Some(tooltip) = tooltip {
+            builder = builder.with_tooltip(tooltip);
+        }
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .with_icon_templated(icon)
+            .with_menu_on_left_click(false)
+            .with_menu_on_right_click(false);
+        #[cfg(target_os = "windows")]
+        let builder = builder
+            .with_icon(icon)
+            .with_menu_on_left_click(true)
+            .with_menu_on_right_click(true);
+
+        install_handlers(events)?;
+        let icon = builder.build().map_err(|e| e.to_string())?;
+        Ok(Self {
+            icon: Some(icon),
+            menu,
+            last_entries: entries.to_vec(),
+        })
+    }
+
+    pub(crate) fn sync_menu(&mut self, entries: &[TrayEntry]) -> Result<(), String> {
+        if self.last_entries != entries {
+            let menu = build_menu(entries)?;
+            self.icon
+                .as_ref()
+                .unwrap()
+                .set_menu(Some(Box::new(menu.clone())));
+            self.menu = menu;
+            self.last_entries = entries.to_vec();
+        }
+        Ok(())
+    }
+
+    /// AppKit runs a nested loop here. Finish the GPUI update and release
+    /// any state borrows before calling this from the serial event pump.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show_menu(&self) {
+        self.icon.as_ref().unwrap().show_menu();
+    }
+}
+
+impl Drop for AppTray {
+    fn drop(&mut self) {
+        // The last icon performs NIM_DELETE and detaches the Windows menu
+        // subclass while the menu and all of its children are still alive.
+        drop(self.icon.take());
+    }
+}
+
+fn install_handlers(events: Sender<NativeEvent>) -> Result<(), String> {
+    // Both crates latch their handler on first use. Reject a second tray
+    // instead of silently sending its events to the original channel.
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED
+        .set(())
+        .map_err(|_| "tray handlers already installed")?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let clicks = events.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| forward_click(&clicks, event)));
+    }
+    // Windows opens both menus automatically. Consume pointer events so
+    // they don't accumulate in tray-icon's unbounded default receiver.
+    #[cfg(target_os = "windows")]
+    TrayIconEvent::set_event_handler(Some(|_| {}));
+
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if let Some(action) = tray_action(event.id()) {
+            let _ = events.try_send(NativeEvent::TrayAction(action));
+        }
+    }));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn forward_click(events: &Sender<NativeEvent>, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button: MouseButton::Left,
+        button_state: MouseButtonState::Down,
+        ..
+    } = event
+    {
+        let _ = events.try_send(NativeEvent::TrayClicked);
+    }
+}
+
+fn build_menu(entries: &[TrayEntry]) -> Result<Menu, String> {
+    let menu = Menu::new();
+    for entry in entries {
+        match entry {
+            TrayEntry::Separator => menu.append(&PredefinedMenuItem::separator()),
+            TrayEntry::Item {
+                action,
+                label,
+                enabled,
+            } => {
+                // A layout-specific shortcut may contain a literal mnemonic marker.
+                let label = label.replace('&', "&&");
+                menu.append(&MenuItem::with_id(menu_id(*action), label, *enabled, None))
+            }
+        }
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(menu)
+}
+
+fn menu_id(action: TrayAction) -> &'static str {
+    match action {
+        TrayAction::EnableAccessibility => "enable-accessibility",
+        TrayAction::OpenGrid => "open-grid",
+        TrayAction::Settings => "settings",
+        TrayAction::About => "about",
+        TrayAction::CheckForUpdates => "check-for-updates",
+        TrayAction::Quit => "quit",
+    }
+}
+
+fn tray_action(id: &MenuId) -> Option<TrayAction> {
+    use TrayAction::*;
+    [
+        EnableAccessibility,
+        OpenGrid,
+        Settings,
+        About,
+        CheckForUpdates,
+        Quit,
+    ]
+    .into_iter()
+    .find(|action| id == menu_id(*action))
+}
+
+fn decode_png(png: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .map_err(|e| e.to_string())?;
+    let mut rgba = vec![0; 32 * 32 * 4];
+    let info = reader.next_frame(&mut rgba).map_err(|e| e.to_string())?;
+    if (info.width, info.height, info.color_type, info.bit_depth)
+        != (32, 32, png::ColorType::Rgba, png::BitDepth::Eight)
+    {
+        return Err("expected a 32x32 RGBA tray icon".into());
+    }
+    Ok(rgba)
+}
+
+/// Our ICO stores each size as a PNG. Select the 32px image from the
+/// embedded directory so a standalone executable needs no asset path.
+#[cfg(any(target_os = "windows", test))]
+fn windows_icon_png() -> Result<&'static [u8], String> {
+    let ico = include_bytes!("../../assets/tray_icon.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let entry = ico[6..]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(count)
+        .find(|entry| entry[..2] == [32, 32])
+        .ok_or("no 32x32 tray icon in ICO")?;
+    let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+    let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+    ico.get(offset..offset + size)
+        .ok_or_else(|| "invalid tray icon offset".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_mac_tray_png_yields_32x32_rgba() {
+        let rgba = decode_png(include_bytes!("../../assets/tray_icon.png")).unwrap();
+        assert_eq!(rgba.len(), 4096);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0));
+    }
+
+    #[test]
+    fn windows_tray_uses_the_32x32_png_inside_the_ico() {
+        let png = windows_icon_png().unwrap();
+        let ico = include_bytes!("../../assets/tray_icon.ico");
+        assert!(ico.windows(png.len()).any(|frame| frame == png));
+        assert_eq!(&png[16..24], &[0, 0, 0, 32, 0, 0, 0, 32]);
+        let rgba = decode_png(png).unwrap();
+        assert_eq!(rgba.len(), 4096);
+        assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+    }
+
+    #[test]
+    fn tray_action_menu_id_round_trips() {
+        use TrayAction::*;
+        for (action, id) in [
+            (EnableAccessibility, "enable-accessibility"),
+            (OpenGrid, "open-grid"),
+            (Settings, "settings"),
+            (About, "about"),
+            (CheckForUpdates, "check-for-updates"),
+            (Quit, "quit"),
+        ] {
+            assert_eq!(menu_id(action), id);
+            assert_eq!(tray_action(&MenuId::new(id)), Some(action));
+        }
+        assert_eq!(tray_action(&MenuId::new("unknown")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_left_mouse_down_requests_a_menu_refresh() {
+        use MouseButton::*;
+        use MouseButtonState::*;
+        let (events, received) = async_channel::unbounded();
+        for (button, button_state) in [
+            (Right, Down),
+            (Right, Up),
+            (Middle, Down),
+            (Left, Up),
+            (Left, Down),
+        ] {
+            forward_click(
+                &events,
+                TrayIconEvent::Click {
+                    id: "test".into(),
+                    position: Default::default(),
+                    rect: Default::default(),
+                    button,
+                    button_state,
+                },
+            );
+            if button == Left && button_state == Down {
+                assert!(matches!(received.try_recv(), Ok(NativeEvent::TrayClicked)));
+            }
+            assert!(received.is_empty());
+        }
+    }
+}

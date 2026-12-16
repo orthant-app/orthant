@@ -5,6 +5,8 @@ use orthant_core::session::DisplayId;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod mac;
+pub(crate) mod single_instance;
+pub(crate) mod tray;
 #[cfg(any(target_os = "windows", test))]
 mod win;
 
@@ -53,3 +55,23 @@ pub struct PanelSetup {
     /// panels appear without a fade. Unread on Windows, which has no fade.
     pub reduce_motion: bool,
 }
+
+// Remove these private signature checks as the shell wires the host calls.
+const _: () = {
+    use orthant_core::identity::AppIdentity;
+    use orthant_core::tray::TrayEntry;
+    use single_instance::{SingleInstanceError, SingleInstanceGuard};
+    use tray::AppTray;
+    let _: fn(&AppIdentity, &std::path::Path) -> Result<SingleInstanceGuard, SingleInstanceError> =
+        SingleInstanceGuard::acquire;
+    type CreateTray = fn(
+        &AppIdentity,
+        &[TrayEntry],
+        Option<&str>,
+        async_channel::Sender<NativeEvent>,
+    ) -> Result<AppTray, String>;
+    let _: CreateTray = AppTray::new;
+    let _: fn(&mut AppTray, &[TrayEntry]) -> Result<(), String> = AppTray::sync_menu;
+    #[cfg(target_os = "macos")]
+    let _: fn(&AppTray) = AppTray::show_menu;
+};

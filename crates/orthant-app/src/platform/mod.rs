@@ -1,7 +1,14 @@
 //! Native window adapters and workaround metadata.
+use crate::{log, overlay, store::Store};
+use gpui::{App, Global};
+use orthant_core::engine::{AppState, HotkeySummary};
+use orthant_core::identity::{AppIdentity, PlatformKind};
 use orthant_core::log::Sink;
+use orthant_core::login_item::LoginItemStatus;
 pub(crate) use orthant_core::platform::*;
 use orthant_core::session::DisplayId;
+use orthant_core::tray::{TrayEntry, tray_tooltip};
+use tray::AppTray;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod mac;
@@ -56,22 +63,87 @@ pub struct PanelSetup {
     pub reduce_motion: bool,
 }
 
-// Remove these private signature checks as the shell wires the host calls.
-const _: () = {
-    use orthant_core::identity::AppIdentity;
-    use orthant_core::tray::TrayEntry;
-    use single_instance::{SingleInstanceError, SingleInstanceGuard};
-    use tray::AppTray;
-    let _: fn(&AppIdentity, &std::path::Path) -> Result<SingleInstanceGuard, SingleInstanceError> =
-        SingleInstanceGuard::acquire;
-    type CreateTray = fn(
-        &AppIdentity,
-        &[TrayEntry],
-        Option<&str>,
-        async_channel::Sender<NativeEvent>,
-    ) -> Result<AppTray, String>;
-    let _: CreateTray = AppTray::new;
-    let _: fn(&mut AppTray, &[TrayEntry]) -> Result<(), String> = AppTray::sync_menu;
-    #[cfg(target_os = "macos")]
-    let _: fn(&AppTray) = AppTray::show_menu;
-};
+/// Resources shared by both UI-thread hosts. Only the initial menu sync
+/// creates the tray. Its native handlers are process-wide and install once.
+struct Shell {
+    store: Store,
+    tray: Option<AppTray>,
+    initial_identity: Option<AppIdentity>,
+    quit_reason: Option<&'static str>,
+}
+
+impl Shell {
+    fn new(identity: AppIdentity, store: Store) -> Self {
+        Self {
+            store,
+            tray: None,
+            initial_identity: Some(identity),
+            quit_reason: None,
+        }
+    }
+
+    fn sync_tray(&mut self, entries: &[TrayEntry], events: &async_channel::Sender<NativeEvent>) {
+        if let Some(identity) = self.initial_identity.take() {
+            let tooltip = tray_tooltip(identity, PlatformKind::current(), None);
+            match AppTray::new(&identity, entries, tooltip.as_deref(), events.clone()) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(error) => log::line("tray: failed", &[("error", error)]),
+            }
+        } else if let Some(tray) = &mut self.tray
+            && let Err(error) = tray.sync_menu(entries)
+        {
+            log::line("tray: sync failed", &[("error", error)]);
+        }
+    }
+
+    fn ready(&self, summary: HotkeySummary) {
+        log::line(
+            "ready",
+            &[
+                ("registered", summary.registered.to_string()),
+                ("refused", summary.refused.to_string()),
+                (
+                    "tray",
+                    if self.tray.is_some() { "ok" } else { "failed" }.into(),
+                ),
+            ],
+        );
+    }
+
+    fn persist_state(&mut self, state: &AppState) {
+        if let Err(error) = self.store.save(state, &mut log::Stdout) {
+            log::line("store: save failed", &[("error", error)]);
+        }
+    }
+
+    fn request_quit(&mut self, reason: &'static str, events: &async_channel::Sender<NativeEvent>) {
+        events.close();
+        // In particular, send NIM_DELETE before the quit log and exit.
+        drop(self.tray.take());
+        self.quit_reason = Some(reason);
+    }
+}
+
+/// The host global can only be removed once update_global has returned.
+fn finish_update<G: Global>(
+    cx: &mut App,
+    events: Vec<overlay::OverlayEvent>,
+    quit: Option<&'static str>,
+) {
+    overlay::publish(cx, events);
+    if let Some(reason) = quit {
+        drop(cx.remove_global::<G>());
+        log::line("quit:", &[("reason", reason.into())]);
+        cx.quit();
+    }
+}
+
+fn log_login_status(status: LoginItemStatus) {
+    let label = match status {
+        LoginItemStatus::Disabled => "disabled",
+        LoginItemStatus::Enabled => "enabled",
+        LoginItemStatus::RequiresApproval => "requires-approval",
+        LoginItemStatus::Unsupported => "unsupported",
+    };
+    log::line("login-item:", &[("status", label.into())]);
+}

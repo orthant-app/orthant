@@ -19,6 +19,10 @@ pub(super) struct WinLoginItem {
     name: HSTRING,
 }
 
+// Settings owns these actions. Startup only reads status.
+const _: fn(&WinLoginItem, bool, &Path) -> bool = WinLoginItem::set_enabled;
+const _: fn(&WinLoginItem) -> bool = WinLoginItem::open_settings;
+
 impl WinLoginItem {
     pub fn new(identity: &AppIdentity) -> Self {
         Self {

@@ -80,6 +80,7 @@ const EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
 /// (`macos/Runner/HotkeyManager.swift:234`, `keyCode: UInt32(kVK_Escape)`).
 const KVK_ESCAPE: u32 = 53;
 
+#[cfg(test)]
 const CTRL_ALT_SHIFT: Mods = Mods {
     ctrl: true,
     alt: true,
@@ -88,6 +89,7 @@ const CTRL_ALT_SHIFT: Mods = Mods {
 };
 
 /// The grid summon on macOS: `⌃⌥⇧G`.
+#[cfg(test)]
 pub fn summon_chord() -> KeyChord {
     KeyChord::us(hid::G, CTRL_ALT_SHIFT).expect("G is a bindable key")
 }

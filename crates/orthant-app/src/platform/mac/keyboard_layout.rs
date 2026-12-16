@@ -22,9 +22,11 @@ const NO_DEAD_KEYS_MASK: u32 = 1;
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     static kTISNotifySelectedKeyboardInputSourceChanged: *const AnyObject;
+    #[cfg(test)]
     static kTISPropertyInputSourceID: *const AnyObject;
     static kTISPropertyUnicodeKeyLayoutData: CFTypeRef;
     fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    #[cfg(test)]
     fn TISCreateInputSourceList(
         properties: *const AnyObject,
         include_all_installed: u8,
@@ -48,7 +50,9 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: CFTypeRef);
+    #[cfg(test)]
     fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    #[cfg(test)]
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
     fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
 }
@@ -76,6 +80,7 @@ pub fn current_labels() -> HashMap<u64, String> {
     })
 }
 
+#[cfg(test)]
 pub fn labels_for_input_source_id(id: &str) -> Option<HashMap<u64, String>> {
     autoreleasepool(|_| {
         let name = ns_string(id);

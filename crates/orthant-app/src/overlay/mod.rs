@@ -13,8 +13,8 @@ use std::rc::Rc;
 pub(crate) use orthant_core::{
     a11y,
     controller::{
-        Controller, ControllerConfig, OverlayEvent, PanelHost, PanelOpen, SharedSession,
-        fade_fields, placement_scale, summon_fields,
+        OverlayEvent, PanelHost, PanelOpen, SharedSession, fade_fields, placement_scale,
+        summon_fields,
     },
 };
 use view::PanelView;
@@ -199,8 +199,20 @@ pub fn init(cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn panel_batch(
+        cx: &mut gpui::TestAppContext,
+        id: SessionId,
+        result: Result<(), String>,
+    ) -> OpenBatch {
+        let task = cx.spawn(async move |_| result);
+        OpenBatch {
+            tasks: vec![(id, DisplayId(1), task)],
+            ..OpenBatch::default()
+        }
+    }
 
     #[gpui::test]
     async fn drain_panel_tasks_even_after_an_earlier_panel_fails(cx: &mut gpui::TestAppContext) {

@@ -9,19 +9,11 @@
 
 use gpui::{App, QuitMode};
 use orthant_app::flags::Flags;
+use orthant_app::store::{OsBaseDirs, StorePaths};
 use orthant_app::{MACHINE, SOURCE, log, overlay};
 use orthant_core::a11y::{self, AnnouncePath};
+use orthant_core::identity::AppIdentity;
 use orthant_core::timing;
-
-/// The exit status when the summon chord does not register.
-const SUMMON_REFUSED: i32 = 3;
-
-/// The summon chord as the user presses it, for the refusal's sentence.
-const SUMMON_NAME: &str = if cfg!(target_os = "windows") {
-    "Win+Alt+Shift+G"
-} else {
-    "Control+Option+Shift+G"
-};
 
 fn main() {
     timing::init();
@@ -37,20 +29,28 @@ fn main() {
         );
         std::process::exit(0);
     }
-    let flags = match Flags::parse(std::env::args().skip(1)) {
-        Ok(flags) => flags,
+    let identity = AppIdentity::dev();
+    let (flags, announce, dirs, paths) = match startup_options(
+        identity,
+        std::env::args().skip(1),
+        std::env::var(AnnouncePath::ENV).ok().as_deref(),
+        OsBaseDirs::current,
+    ) {
+        Ok(options) => options,
         Err(error) => {
             eprintln!("OrthantDev: {error}");
             std::process::exit(2);
         }
     };
-    // How a selection change is spoken: a choice the run makes, logged as a
-    // fact rather than carried in `flags=`.
-    let announce = match AnnouncePath::parse(std::env::var(AnnouncePath::ENV).ok().as_deref()) {
-        Ok(path) => path,
+    let _instance_guard = match orthant_app::acquire_instance(identity, &paths) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            log::line("instance: already-running", &[]);
+            return;
+        }
         Err(error) => {
-            eprintln!("OrthantDev: {error}");
-            std::process::exit(2);
+            log::line("instance: failed", &[("error", error)]);
+            std::process::exit(1);
         }
     };
     a11y::set_announce_path(announce);
@@ -66,13 +66,14 @@ fn main() {
     }
     log::line("started", &fields);
     log::line("a11y:", &[("announce", announce.name().into())]);
-    // Without the grant every summon is refused `not-trusted`; this says so
-    // at the start (`tool/rust_run_mac.sh status` shows it).
+    // The launcher reports why the agent is waiting to register shortcuts.
     #[cfg(target_os = "macos")]
     log::line(
         "accessibility:",
         &[("trusted", orthant_app::accessibility_trusted().to_string())],
     );
+
+    let (store, state) = orthant_app::load_store(identity, paths, &dirs);
 
     // An agent never quits because its last window closed.
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
@@ -85,9 +86,61 @@ fn main() {
         #[cfg(target_os = "macos")]
         cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
 
-        if !orthant_app::start(cx, &flags) {
-            eprintln!("OrthantDev: the summon chord {SUMMON_NAME} could not be registered, so OrthantDev quits.");
-            std::process::exit(SUMMON_REFUSED);
+        if !orthant_app::start(cx, &flags, identity, store, state) {
+            // A missing native event host is fatal. Individual refusals aren't.
+            std::process::exit(3);
         }
     });
+}
+
+fn startup_options(
+    identity: AppIdentity,
+    args: impl IntoIterator<Item = String>,
+    announce: Option<&str>,
+    bases: impl FnOnce() -> std::io::Result<OsBaseDirs>,
+) -> Result<(Flags, AnnouncePath, OsBaseDirs, StorePaths), String> {
+    let flags = Flags::parse(args)?;
+    let announce = AnnouncePath::parse(announce)?;
+    let dirs = bases().map_err(|e| e.to_string())?;
+    let paths = StorePaths::resolve(&identity, &flags, &dirs).map_err(|e| e.to_string())?;
+    Ok((flags, announce, dirs, paths))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_rejects_production_storage_before_lock_or_state_io() {
+        let home = std::env::temp_dir().join(format!("orthant-boot-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        for (bases, prod) in [
+            (
+                OsBaseDirs::Mac {
+                    library: home.join("Library"),
+                },
+                home.join("Library/Application Support/app.orthant.orthant"),
+            ),
+            (
+                OsBaseDirs::Windows {
+                    app_data: home.join("AppData"),
+                },
+                home.join("AppData/Orthant/Orthant"),
+            ),
+        ] {
+            let result = startup_options(
+                AppIdentity::dev(),
+                [format!("--state-dir={}", prod.display())],
+                None,
+                || Ok(bases),
+            );
+            assert!(
+                matches!(result, Err(message) if message.contains("production storage")),
+                "accepted {}",
+                prod.display()
+            );
+            assert!(!prod.exists());
+        }
+        std::fs::remove_dir(home).unwrap();
+    }
 }

@@ -15,6 +15,11 @@ pub struct MacLoginItemWorker {
     jobs: mpsc::Sender<Job>,
 }
 
+// Settings will enqueue these operations. Startup only reads status.
+const _: fn(&MacLoginItemWorker, bool) -> Receiver<LoginItemStatus> =
+    MacLoginItemWorker::set_enabled;
+const _: fn(&MacLoginItemWorker) -> Receiver<()> = MacLoginItemWorker::open_settings;
+
 impl MacLoginItemWorker {
     pub fn new() -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();

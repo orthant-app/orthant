@@ -9,6 +9,7 @@ mod activation;
 mod announce;
 mod ax_sys;
 mod defaults;
+pub(crate) use defaults::read_persistent_domain;
 mod fade;
 mod hotkeys;
 mod keyboard_layout;
@@ -20,20 +21,29 @@ use crate::flags::Flags;
 use crate::log::{self, Sink};
 use crate::overlay::view::{Notifier, PanelView};
 use crate::overlay::{
-    self, Controller, ControllerConfig, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot,
-    SharedSession, fade_fields, placement_scale, summon_fields,
+    self, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot, SharedSession, fade_fields,
+    placement_scale, summon_fields,
 };
-use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, PanelSetup, Rect};
+use crate::platform::{
+    DisplayInfo, NativeEvent, PanelSetup, Rect, Shell, finish_update, log_login_status,
+    tray::AppTray,
+};
+use crate::store::Store;
 pub use ax_sys::{request_trust as request_accessibility, trusted as accessibility_trusted};
 use gpui::{
     AnyWindowHandle, App, AppContext, BorrowAppContext, Bounds, DisplayId as GpuiDisplayId, Entity,
     Global, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use hotkeys::CarbonHotkeys;
+use keyboard_layout::LayoutObserver;
+use login_item::MacLoginItemWorker;
+use objc2::MainThreadMarker;
 use objc2::encode::{Encode, Encoding};
+use orthant_core::engine::{AppEngine, AppState, EngineHost};
 use orthant_core::fading::{self, Fading, Removal};
 use orthant_core::geometry::WinRect;
-use orthant_core::identity::AppIdentity;
+use orthant_core::identity::{AppIdentity, PlatformKind};
+use orthant_core::login_item::LoginItemStatus;
 use orthant_core::mac::{
     Generation,
     ax::Ax,
@@ -46,31 +56,10 @@ use orthant_core::mac::{
 };
 use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
+use orthant_core::tray::TrayEntry;
 use std::cell::RefCell;
 use std::rc::Rc;
-
-// Remove these checks as the shell wires the host calls.
-const _: () = {
-    use async_channel::Receiver;
-    use keyboard_layout::LayoutObserver;
-    use login_item::MacLoginItemWorker;
-    use orthant_core::login_item::LoginItemStatus;
-    type Labels = std::collections::HashMap<u64, String>;
-
-    let _: fn(&str) -> Option<crate::store::legacy::LegacySnapshot> =
-        defaults::read_persistent_domain;
-    let _: fn() -> Labels = keyboard_layout::current_labels;
-    let _: fn(&str) -> Option<Labels> = keyboard_layout::labels_for_input_source_id;
-    let _: fn(async_channel::Sender<NativeEvent>) -> LayoutObserver = LayoutObserver::install;
-    let _: fn() = activation::enter_regular;
-    let _: fn(bool) -> bool = activation::maybe_return_to_accessory;
-    let _: fn() -> bool = activation::open_accessibility_settings;
-    let _: fn() -> MacLoginItemWorker = MacLoginItemWorker::new;
-    let _: fn(&MacLoginItemWorker) -> Receiver<LoginItemStatus> = MacLoginItemWorker::status;
-    let _: fn(&MacLoginItemWorker, bool) -> Receiver<LoginItemStatus> =
-        MacLoginItemWorker::set_enabled;
-    let _: fn(&MacLoginItemWorker) -> Receiver<()> = MacLoginItemWorker::open_settings;
-};
+use std::time::Instant;
 
 /// NSString indexes count UTF-16 code units.
 #[repr(C)]
@@ -165,9 +154,16 @@ struct FadingPanel {
 
 type FadingPanels = Rc<RefCell<Fading<FadingPanel>>>;
 
-/// The overlay, for the life of the app.
+type MacEngine = AppEngine<CarbonHotkeys, PanelSlot<MacPanel>, Target>;
+
+/// UI-thread owners retained until explicit shutdown.
 struct MacOverlay {
-    controller: Controller<CarbonHotkeys, PanelSlot<MacPanel>, Target>,
+    engine: MacEngine,
+    shell: Shell,
+    pending_menu: Option<AppTray>,
+    ax_poll_task: Option<gpui::Task<()>>,
+    _layout: Option<LayoutObserver>,
+    _login_item: MacLoginItemWorker,
     /// Main-thread ownership outlives both the placement and its host.
     eui: EuiRetryState<ax_sys::Element>,
     events: async_channel::Sender<NativeEvent>,
@@ -186,10 +182,15 @@ struct MacOverlay {
 
 impl Global for MacOverlay {}
 
-/// Logs the display lists, registers the summon chord, and keeps the overlay
-/// as a global.
-/// Returns whether the summon chord registered.
-pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEvent>) -> bool {
+pub(crate) fn start(
+    cx: &mut App,
+    flags: &Flags,
+    identity: AppIdentity,
+    store: Store,
+    state: AppState,
+    events: async_channel::Sender<NativeEvent>,
+) -> bool {
+    let _main = MainThreadMarker::new().expect("macOS startup requires the main thread");
     // Once, before any capture: a hung target then costs one timeout per
     // message, not macOS's default.
     let timeout = ax_sys::set_messaging_timeout(windows::MESSAGING_TIMEOUT_S);
@@ -206,117 +207,98 @@ pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEv
             ("gpui", cx.displays().len().to_string()),
         ],
     );
-    let mut hotkeys = match CarbonHotkeys::new(AppIdentity::dev().carbon_signature, events.clone())
-    {
+    let hotkeys = match CarbonHotkeys::new(identity.carbon_signature, events.clone()) {
         Ok(hotkeys) => hotkeys,
         Err(status) => {
             log::line("hotkey: handler failed", &[("status", status.to_string())]);
             return false;
         }
     };
-    let summon_registered = register_global(&mut hotkeys);
-    let screens = monitors::ScreenWatch::install(events.clone());
-    let panels: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let login_item = MacLoginItemWorker::new();
+    let reply = login_item.status();
+    cx.spawn(async move |_| {
+        log_login_status(reply.recv().await.unwrap_or(LoginItemStatus::Unsupported));
+    })
+    .detach();
+
     cx.set_global(MacOverlay {
-        eui: EuiRetryState::default(),
-        controller: Controller::with_config(
+        engine: AppEngine::new(
+            identity,
+            PlatformKind::Mac,
+            state,
             hotkeys,
-            ControllerConfig {
-                rect_offset: flags.seed_rect_offset,
-                ..ControllerConfig::default()
-            },
-        )
-        .with_announce(overlay::a11y::announce_path()),
+            flags.seed_rect_offset,
+            overlay::a11y::announce_path(),
+        ),
+        shell: Shell::new(identity, store),
+        pending_menu: None,
+        ax_poll_task: None,
+        _layout: Some(LayoutObserver::install(events.clone())),
+        _login_item: login_item,
+        eui: EuiRetryState::default(),
+        _screens: monitors::ScreenWatch::install(events.clone()),
         events,
         flags: flags.clone(),
         clicks: None,
-        panels,
+        panels: Rc::default(),
         notifier: None,
         fading: FadingPanels::default(),
-        _screens: screens,
     });
-    summon_registered
+    with_host(cx, |engine, host| {
+        let summary = engine.start(host, &mut log::Stdout);
+        host.shell.ready(summary);
+    });
+    true
 }
 
-/// Registers the summon chord, logging it, at start-up. True when it
-/// registered.
-fn register_global(hotkeys: &mut CarbonHotkeys) -> bool {
-    let mut summon_registered = false;
-    let chords = [(HotkeyId::SUMMON, "summon", hotkeys::summon_chord())];
-    for (id, name, chord) in chords {
-        let code = orthant_core::chord::carbon_key_code(chord.physical).map_or(-1, i64::from);
-        match hotkeys.register(id, &chord) {
-            Ok(()) => {
-                summon_registered |= id == HotkeyId::SUMMON;
-                log::line(
-                    "hotkey: registered",
-                    &[
-                        ("id", name.into()),
-                        ("code", code.to_string()),
-                        ("mask", chord.mods.carbon_mask().to_string()),
-                    ],
-                )
-            }
-            Err(error) => log::line(
-                "hotkey: refused",
-                &[("id", name.into()), ("error", error.describe())],
-            ),
-        }
-    }
-    summon_registered
-}
-
-/// Runs `f` on the controller with the real host, then hands what the
-/// overlay said to its subscribers.
-fn with_host(
-    cx: &mut App,
-    f: impl FnOnce(&mut Controller<CarbonHotkeys, PanelSlot<MacPanel>, Target>, &mut MacHost),
-) -> OpenBatch {
+fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> OpenBatch {
     let mut opens = OpenBatch::default();
-    if !cx.has_global::<MacOverlay>() {
-        return opens;
-    }
-    let events = cx.update_global::<MacOverlay, _>(|overlay, cx| {
-        let MacOverlay {
-            controller,
-            eui,
-            events,
-            flags,
-            clicks,
-            panels,
-            notifier,
-            fading,
-            ..
-        } = overlay;
-        let mut host = MacHost {
+    let (events, quit) = cx.update_global::<MacOverlay, _>(|overlay, cx| {
+        let mut host = MacAppHost {
             cx,
-            eui,
+            shell: &mut overlay.shell,
+            pending_menu: &mut overlay.pending_menu,
+            ax_poll_task: &mut overlay.ax_poll_task,
+            eui: &mut overlay.eui,
             opens: &mut opens,
-            flags,
-            events,
-            clicks,
-            panels,
-            notifier,
-            fading,
+            flags: &overlay.flags,
+            events: &overlay.events,
+            clicks: &mut overlay.clicks,
+            panels: &overlay.panels,
+            notifier: &mut overlay.notifier,
+            fading: &overlay.fading,
             setup: PanelSetup::default(),
         };
-        f(controller, &mut host);
-        controller.take_events()
+        f(&mut overlay.engine, &mut host);
+        (
+            overlay.engine.take_overlay_events(),
+            overlay.shell.quit_reason,
+        )
     });
-    overlay::publish(cx, events);
+    finish_update::<MacOverlay>(cx, events, quit);
     opens
 }
 
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
-    with_host(cx, |controller, host| {
-        controller.on_event(event, host, &mut log::Stdout)
+    with_host(cx, |engine, host| {
+        engine.on_event(event, host, Instant::now(), &mut log::Stdout)
     })
 }
 
-pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) {
-    with_host(cx, |controller, host| {
-        controller.finish_open(id, result, host, &mut log::Stdout);
-    });
+pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) -> OpenBatch {
+    with_host(cx, |engine, host| {
+        engine.finish_open(id, result, host, Instant::now(), &mut log::Stdout)
+    })
+}
+
+/// AppKit tracks the menu inside a nested loop. Pause the serial pump,
+/// releasing the GPUI borrow while native callbacks enqueue new events.
+pub(crate) fn track_menu(cx: &mut gpui::AsyncApp) {
+    let menu = cx.update_global::<MacOverlay, _>(|overlay, _| overlay.pending_menu.take());
+    if let Some(tray) = menu {
+        tray.show_menu();
+        cx.update_global::<MacOverlay, _>(|overlay, _| overlay.shell.tray = Some(tray));
+    }
 }
 
 /// Whether the event AppKit is dispatching is a left mouse-down or mouse-up:
@@ -342,7 +324,33 @@ pub fn native_left_mouse() -> bool {
     }
 }
 
-struct MacHost<'a> {
+fn set_ax_polling(
+    task: &mut Option<gpui::Task<()>>,
+    enabled: bool,
+    events: &async_channel::Sender<NativeEvent>,
+    cx: &mut App,
+) {
+    if !enabled {
+        *task = None;
+    } else if task.is_none() {
+        let events = events.clone();
+        *task = Some(cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1500))
+                    .await;
+                if events.try_send(NativeEvent::AccessibilityPollTick).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+struct MacAppHost<'a> {
+    shell: &'a mut Shell,
+    pending_menu: &'a mut Option<AppTray>,
+    ax_poll_task: &'a mut Option<gpui::Task<()>>,
     eui: &'a mut EuiRetryState<ax_sys::Element>,
     cx: &'a mut App,
     opens: &'a mut OpenBatch,
@@ -388,7 +396,42 @@ fn remove_faded(cx: &mut App, panels: &Rc<RefCell<Vec<usize>>>, panel: FadingPan
     );
 }
 
-impl PanelHost for MacHost<'_> {
+impl EngineHost for MacAppHost<'_> {
+    fn active_display(&mut self) -> Option<DisplayInfo> {
+        monitors::active_display()
+    }
+    fn is_accessibility_trusted(&mut self) -> bool {
+        accessibility_trusted()
+    }
+    fn sync_tray(&mut self, entries: &[TrayEntry]) {
+        self.shell.sync_tray(entries, self.events);
+    }
+    fn show_tray_menu(&mut self) {
+        *self.pending_menu = self.shell.tray.take();
+    }
+    fn set_ax_polling(&mut self, enabled: bool) {
+        set_ax_polling(self.ax_poll_task, enabled, self.events, self.cx);
+    }
+    fn request_or_open_accessibility(&mut self, already_prompted: bool) -> bool {
+        if already_prompted {
+            activation::open_accessibility_settings()
+        } else {
+            request_accessibility()
+        }
+    }
+    fn read_keyboard_labels(&mut self) -> std::collections::HashMap<u64, String> {
+        let _main = MainThreadMarker::new().expect("keyboard labels require the main thread");
+        keyboard_layout::current_labels()
+    }
+    fn persist_state(&mut self, state: &AppState) {
+        self.shell.persist_state(state);
+    }
+    fn request_quit(&mut self, reason: &'static str) {
+        self.shell.request_quit(reason, self.events);
+    }
+}
+
+impl PanelHost for MacAppHost<'_> {
     type Panel = PanelSlot<MacPanel>;
     fn opens_async(&self) -> bool {
         self.opens.session().is_some()
@@ -694,7 +737,7 @@ pub type Target = windows::MacTarget<ax_sys::Element>;
 
 /// Capture and placement over the Accessibility API (`windows`), on the main
 /// thread, each message bounded by the messaging timeout `start` set.
-impl WindowControl for MacHost<'_> {
+impl WindowControl for MacAppHost<'_> {
     type Target = Target;
 
     fn capture(&mut self, displays: &[DisplayInfo]) -> Result<Captured<Target>, CaptureRefusal> {
@@ -776,6 +819,9 @@ fn schedule_restore(cx: &mut App, debt: DeferredEuiRestore) {
                     })
                 })
                 .await;
+            if !cx.has_global::<MacOverlay>() {
+                break;
+            }
             let retry = cx.update_global::<MacOverlay, _>(|overlay, _| {
                 overlay.eui.complete(
                     debt,
@@ -881,6 +927,38 @@ mod tests {
         target::{PlaceFailure, PlaceOutcome},
     };
     use std::cell::Cell;
+    #[gpui::test]
+    fn ax_polling_ticks_once_per_interval_only_until_cancelled(cx: &mut gpui::TestAppContext) {
+        let (events, received) = async_channel::unbounded();
+        let mut task = None;
+        let executor = cx.executor();
+        let advance = |ms| {
+            executor.advance_clock(std::time::Duration::from_millis(ms));
+            while executor.tick() {}
+        };
+        cx.update(|cx| set_ax_polling(&mut task, true, &events, cx));
+        advance(0);
+        advance(1000);
+        cx.update(|cx| set_ax_polling(&mut task, true, &events, cx));
+        advance(499);
+        assert!(received.try_recv().is_err());
+        advance(1);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(NativeEvent::AccessibilityPollTick)
+        ));
+        advance(1500);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(NativeEvent::AccessibilityPollTick)
+        ));
+        assert!(received.try_recv().is_err());
+        cx.update(|cx| set_ax_polling(&mut task, false, &events, cx));
+        advance(3000);
+        assert!(received.try_recv().is_err());
+        assert!(task.is_none());
+    }
+
     const WANT: WinRect = WinRect::new(0.0, 25.0, 720.0, 875.0);
     const NO_VALUE: i32 = -25212;
     #[test]

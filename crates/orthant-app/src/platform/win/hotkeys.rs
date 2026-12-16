@@ -4,9 +4,12 @@
 //! press, and the press stamped from `GetMessageTime` (`PressTick`), not from
 //! when the message was handled. The app's window is message-only.
 
-use orthant_core::chord::{KeyChord, hid, windows_virtual_key};
+#[cfg(test)]
+use orthant_core::chord::hid;
+use orthant_core::chord::{KeyChord, windows_virtual_key};
 use orthant_core::chord::{WINDOWS_OVERLAY_GRABS, WinGrabSpec};
 use orthant_core::log::Sink;
+#[cfg(test)]
 use orthant_core::mods::Mods;
 use orthant_core::platform::{HotkeyId, Hotkeys, NativeEvent, RegisterError};
 use std::collections::BTreeSet;
@@ -18,6 +21,7 @@ pub const MOD_NOREPEAT: u32 = 0x4000;
 /// `ERROR_HOTKEY_ALREADY_REGISTERED`: another registration holds the chord.
 pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 
+#[cfg(test)]
 const WIN_ALT_SHIFT: Mods = Mods {
     ctrl: false,
     alt: true,
@@ -26,6 +30,7 @@ const WIN_ALT_SHIFT: Mods = Mods {
 };
 
 /// The dev grid summon on Windows: Win+Alt+Shift+G.
+#[cfg(test)]
 pub fn summon_chord() -> KeyChord {
     KeyChord::us(hid::G, WIN_ALT_SHIFT).expect("G is a bindable key")
 }

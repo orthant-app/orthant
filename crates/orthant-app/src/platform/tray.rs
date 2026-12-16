@@ -51,6 +51,16 @@ impl AppTray {
 
         install_handlers(events)?;
         let icon = builder.build().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        if let Some(item) = icon.ns_status_item()
+            && let Some(button) =
+                item.button(objc2::MainThreadMarker::new().expect("tray requires the main thread"))
+            && let Some(window) = button.window()
+        {
+            let window: &objc2::runtime::AnyObject = &window;
+            let class = window.class().name().to_string_lossy().into_owned();
+            crate::log::line("tray: status-window", &[("class", class)]);
+        }
         Ok(Self {
             icon: Some(icon),
             menu,

@@ -161,6 +161,16 @@ mod win32 {
         Some((info, device))
     }
 
+    /// Direct shortcuts can query the cursor monitor even if enumerating
+    /// the complete desktop failed.
+    pub fn display_info(handle: HMONITOR) -> Option<DisplayInfo> {
+        let monitor = info_of(handle)?;
+        Some(DisplayInfo {
+            id: DisplayId(device_number(&monitor.device)?),
+            ..monitor.info
+        })
+    }
+
     fn info_of(handle: HMONITOR) -> Option<Monitor> {
         let (info, device) = monitor_info(handle)?;
         let dpi = monitor_dpi(handle);

@@ -13,6 +13,7 @@ case "$verb" in
     for flag in "$@"; do
       case "$flag" in
         --no-overrides|--per-summon-panels) ;;
+        --state-dir=?*|--migrate-from=?*) ;;
         --seed-delay-ms=*) [[ "${flag#*=}" =~ ^[0-9]+$ ]] || usage ;;
         --seed-rect-offset=*) [[ "${flag#*=}" =~ ^[-+]?[0-9]+([.][0-9]+)?$ ]] || usage ;;
         *) usage ;;
@@ -29,9 +30,18 @@ state="$run/started"
 
 # A reused PID or another checkout's process must never receive a signal.
 start_time() { ps -p "$1" -o lstart= 2>/dev/null; }
+matches_bundle() {
+  [ "$(ps -ww -p "$1" -o comm= 2>/dev/null)" = "$app/Contents/MacOS/OrthantDev" ]
+}
 is_ours() {
-  [ -n "$started" ] && [ "$(start_time "$pid")" = "$started" ] &&
-    [ "$(ps -ww -p "$pid" -o comm= 2>/dev/null)" = "$app/Contents/MacOS/OrthantDev" ]
+  [ -n "$started" ] && [ "$(start_time "$pid")" = "$started" ] && matches_bundle "$pid"
+}
+checkout_pids() {
+  local candidates candidate
+  candidates="$(pgrep -x OrthantDev)" || { [ "$?" -eq 1 ] && return 0; return 1; }
+  for candidate in $candidates; do
+    if matches_bundle "$candidate"; then echo "$candidate"; fi
+  done
 }
 
 case "$verb" in
@@ -51,7 +61,8 @@ case "$verb" in
     rm -f "$state"
     exit 0 ;;
   status)
-    if pids="$(pgrep -x OrthantDev)"; then echo "running: pid $pids"; else echo "running: no"; fi
+    pids="$(checkout_pids)" || fail "Cannot check for a running OrthantDev."
+    if [ -n "$pids" ]; then echo "running: pid $pids"; else echo "running: no"; fi
     latest=""
     for log in "$run"/*.log; do
       if [ -f "$log" ] && [ "$log" -nt "$latest" ]; then latest="$log"; fi
@@ -67,11 +78,8 @@ esac
 
 timeout="${START_TIMEOUT:-20}"
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || usage
-if pgrep -x OrthantDev >/dev/null; then
-  fail "OrthantDev is already running. Stop it first."
-elif [ "$?" -ne 1 ]; then
-  fail "Cannot check for a running OrthantDev."
-fi
+pids="$(checkout_pids)" || fail "Cannot check for a running OrthantDev."
+[ -z "$pids" ] || fail "OrthantDev is already running. Stop it first."
 [ -d "$app" ] || fail "Build OrthantDev with tool/rust_bundle_mac.sh first."
 codesign --verify --strict -R='identifier "app.orthant.dev" and certificate leaf[subject.CN] = "Orthant Dev Signing"' "$app"
 mkdir -p "$run"
@@ -81,14 +89,21 @@ echo "log=$log"
 if [ "$#" -gt 0 ]; then set -- --args "$@"; fi
 open -n "$app" --stdout "$log" --stderr "$log" "$@"
 
+check_hotkey_host() {
+  if grep -E '^\[orthant\] hotkey: (handler failed|host failed)( |$)' "$log" >&2; then
+    exit 3
+  fi
+}
+
 pid=""
 for ((i=0; i<timeout*5; i++)); do
   if [ "$verb" = request-accessibility ]; then
     if grep -F '[orthant] accessibility: requested ' "$log"; then exit 0; fi
   else
-    if grep -E '^\[orthant\] hotkey: (refused|handler failed|host failed)( |$)' "$log" >&2; then
-      exit 3
-    fi
+    check_hotkey_host
+    # These exit before the identity line, so there is no PID to check.
+    if grep -E '^\[orthant\] instance: (already-running|failed)( |$)' "$log" >&2; then exit 1; fi
+    if grep -E '^OrthantDev: ' "$log" >&2; then exit 2; fi
     if [ -z "$pid" ]; then
       pid="$(sed -nE 's/^\[orthant\] started pid=([1-9][0-9]*)( .*|$)/\1/p' "$log")"
       if [ -n "$pid" ]; then
@@ -100,8 +115,12 @@ for ((i=0; i<timeout*5; i++)); do
         fi
       fi
     fi
-    if [ -n "$pid" ] && grep -Eq '^\[orthant\] hotkey: registered id=summon( |$)' "$log"; then
-      is_ours || fail "OrthantDev pid=$pid disappeared during startup."
+    if [ -n "$pid" ] && ! is_ours; then
+      # The process may have logged the fatal error during the PID check.
+      check_hotkey_host
+      fail "OrthantDev pid=$pid disappeared during startup."
+    fi
+    if [ -n "$pid" ] && grep -q '^\[orthant\] ready ' "$log"; then
       grep -F '[orthant] accessibility:' "$log"
       if ! grep -Fxq '[orthant] accessibility: trusted=true' "$log"; then
         echo "Grant OrthantDev Accessibility access with $0 request-accessibility." >&2

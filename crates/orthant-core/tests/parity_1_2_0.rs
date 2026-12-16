@@ -118,3 +118,94 @@ fn production_identity_keeps_the_1_2_0_os_identifiers() {
         identity.carbon_signature
     );
 }
+
+#[test]
+fn production_chords_follow_the_1_2_0_defaults() {
+    use orthant_core::bindings::default_bindings;
+    use orthant_core::identity::{HotkeyProfile, PlatformKind};
+
+    let source = include_str!("../../../lib/shortcuts/bindings.dart");
+    let defaults = source
+        .split_once("List<Binding> defaultBindings(")
+        .unwrap()
+        .1
+        .split_once("/// [defaultBindings]")
+        .unwrap()
+        .0;
+    let (_, modifiers) = defaults.split_once("final m = ").unwrap();
+    let (windows, mac) = modifiers
+        .split_once("? ")
+        .unwrap()
+        .1
+        .split_once(": ")
+        .unwrap();
+    let expected_keys: Vec<_> = defaults
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("bind(ShortcutCommand."))
+        .map(|line| {
+            let (command, key) = line.split_once(", PhysicalKeyboardKey.").unwrap();
+            // USB HID definitions from Flutter's PhysicalKeyboardKey.
+            let usage = match key.trim_end_matches("),") {
+                "keyO" => 0x0007_0012,
+                "arrowLeft" => 0x0007_0050,
+                "arrowRight" => 0x0007_004F,
+                "arrowUp" => 0x0007_0052,
+                "arrowDown" => 0x0007_0051,
+                "keyU" => 0x0007_0018,
+                "keyI" => 0x0007_000C,
+                "keyJ" => 0x0007_000D,
+                "keyK" => 0x0007_000E,
+                "enter" => 0x0007_0028,
+                "keyC" => 0x0007_0006,
+                other => panic!("unexpected default key {other}"),
+            };
+            (command.to_owned(), usage)
+        })
+        .collect();
+    for (platform, modifiers) in [(PlatformKind::Mac, mac), (PlatformKind::Windows, windows)] {
+        let flags: Vec<_> = modifiers
+            .split(';')
+            .next()
+            .unwrap()
+            .split('|')
+            .map(|flag| flag.trim().strip_prefix("Modifiers.").unwrap())
+            .collect();
+        let actual: Vec<_> = default_bindings(platform, HotkeyProfile::Prod)
+            .into_iter()
+            .map(|binding| {
+                let chord = binding.chord.unwrap();
+                for (name, held) in [
+                    ("ctrl", chord.mods.ctrl),
+                    ("alt", chord.mods.alt),
+                    ("shift", chord.mods.shift),
+                    ("meta", chord.mods.meta),
+                ] {
+                    assert_eq!(held, flags.contains(&name), "{platform:?} {name}");
+                }
+                (binding.command.json_name(), chord.physical)
+            })
+            .collect();
+        assert_eq!(actual, expected_keys, "{platform:?}");
+    }
+}
+
+#[test]
+fn windows_layout_reads_the_1_2_0_virtual_key_list() {
+    use orthant_core::chord::WINDOWS_LABELLED_VKS;
+
+    let source = include_str!("../../../lib/core/windows_keys.dart");
+    let labelled = source
+        .split_once("windowsLabelledKeys = [")
+        .unwrap()
+        .1
+        .split_once("];")
+        .unwrap()
+        .0;
+    let expected: Vec<_> = labelled
+        .lines()
+        .flat_map(|line| line.split("//").next().unwrap().split(','))
+        .filter_map(|vk| vk.trim().strip_prefix("0x"))
+        .map(|hex| u16::from_str_radix(hex, 16).unwrap())
+        .collect();
+    assert_eq!(WINDOWS_LABELLED_VKS, expected);
+}

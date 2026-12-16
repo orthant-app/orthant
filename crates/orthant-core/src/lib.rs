@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod a11y;
+pub mod bindings;
 pub mod chord;
 pub mod commands;
 pub mod controller;

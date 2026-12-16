@@ -18,7 +18,7 @@ const SUMMON_REFUSED: i32 = 3;
 
 /// The summon chord as the user presses it, for the refusal's sentence.
 const SUMMON_NAME: &str = if cfg!(target_os = "windows") {
-    "Ctrl+Alt+Shift+G"
+    "Win+Alt+Shift+G"
 } else {
     "Control+Option+Shift+G"
 };

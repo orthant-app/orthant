@@ -11,6 +11,10 @@ mod displays;
 mod dpi;
 mod hotkeys;
 #[cfg(target_os = "windows")]
+mod keyboard_layout;
+#[cfg(target_os = "windows")]
+mod login_item;
+#[cfg(target_os = "windows")]
 mod panel;
 mod register;
 #[cfg(target_os = "windows")]
@@ -20,6 +24,20 @@ mod win32;
 #[cfg(target_os = "windows")]
 pub(crate) use host::{finish_open, handle, start};
 
+// Remove these private signature checks as the shell wires the host calls.
+#[cfg(target_os = "windows")]
+const _: () = {
+    use login_item::WinLoginItem;
+    use orthant_core::identity::AppIdentity;
+    use orthant_core::login_item::LoginItemStatus;
+
+    let _: fn() -> std::collections::HashMap<u64, String> = keyboard_layout::current_labels;
+    let _: fn(&AppIdentity) -> WinLoginItem = WinLoginItem::new;
+    let _: fn(&WinLoginItem) -> LoginItemStatus = WinLoginItem::status;
+    let _: fn(&WinLoginItem, bool, &std::path::Path) -> bool = WinLoginItem::set_enabled;
+    let _: fn(&WinLoginItem) -> bool = WinLoginItem::open_settings;
+};
+
 #[cfg(target_os = "windows")]
 mod event_window {
     use crate::platform::NativeEvent;
@@ -27,10 +45,15 @@ mod event_window {
     use std::{cell::RefCell, collections::HashMap};
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::DestroyWindow};
 
+    struct Route {
+        sender: Sender<NativeEvent>,
+        quit_msg: u32,
+    }
+
     thread_local! {
         // Keep Rust addresses out of window data. Messages can arrive during
         // creation and destruction too, when the window has no receiver.
-        static SENDERS: RefCell<HashMap<usize,Sender<NativeEvent>>> = RefCell::default();
+        static ROUTES: RefCell<HashMap<usize, Route>> = RefCell::default();
     }
 
     /// A hotkey or display watch window owned by this thread.
@@ -38,25 +61,32 @@ mod event_window {
         hwnd: HWND,
     }
     impl EventWindow {
-        pub(super) fn new(hwnd: HWND, events: Sender<NativeEvent>) -> Self {
-            SENDERS.with_borrow_mut(|senders| senders.insert(hwnd.0 as usize, events));
+        pub(super) fn new(hwnd: HWND, sender: Sender<NativeEvent>, quit_msg: u32) -> Self {
+            ROUTES.with_borrow_mut(|routes| {
+                routes.insert(hwnd.0 as usize, Route { sender, quit_msg })
+            });
             Self { hwnd }
         }
         pub(super) fn handle(&self) -> HWND {
             self.hwnd
         }
+        pub(super) fn is_quit(hwnd: HWND, msg: u32) -> bool {
+            msg != 0 && Self::route(hwnd, |route| route.quit_msg) == Some(msg)
+        }
+        fn route<T>(hwnd: HWND, read: impl FnOnce(&Route) -> T) -> Option<T> {
+            ROUTES
+                .try_with(|routes| routes.try_borrow().ok()?.get(&(hwnd.0 as usize)).map(read))
+                .ok()?
+        }
         pub(super) fn send(hwnd: HWND, event: NativeEvent) {
-            let sender = SENDERS
-                .try_with(|senders| senders.try_borrow().ok()?.get(&(hwnd.0 as usize)).cloned());
-            if let Ok(Some(sender)) = sender {
+            if let Some(sender) = Self::route(hwnd, |route| route.sender.clone()) {
                 let _ = sender.try_send(event);
             }
         }
     }
     impl Drop for EventWindow {
         fn drop(&mut self) {
-            let _ =
-                SENDERS.try_with(|senders| senders.borrow_mut().remove(&(self.hwnd.0 as usize)));
+            let _ = ROUTES.try_with(|routes| routes.borrow_mut().remove(&(self.hwnd.0 as usize)));
             // SAFETY: created on this thread and owned until this single destruction.
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
@@ -83,6 +113,7 @@ mod host {
         DisplayId as GpuiDisplayId, Entity, Global, WindowBackgroundAppearance, WindowBounds,
         WindowKind, WindowOptions, point, px, size,
     };
+    use orthant_core::identity::AppIdentity;
     use orthant_core::session::{DisplayId, SessionId};
     use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
     use orthant_core::win::capture::{self, WinTarget};
@@ -155,7 +186,8 @@ mod host {
         };
         let mut keys = WinHotkeys::new(host.registrar(), Stdout);
         let summon_registered = register_global(&mut keys);
-        let displays = match DisplayWatch::new(events.clone()) {
+        let displays = match DisplayWatch::new(events.clone(), AppIdentity::dev().win_quit_message)
+        {
             Ok(watch) => Some(watch),
             Err(error) => {
                 log::line("displays: watch failed", &[("error", error)]);
@@ -391,12 +423,12 @@ mod host {
     impl WindowControl for WinHost<'_> {
         type Target = WinTarget;
 
-        /// The window in front, on the summon's display its monitor names.
+        /// The foreground target or the app beneath a tray or agent window.
         fn capture(
             &mut self,
             displays: &[DisplayInfo],
         ) -> Result<Captured<WinTarget>, CaptureRefusal> {
-            capture::capture(&SysWin32, displays, win32::monitor_id)
+            capture::capture_with_beneath(&SysWin32, displays, win32::monitor_id, &mut Stdout)
         }
 
         /// One foreground task, detached (a dropped GPUI task is cancelled

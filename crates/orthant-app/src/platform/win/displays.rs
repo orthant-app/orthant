@@ -8,7 +8,8 @@
 //!
 //! The app has no main window, and its hotkey window is message-only, which
 //! no broadcast reaches. So [`DisplayWatch`] is a window of the app's own
-//! for these two broadcasts: top-level, never shown, not GPUI's and not an
+//! for these broadcasts and the installer's registered quit request:
+//! top-level, never shown, not GPUI's and not an
 //! overlay panel, so it is no override of anything and is in every mode.
 //!
 //! The decision is plain data, compiled everywhere so its test runs on any
@@ -42,15 +43,14 @@ mod win32 {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, MSGFLT_ALLOW, RegisterClassW,
+        RegisterWindowMessageW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::w;
+    use windows::core::{HSTRING, w};
 
     type Events = async_channel::Sender<NativeEvent>;
 
-    /// A hidden top-level window whose procedure turns the two display
-    /// broadcasts into `NativeEvent::DisplaysChanged`, and decides nothing.
+    /// A hidden top-level window receiving display and quit broadcasts.
     pub struct DisplayWatch {
         _window: EventWindow,
     }
@@ -63,6 +63,10 @@ mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if EventWindow::is_quit(hwnd, msg) {
+            EventWindow::send(hwnd, NativeEvent::QuitRequested);
+            return LRESULT(0);
+        }
         if let Some(reason) = reason_for(msg, wparam.0) {
             EventWindow::send(hwnd, NativeEvent::DisplaysChanged { reason });
         }
@@ -72,11 +76,18 @@ mod win32 {
     }
 
     impl DisplayWatch {
-        pub fn new(events: Events) -> Result<Self, String> {
+        pub fn new(events: Events, quit_message: &str) -> Result<Self, String> {
             let class = w!("OrthantDisplays");
-            // SAFETY: a class and a hidden window of the app's own; the
-            // returned HWND is owned by EventWindow for this thread.
+            // SAFETY: names are NUL-terminated and the hidden window is
+            // owned by EventWindow on this thread, including on filter error.
             unsafe {
+                let quit_msg = RegisterWindowMessageW(&HSTRING::from(quit_message));
+                if quit_msg == 0 {
+                    return Err(format!(
+                        "RegisterWindowMessageW: {}",
+                        windows::core::Error::from_thread()
+                    ));
+                }
                 let hinstance =
                     GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
                 let wc = WNDCLASSW {
@@ -104,9 +115,11 @@ mod win32 {
                     None,
                 )
                 .map_err(|e| format!("CreateWindowExW: {e}"))?;
-                Ok(DisplayWatch {
-                    _window: EventWindow::new(hwnd, events),
-                })
+                let window = EventWindow::new(hwnd, events, quit_msg);
+                // A normal installer can ask an elevated agent to exit.
+                ChangeWindowMessageFilterEx(hwnd, quit_msg, MSGFLT_ALLOW, None)
+                    .map_err(|e| format!("ChangeWindowMessageFilterEx: {e}"))?;
+                Ok(DisplayWatch { _window: window })
             }
         }
 
@@ -163,7 +176,7 @@ mod tests {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
         let (tx, rx) = async_channel::unbounded();
-        let watch = DisplayWatch::new(tx).unwrap();
+        let watch = DisplayWatch::new(tx, "OrthantDevQuitRequest").unwrap();
         let send = |msg: u32, wparam: usize| {
             // SAFETY: messages with no pointers in them, to a window of this thread.
             unsafe { SendMessageW(watch.hwnd(), msg, Some(WPARAM(wparam)), Some(LPARAM(0))) };
@@ -178,5 +191,37 @@ mod tests {
             })
             .collect();
         assert_eq!(reasons, ["WM_DISPLAYCHANGE", "SPI_SETWORKAREA"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_the_configured_quit_message_reaches_each_watch() {
+        use crate::platform::NativeEvent;
+        use orthant_core::identity::AppIdentity;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            RegisterWindowMessageW, SendMessageW, WM_NULL,
+        };
+        use windows::core::w;
+
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx.clone(), AppIdentity::dev().win_quit_message).unwrap();
+        let other = DisplayWatch::new(tx, "OrthantDevTestOtherRequest").unwrap();
+        // SAFETY: static terminated names, no pointers in the messages and
+        // only this thread's two test windows as recipients.
+        unsafe {
+            let quit = RegisterWindowMessageW(w!("OrthantDevQuitRequest"));
+            let second = RegisterWindowMessageW(w!("OrthantDevTestOtherRequest"));
+            assert_ne!(quit, 0);
+            assert_ne!(second, 0);
+            SendMessageW(watch.hwnd(), WM_NULL, None, None);
+            SendMessageW(watch.hwnd(), second, None, None);
+            SendMessageW(other.hwnd(), quit, None, None);
+            assert!(rx.is_empty());
+            SendMessageW(watch.hwnd(), quit, None, None);
+            assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+            SendMessageW(other.hwnd(), second, None, None);
+            assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+            assert!(rx.is_empty());
+        }
     }
 }

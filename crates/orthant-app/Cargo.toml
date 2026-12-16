@@ -29,6 +29,7 @@ tray-icon = { version = "=0.26.1", default-features = false }
 muda = { version = "=0.21.2", default-features = false }
 
 [dev-dependencies]
+sha2 = "=0.10.9"
 orthant-core = { path = "../orthant-core", features = ["test-support"] }
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
 
@@ -38,6 +39,7 @@ block2 = "=0.6.2"
 libc = "=0.2.191"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+winapi-util = "=0.1.11"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

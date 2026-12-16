@@ -3931,7 +3931,9 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2",
  "tray-icon",
+ "winapi-util",
  "windows 0.62.2",
 ]
 

@@ -151,7 +151,7 @@ pub fn session_display(display: &platform::DisplayInfo) -> crate::session::Displ
     }
 }
 
-fn offset_rect(rect: WinRect, offset: f64) -> WinRect {
+pub(crate) fn offset_rect(rect: WinRect, offset: f64) -> WinRect {
     WinRect::new(rect.x + offset, rect.y + offset, rect.width, rect.height)
 }
 
@@ -253,10 +253,41 @@ struct Live<P, T> {
 
 /// A placement handed to the host and not yet answered.
 #[derive(Clone, Copy)]
-struct Pending {
-    id: SessionId,
+pub(crate) struct Pending {
+    pub id: SessionId,
     /// The rect the host was asked for.
-    want: WinRect,
+    pub want: WinRect,
+}
+
+impl Pending {
+    /// The native placer already beeps on fullscreen and elevated refusals.
+    pub(crate) fn finish(
+        self,
+        event: &str,
+        outcome: PlaceOutcome,
+        host: &mut impl PanelHost,
+        sink: &mut dyn Sink,
+    ) {
+        let (name, landed, why) = match outcome {
+            PlaceOutcome::Placed { landed } => ("placed", Some(landed), None),
+            PlaceOutcome::Refused(reason @ (PlaceRefusal::Fullscreen | PlaceRefusal::Elevated)) => {
+                ("refused", None, Some(reason.label()))
+            }
+            PlaceOutcome::Failed { reason, landed } => {
+                host.beep();
+                ("failed", landed, Some(reason.label()))
+            }
+        };
+        sink.line(
+            event,
+            &place_fields(name, self.id, self.want, landed, why.as_deref()),
+        );
+    }
+}
+
+pub(crate) fn stale_windows_press(pressed: Instant, now: Instant) -> bool {
+    now.checked_duration_since(pressed)
+        .is_none_or(|age| age > Duration::from_secs(1))
 }
 
 /// The overlay: at most one session live at a time, and at most one
@@ -622,21 +653,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             return;
         };
         self.pending = None;
-        let (name, landed, why) = match outcome {
-            PlaceOutcome::Placed { landed } => ("placed", Some(landed), None),
-            // The placer beeps for fullscreen and elevated refusals.
-            PlaceOutcome::Refused(reason @ (PlaceRefusal::Fullscreen | PlaceRefusal::Elevated)) => {
-                ("refused", None, Some(reason.label()))
-            }
-            PlaceOutcome::Failed { reason, landed } => {
-                host.beep();
-                ("failed", landed, Some(reason.label()))
-            }
-        };
-        sink.line(
-            "place:",
-            &place_fields(name, session, pending.want, landed, why.as_deref()),
-        );
+        pending.finish("place:", outcome, host, sink);
     }
 
     fn summon_hotkey<X>(
@@ -654,9 +671,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         if self.live.is_none()
             && self.pending.is_none()
             && let Some(now) = windows_now
-            && now
-                .checked_duration_since(pressed)
-                .is_none_or(|age| age > Duration::from_secs(1))
+            && stale_windows_press(pressed, now)
         {
             sink.line("summon: outcome=stale", &[]);
             host.beep();
@@ -671,6 +686,12 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         X: PanelHost<Panel = P> + WindowControl<Target = T>,
     {
         match event {
+            // Shell events are handled by AppEngine.
+            NativeEvent::TrayClicked
+            | NativeEvent::TrayAction(_)
+            | NativeEvent::KeyboardLayoutChanged
+            | NativeEvent::AccessibilityPollTick
+            | NativeEvent::QuitRequested => {}
             NativeEvent::Hotkey { id, pressed } if id == HotkeyId::SUMMON => {
                 self.summon_hotkey(
                     host,
@@ -988,6 +1009,7 @@ mod tests {
             Ok(())
         }
         fn unregister(&mut self, _: HotkeyId) {}
+        fn unregister_all_shortcuts(&mut self) {}
         fn grab_overlay_keys(&mut self) -> bool {
             self.order.borrow_mut().push(Op::Grab);
             for grab in GRABS {

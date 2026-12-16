@@ -325,6 +325,18 @@ impl Hotkeys for CarbonHotkeys {
         self.unregister_raw(id.0);
     }
 
+    fn unregister_all_shortcuts(&mut self) {
+        let ids: Vec<_> = self
+            .refs
+            .keys()
+            .copied()
+            .filter(|&id| HotkeyId(id).is_shortcut())
+            .collect();
+        for id in ids {
+            self.unregister_raw(id);
+        }
+    }
+
     fn grab_overlay_keys(&mut self) -> bool {
         let mut taken = 0;
         let mut refused: Vec<&str> = Vec::new();

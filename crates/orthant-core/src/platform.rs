@@ -15,9 +15,14 @@ use std::time::Instant;
 pub struct HotkeyId(pub u32);
 
 impl HotkeyId {
-    /// The grid summon: `⌃⌥⇧G` on macOS, Ctrl+Alt+Shift+G on Windows. The
-    /// only registration.
+    /// The original single-chord controller's registration.
     pub const SUMMON: HotkeyId = HotkeyId(1);
+
+    pub const SHORTCUT_MAX: u32 = 899;
+
+    pub fn is_shortcut(self) -> bool {
+        self.0 <= Self::SHORTCUT_MAX
+    }
 }
 
 /// Why a chord did not register.
@@ -51,6 +56,9 @@ pub trait Hotkeys {
 
     /// Removes the registration under `id`; a no-op when there is none.
     fn unregister(&mut self, id: HotkeyId);
+
+    /// Removes only global shortcuts. A live overlay keeps its session grabs.
+    fn unregister_all_shortcuts(&mut self);
 
     /// Takes the overlay's session keys: Esc, Return, keypad Enter (macOS),
     /// the arrows, Shift with the arrows, and Cmd+S or Ctrl+S. True when Esc
@@ -154,16 +162,29 @@ impl OverlayKey {
 /// are handled.
 #[derive(Clone, Copy, Debug)]
 pub enum NativeEvent {
+    TrayClicked,
+    TrayAction(crate::tray::TrayAction),
+    KeyboardLayoutChanged,
+    AccessibilityPollTick,
+    QuitRequested,
     /// A registered chord, by its id.
-    Hotkey { id: HotkeyId, pressed: Instant },
+    Hotkey {
+        id: HotkeyId,
+        pressed: Instant,
+    },
     /// A session grab.
-    OverlayKey { key: OverlayKey, pressed: Instant },
+    OverlayKey {
+        key: OverlayKey,
+        pressed: Instant,
+    },
     /// A press outside every overlay panel while a session is live.
     ClickAway,
     /// The displays changed (Orthant's `screensChanged` on macOS; on Windows
     /// `WM_DISPLAYCHANGE`, `SPI_SETWORKAREA` or a panel's `WM_DPICHANGED`).
     /// `reason` names what said so, for the log.
-    DisplaysChanged { reason: &'static str },
+    DisplaysChanged {
+        reason: &'static str,
+    },
     /// What a panel of session `session` asks of the controller: a commit
     /// from a release, or a dismissal from a press outside its card.
     Overlay {
@@ -191,6 +212,15 @@ pub enum NativeEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_ids_stop_before_the_reserved_gap_and_overlay_grabs() {
+        assert!(HotkeyId(0).is_shortcut());
+        assert!(HotkeyId(899).is_shortcut());
+        for id in [900, 901, 917, u32::MAX] {
+            assert!(!HotkeyId(id).is_shortcut());
+        }
+    }
 
     #[test]
     fn rect_contains_its_top_left_but_not_its_far_edges() {

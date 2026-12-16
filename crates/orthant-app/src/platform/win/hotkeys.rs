@@ -9,6 +9,7 @@ use orthant_core::chord::{WINDOWS_OVERLAY_GRABS, WinGrabSpec};
 use orthant_core::log::Sink;
 use orthant_core::mods::Mods;
 use orthant_core::platform::{HotkeyId, Hotkeys, NativeEvent, RegisterError};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 /// `MOD_NOREPEAT`: a held chord fires once. Orthant's runner adds it to every
@@ -88,6 +89,7 @@ pub trait Registrar {
 pub struct WinHotkeys<R: Registrar, S: Sink> {
     reg: R,
     sink: S,
+    shortcuts: BTreeSet<i32>,
     grabbed: Vec<i32>,
 }
 
@@ -96,6 +98,7 @@ impl<R: Registrar, S: Sink> WinHotkeys<R, S> {
         WinHotkeys {
             reg,
             sink,
+            shortcuts: BTreeSet::new(),
             grabbed: Vec::new(),
         }
     }
@@ -116,16 +119,30 @@ impl<R: Registrar, S: Sink> Hotkeys for WinHotkeys<R, S> {
         // The key's meaning under the layout it was recorded on (a recorded
         // chord reaches here unchanged), as Orthant's runner registers it.
         let vk = windows_virtual_key(chord.windows_key()).ok_or(RegisterError::Unregistrable)?;
-        let id = id.0 as i32;
         // Registering a live id replaces its chord.
-        self.reg.unregister(id);
+        self.unregister(id);
         self.reg
-            .register(id, chord.mods.windows_flags() | MOD_NOREPEAT, u32::from(vk))
-            .map_err(register_error)
+            .register(
+                id.0 as i32,
+                chord.mods.windows_flags() | MOD_NOREPEAT,
+                u32::from(vk),
+            )
+            .map_err(register_error)?;
+        if id.is_shortcut() {
+            self.shortcuts.insert(id.0 as i32);
+        }
+        Ok(())
     }
 
     fn unregister(&mut self, id: HotkeyId) {
+        self.shortcuts.remove(&(id.0 as i32));
         self.reg.unregister(id.0 as i32);
+    }
+
+    fn unregister_all_shortcuts(&mut self) {
+        for id in std::mem::take(&mut self.shortcuts) {
+            self.reg.unregister(id);
+        }
     }
 
     fn grab_overlay_keys(&mut self) -> bool {
@@ -688,6 +705,29 @@ mod tests {
                 .any(|l| l == "[orthant] overlay keys refused: Left (1409)"),
             "{sink:?}"
         );
+    }
+
+    #[test]
+    fn unregister_all_shortcuts_leaves_every_overlay_grab_held() {
+        let system = Rc::new(RefCell::new(System::default()));
+        let mut hk = app_on(&system);
+        hk.register(HotkeyId(0), &summon_chord()).unwrap();
+        hk.register(
+            HotkeyId(899),
+            &KeyChord::us(hid::P, CTRL_ALT_SHIFT).unwrap(),
+        )
+        .unwrap();
+        assert!(hk.grab_overlay_keys());
+        hk.unregister_all_shortcuts();
+        assert_eq!(system.borrow().held.len(), 11);
+        for g in grabs() {
+            assert_eq!(
+                system.borrow().held.get(&(g.mods, g.vk)),
+                Some(&("app", g.id))
+            );
+        }
+        hk.release_overlay_keys();
+        assert!(system.borrow().held.is_empty());
     }
 
     #[test]

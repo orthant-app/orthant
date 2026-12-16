@@ -75,10 +75,6 @@ const K_EVENT_PARAM_DIRECT_OBJECT: u32 = four_cc(b"----");
 const TYPE_EVENT_HOT_KEY_ID: u32 = four_cc(b"hkid");
 const EVENT_HOT_KEY_EXISTS_ERR: OSStatus = -9878;
 const EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
-/// This app's hotkey signature. Orthant's is `'ORTH'`; each app's
-/// registrations are its own, so the two never meet.
-const SIGNATURE: u32 = four_cc(b"ODEV");
-
 /// `kVK_Escape`. Escape is not a key a shortcut may use, so `chord.rs` has no
 /// Carbon code for it; Orthant grabs it with this constant
 /// (`macos/Runner/HotkeyManager.swift:234`, `keyCode: UInt32(kVK_Escape)`).
@@ -181,7 +177,7 @@ pub fn grabs() -> Vec<Grab> {
 
 /// The event a press of registration `id` becomes, if it is one of ours.
 pub fn native_event_for(id: u32, pressed: Instant) -> Option<NativeEvent> {
-    if id == HotkeyId::SUMMON.0 {
+    if HotkeyId(id).is_shortcut() {
         return Some(NativeEvent::Hotkey {
             id: HotkeyId(id),
             pressed,
@@ -196,9 +192,33 @@ pub fn native_event_for(id: u32, pressed: Instant) -> Option<NativeEvent> {
         })
 }
 
+struct HotkeyCallbackData {
+    signature: u32,
+    events: async_channel::Sender<NativeEvent>,
+}
+
+impl HotkeyCallbackData {
+    fn new(signature: [u8; 4], events: async_channel::Sender<NativeEvent>) -> Self {
+        Self {
+            signature: four_cc(&signature),
+            events,
+        }
+    }
+
+    fn dispatch(&self, id: EventHotKeyID, pressed: Instant) -> OSStatus {
+        if id.signature != self.signature {
+            return EVENT_NOT_HANDLED_ERR;
+        }
+        if let Some(event) = native_event_for(id.id, pressed) {
+            let _ = self.events.try_send(event);
+        }
+        0
+    }
+}
+
 /// # Safety
 /// Carbon must call on the application thread with a live EventRef and the
-/// registration's boxed Sender, valid until removal of this handler.
+/// registration's boxed HotkeyCallbackData, valid until removal of this handler.
 unsafe extern "C" fn on_hot_key(
     _: EventHandlerCallRef,
     event: EventRef,
@@ -224,29 +244,40 @@ unsafe extern "C" fn on_hot_key(
             (&mut id as *mut EventHotKeyID).cast(),
         )
     };
-    if status != 0 || id.signature != SIGNATURE || data.is_null() {
+    if status != 0 || data.is_null() {
         return EVENT_NOT_HANDLED_ERR;
     }
-    // SAFETY: `data` is the `Sender` `CarbonHotkeys::new` boxed; it is freed
-    // only after the handler is removed.
-    let events = unsafe { &*(data as *const async_channel::Sender<NativeEvent>) };
-    if let Some(event) = native_event_for(id.id, pressed) {
-        let _ = events.try_send(event);
+    // SAFETY: new boxed the context and keeps it alive until handler removal.
+    unsafe { &*data.cast::<HotkeyCallbackData>() }.dispatch(id, pressed)
+}
+
+struct Registration(EventHotKeyRef);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // SAFETY: the registration owns one successful RegisterEventHotKey result.
+        unsafe { UnregisterEventHotKey(self.0) };
     }
-    0
+}
+
+fn keep_session_grabs<T>(registrations: &mut HashMap<u32, T>) {
+    registrations.retain(|&id, _| !HotkeyId(id).is_shortcut());
 }
 
 /// Carbon registrations, by id. Dropping it removes them and the handler.
 pub struct CarbonHotkeys {
-    refs: HashMap<u32, EventHotKeyRef>,
+    refs: HashMap<u32, Registration>,
     handler: EventHandlerRef,
-    events: *mut async_channel::Sender<NativeEvent>,
+    data: *mut HotkeyCallbackData,
 }
 
 impl CarbonHotkeys {
     /// Installs the press handler. Err is Carbon's status.
-    pub fn new(events: async_channel::Sender<NativeEvent>) -> Result<Self, i32> {
-        let data = Box::into_raw(Box::new(events));
+    pub fn new(
+        signature: [u8; 4],
+        events: async_channel::Sender<NativeEvent>,
+    ) -> Result<Self, i32> {
+        let data = Box::into_raw(Box::new(HotkeyCallbackData::new(signature, events)));
         let spec = EventTypeSpec {
             event_class: K_EVENT_CLASS_KEYBOARD,
             event_kind: K_EVENT_HOT_KEY_PRESSED,
@@ -272,20 +303,21 @@ impl CarbonHotkeys {
         Ok(CarbonHotkeys {
             refs: HashMap::new(),
             handler,
-            events: data,
+            data,
         })
     }
 
     fn register_code(&mut self, id: u32, code: u32, mask: u32) -> Result<(), RegisterError> {
         self.unregister_raw(id);
         let mut out = null_mut();
-        // SAFETY: plain values and an out-pointer to a local.
+        // SAFETY: the callback box lives until Drop. Carbon writes the
+        // registration through an out-pointer to a local.
         let status = unsafe {
             RegisterEventHotKey(
                 code,
                 mask,
                 EventHotKeyID {
-                    signature: SIGNATURE,
+                    signature: (*self.data).signature,
                     id,
                 },
                 GetApplicationEventTarget(),
@@ -295,7 +327,7 @@ impl CarbonHotkeys {
         };
         match status {
             0 if !out.is_null() => {
-                self.refs.insert(id, out);
+                self.refs.insert(id, Registration(out));
                 Ok(())
             }
             EVENT_HOT_KEY_EXISTS_ERR => Err(RegisterError::Taken),
@@ -304,37 +336,27 @@ impl CarbonHotkeys {
     }
 
     fn unregister_raw(&mut self, id: u32) -> bool {
-        match self.refs.remove(&id) {
-            Some(r) => {
-                // SAFETY: a ref RegisterEventHotKey returned and not yet released.
-                unsafe { UnregisterEventHotKey(r) };
-                true
-            }
-            None => false,
-        }
+        self.refs.remove(&id).is_some()
     }
 }
 
 impl Hotkeys for CarbonHotkeys {
     fn register(&mut self, id: HotkeyId, chord: &KeyChord) -> Result<(), RegisterError> {
+        if !id.is_shortcut() {
+            return Err(RegisterError::Unregistrable);
+        }
         let code = carbon_key_code(chord.physical).ok_or(RegisterError::Unregistrable)?;
         self.register_code(id.0, code as u32, chord.mods.carbon_mask())
     }
 
     fn unregister(&mut self, id: HotkeyId) {
-        self.unregister_raw(id.0);
+        if id.is_shortcut() {
+            self.unregister_raw(id.0);
+        }
     }
 
     fn unregister_all_shortcuts(&mut self) {
-        let ids: Vec<_> = self
-            .refs
-            .keys()
-            .copied()
-            .filter(|&id| HotkeyId(id).is_shortcut())
-            .collect();
-        for id in ids {
-            self.unregister_raw(id);
-        }
+        keep_session_grabs(&mut self.refs);
     }
 
     fn grab_overlay_keys(&mut self) -> bool {
@@ -369,16 +391,13 @@ impl Hotkeys for CarbonHotkeys {
 
 impl Drop for CarbonHotkeys {
     fn drop(&mut self) {
-        let ids: Vec<u32> = self.refs.keys().copied().collect();
-        for id in ids {
-            self.unregister_raw(id);
-        }
+        self.refs.clear();
         // SAFETY: the handler `new` installed, removed once; then nothing
-        // can call back into `events`.
+        // can call back into the boxed context.
         unsafe {
             // Keep the callback data alive if Carbon still owns the handler.
             if RemoveEventHandler(self.handler) == 0 {
-                drop(Box::from_raw(self.events));
+                drop(Box::from_raw(self.data));
             }
         }
     }
@@ -459,8 +478,77 @@ mod tests {
                 other => panic!("{}: {other:?}", g.name),
             }
         }
-        assert!(native_event_for(905, now).is_none());
-        assert!(native_event_for(0, now).is_none());
+        for id in 0..=899 {
+            assert!(
+                matches!(
+                    native_event_for(id, now),
+                    Some(NativeEvent::Hotkey { id: HotkeyId(actual), pressed })
+                        if actual == id && pressed == now
+                ),
+                "shortcut {id}"
+            );
+        }
+        for (id, expected) in [
+            (901, OverlayKey::Dismiss),
+            (902, OverlayKey::Commit),
+            (903, OverlayKey::CommitKeypad),
+            (904, OverlayKey::Save),
+        ] {
+            assert!(matches!(
+                native_event_for(id, now),
+                Some(NativeEvent::OverlayKey { key, pressed }) if key == expected && pressed == now
+            ));
+        }
+        for (id, dir) in [
+            (910, Direction::Left),
+            (911, Direction::Right),
+            (912, Direction::Up),
+            (913, Direction::Down),
+        ] {
+            for (offset, extend) in [(0, false), (4, true)] {
+                assert!(matches!(
+                    native_event_for(id + offset, now),
+                    Some(NativeEvent::OverlayKey { key, pressed })
+                        if key == (OverlayKey::Arrow { dir, extend }) && pressed == now
+                ));
+            }
+        }
+        for id in [900, 905, 906, 907, 908, 909, 918, u32::MAX] {
+            assert!(native_event_for(id, now).is_none(), "reserved {id}");
+        }
+    }
+
+    #[test]
+    fn callbacks_deliver_only_their_own_signature() {
+        let pressed = Instant::now();
+        for (signature, ours, foreign) in [
+            (*b"ODEV", 0x4f44_4556, 0x4f52_5448),
+            (*b"ORTH", 0x4f52_5448, 0x4f44_4556),
+        ] {
+            let (tx, rx) = async_channel::unbounded();
+            let callback = HotkeyCallbackData::new(signature, tx);
+            let event = |signature| EventHotKeyID { signature, id: 899 };
+            assert_eq!(
+                callback.dispatch(event(foreign), pressed),
+                EVENT_NOT_HANDLED_ERR
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(callback.dispatch(event(ours), pressed), 0);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(NativeEvent::Hotkey { id: HotkeyId(899), pressed: time }) if time == pressed
+            ));
+        }
+    }
+
+    #[test]
+    fn unregistering_shortcuts_keeps_every_overlay_grab() {
+        let grabs = [901, 902, 903, 904, 910, 911, 912, 913, 914, 915, 916, 917];
+        let mut registrations: HashMap<_, _> = (0..=899).chain(grabs).map(|id| (id, id)).collect();
+        keep_session_grabs(&mut registrations);
+        let mut left: Vec<_> = registrations.into_values().collect();
+        left.sort_unstable();
+        assert_eq!(left, grabs);
     }
 
     #[test]

@@ -5,10 +5,14 @@
 //! capture and placement over the Accessibility API (`windows`, deciding over
 //! the `ax` trait, which `ax_sys` implements).
 
+mod activation;
 mod announce;
 mod ax_sys;
+mod defaults;
 mod fade;
 mod hotkeys;
+mod keyboard_layout;
+mod login_item;
 mod monitors;
 mod panel;
 
@@ -29,6 +33,7 @@ use hotkeys::CarbonHotkeys;
 use objc2::encode::{Encode, Encoding};
 use orthant_core::fading::{self, Fading, Removal};
 use orthant_core::geometry::WinRect;
+use orthant_core::identity::AppIdentity;
 use orthant_core::mac::{
     Generation,
     ax::Ax,
@@ -43,6 +48,65 @@ use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
 use std::cell::RefCell;
 use std::rc::Rc;
+
+// Remove these checks as the shell wires the host calls.
+const _: () = {
+    use async_channel::Receiver;
+    use keyboard_layout::LayoutObserver;
+    use login_item::MacLoginItemWorker;
+    use orthant_core::login_item::LoginItemStatus;
+    type Labels = std::collections::HashMap<u64, String>;
+
+    let _: fn(&str) -> Option<crate::store::legacy::LegacySnapshot> =
+        defaults::read_persistent_domain;
+    let _: fn() -> Labels = keyboard_layout::current_labels;
+    let _: fn(&str) -> Option<Labels> = keyboard_layout::labels_for_input_source_id;
+    let _: fn(async_channel::Sender<NativeEvent>) -> LayoutObserver = LayoutObserver::install;
+    let _: fn() = activation::enter_regular;
+    let _: fn(bool) -> bool = activation::maybe_return_to_accessory;
+    let _: fn() -> bool = activation::open_accessibility_settings;
+    let _: fn() -> MacLoginItemWorker = MacLoginItemWorker::new;
+    let _: fn(&MacLoginItemWorker) -> Receiver<LoginItemStatus> = MacLoginItemWorker::status;
+    let _: fn(&MacLoginItemWorker, bool) -> Receiver<LoginItemStatus> =
+        MacLoginItemWorker::set_enabled;
+    let _: fn(&MacLoginItemWorker) -> Receiver<()> = MacLoginItemWorker::open_settings;
+};
+
+/// NSString indexes count UTF-16 code units.
+#[repr(C)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
+// SAFETY: Foundation's _NSRange contains two consecutive NSUInteger fields.
+unsafe impl Encode for NSRange {
+    const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+}
+
+fn ns_string(value: &str) -> objc2::rc::Retained<objc2::runtime::AnyObject> {
+    let units: Vec<_> = value.encode_utf16().collect();
+    // SAFETY: NSString copies the supplied UTF-16 units before returning.
+    unsafe {
+        objc2::msg_send![objc2::class!(NSString), stringWithCharacters: units.as_ptr(), length: units.len()]
+    }
+}
+
+/// # Safety
+/// The argument must be a live, unchanging NSString throughout this copy.
+unsafe fn rust_string(value: *const objc2::runtime::AnyObject) -> Option<String> {
+    // SAFETY: the buffer holds exactly the receiver's length in UTF-16 units.
+    unsafe {
+        let length: usize = objc2::msg_send![value, length];
+        let mut units = vec![0_u16; length];
+        let range = NSRange {
+            location: 0,
+            length,
+        };
+        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr(), range: range];
+        String::from_utf16(&units).ok()
+    }
+}
 
 /// AppKit's geometry, for messages that return it.
 #[repr(C)]
@@ -142,7 +206,8 @@ pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEv
             ("gpui", cx.displays().len().to_string()),
         ],
     );
-    let mut hotkeys = match CarbonHotkeys::new(events.clone()) {
+    let mut hotkeys = match CarbonHotkeys::new(AppIdentity::dev().carbon_signature, events.clone())
+    {
         Ok(hotkeys) => hotkeys,
         Err(status) => {
             log::line("hotkey: handler failed", &[("status", status.to_string())]);

@@ -111,6 +111,9 @@ fn facts(hwnd: WindowId) -> WindowFacts {
         iconic: unsafe { IsIconic(h) }.as_bool(),
         // SAFETY: as above.
         zoomed: unsafe { IsZoomed(h) }.as_bool(),
+        tool_window: false,
+        topmost: false,
+        framed: true,
         frame: extended_frame(h),
     }
 }

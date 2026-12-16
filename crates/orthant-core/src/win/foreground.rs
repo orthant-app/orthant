@@ -58,6 +58,18 @@ pub fn describe(change: ForegroundMove, pid: u32) -> String {
     }
 }
 
+/// Taskbars and overflow flyouts that can take focus during a tray click.
+pub const TRAY_CLASSES: [&str; 4] = [
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+];
+
+pub fn is_tray_class(class: &str) -> bool {
+    TRAY_CLASSES.contains(&class)
+}
+
 /// `kShellSurfaces`: the desktop (Win+D), the taskbars, the tray's overflow,
 /// Start and Search, Alt+Tab (whose first foreground window is a
 /// ForegroundStaging) and Task View. They end a session whatever their process.

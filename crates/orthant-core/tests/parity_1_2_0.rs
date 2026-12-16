@@ -3,7 +3,7 @@
 use orthant_core::chord::WINDOWS_OVERLAY_GRABS;
 use orthant_core::identity::AppIdentity;
 use orthant_core::win::foreground::{
-    ForegroundMove, NOT_PLACEABLE_CLASSES, SHELL_SURFACES, describe, is_shell_surface,
+    ForegroundMove, NOT_PLACEABLE_CLASSES, SHELL_SURFACES, TRAY_CLASSES, describe, is_shell_surface,
 };
 
 #[test]
@@ -32,7 +32,11 @@ fn unplaceable_classes_are_orthants_is_placeable_sets() {
     ] {
         let start = source.find(set).expect("Orthant's set");
         let block = &source[start + set.len()..start + source[start..].find("};").unwrap()];
-        orthants.extend(block.split('\'').skip(1).step_by(2));
+        let classes: Vec<_> = block.split('\'').skip(1).step_by(2).collect();
+        if set == "kTrayClasses = {" {
+            assert_eq!(classes, TRAY_CLASSES);
+        }
+        orthants.extend(classes);
     }
     assert_eq!(orthants, NOT_PLACEABLE_CLASSES);
 }

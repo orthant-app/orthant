@@ -120,6 +120,13 @@ impl EuiRestoreLedger {
         self.owed.get(&app) == Some(&generation)
     }
 
+    /// Current owners only, for the final attempt on orderly shutdown.
+    pub fn pending(&self) -> impl ExactSizeIterator<Item = (AppIncarnation, Generation)> + '_ {
+        self.owed
+            .iter()
+            .map(|(&app, &generation)| (app, generation))
+    }
+
     /// Only the current owner can release the associated handle.
     pub fn settle(&mut self, app: AppIncarnation, generation: Generation) -> bool {
         self.owns(app, generation) && self.claim(app)

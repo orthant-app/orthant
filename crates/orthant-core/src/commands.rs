@@ -138,7 +138,8 @@ impl CustomRegion {
         r1: u32,
     ) -> Option<Self> {
         if id.is_empty()
-            || name.trim().is_empty()
+            // Dart's String.trim also treats the BOM as whitespace.
+            || name.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
             || !(1..=MAX_REGION_AXIS).contains(&cols)
             || !(1..=MAX_REGION_AXIS).contains(&rows)
             || c0 > c1
@@ -439,6 +440,7 @@ mod tests {
         for (id, name, cols, rows, c0, c1, r0, r1) in [
             ("", "Reading", 2, 2, 0, 0, 0, 0),
             ("abc", " \t", 2, 2, 0, 0, 0, 0),
+            ("abc", " \t\u{feff}\u{2002}\u{feff}", 2, 2, 0, 0, 0, 0),
             ("abc", "Reading", 0, 2, 0, 0, 0, 0),
             ("abc", "Reading", 2, 0, 0, 0, 0, 0),
             ("abc", "Reading", 13, 2, 0, 0, 0, 0),

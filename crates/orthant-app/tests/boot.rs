@@ -3,7 +3,37 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn bounded_output(command: &mut Command, limit: Duration) -> Result<Output, Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() >= limit {
+            child.kill().unwrap();
+            return Err(child.wait_with_output().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(child.wait_with_output().unwrap())
+}
+
+#[test]
+fn deadline_kills_and_reaps_a_stalled_child() {
+    use std::os::unix::process::ExitStatusExt;
+    let output = bounded_output(
+        Command::new("/bin/sleep").arg("1"),
+        Duration::from_millis(20),
+    )
+    .expect_err("sleep should have timed out");
+    assert_eq!(output.status.signal(), Some(9));
+}
 
 #[test]
 fn main_exits_2_on_dev_prod_state_dir_before_creating_lock() {
@@ -21,12 +51,14 @@ fn main_exits_2_on_dev_prod_state_dir_before_creating_lock() {
             ),
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_OrthantDev"))
-            .env("HOME", &home)
-            .env_remove("ORTHANT_ANNOUNCE")
-            .args(args)
-            .output()
-            .unwrap();
+        let output = bounded_output(
+            Command::new(env!("CARGO_BIN_EXE_OrthantDev"))
+                .env("HOME", &home)
+                .env_remove("ORTHANT_ANNOUNCE")
+                .args(args),
+            Duration::from_secs(10),
+        )
+        .expect("guard did not exit");
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("production storage"),
@@ -49,13 +81,15 @@ fn contending_instance_exits_before_identity_and_load() {
     fs::create_dir(&dir).unwrap();
     let lock = fs::File::create(dir.join("instance.lock")).unwrap();
     lock.try_lock().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_OrthantDev"))
-        .env("HOME", &home)
-        .env_remove("ORTHANT_ANNOUNCE")
-        .arg(format!("--state-dir={}", dir.display()))
-        .arg(format!("--migrate-from={}/missing.plist", home.display()))
-        .output()
-        .unwrap();
+    let output = bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_OrthantDev"))
+            .env("HOME", &home)
+            .env_remove("ORTHANT_ANNOUNCE")
+            .arg(format!("--state-dir={}", dir.display()))
+            .arg(format!("--migrate-from={}/missing.plist", home.display())),
+        Duration::from_secs(10),
+    )
+    .expect("contender did not exit");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"[orthant] instance: already-running\n");
     assert!(!dir.join("state.json").exists());

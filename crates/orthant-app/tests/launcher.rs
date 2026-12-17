@@ -52,6 +52,9 @@ open() {
     guard) echo 'OrthantDev: dev path enters production storage' > "$log" ;;
     busy) echo '[orthant] instance: already-running' > "$log" ;;
     fatal) echo '[orthant] hotkey: handler failed status=1' > "$log" ;;
+    untrusted) echo '[orthant] started pid=42 flags=none machine=mac' > "$log"
+       echo '[orthant] accessibility: trusted=false' >> "$log"
+       echo '[orthant] ready registered=0 refused=0 tray=ok' >> "$log" ;;
     *) echo '[orthant] started pid=42 flags=none machine=mac' > "$log"
        echo '[orthant] accessibility: trusted=true' >> "$log"
        echo '[orthant] hotkey: refused id=showGrid error=taken' >> "$log" ;;
@@ -119,6 +122,17 @@ fn launcher_waits_for_ready_after_refusal_and_preserves_fatal_exit() {
         fs::read_to_string(log)
             .unwrap()
             .contains("[orthant] ready ")
+    );
+}
+
+#[test]
+fn untrusted_launcher_points_to_the_running_agents_menu() {
+    let output = Checkout::new().run("untrusted", &["start"]);
+    assert!(output.status.success(), "{output:?}");
+    let hint = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        hint.contains("Enable Accessibility") && !hint.contains("request-accessibility"),
+        "{hint}"
     );
 }
 

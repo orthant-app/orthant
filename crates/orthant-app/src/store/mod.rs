@@ -254,6 +254,16 @@ fn check_file(path: &Path) -> io::Result<()> {
 
 const CURRENT_SCHEMA_VERSION: u64 = 1;
 
+// Decode the version before a map can collapse duplicate keys. Keep
+// everything else as JSON for tolerant, per-field recovery.
+#[derive(serde::Deserialize)]
+struct StateDocument {
+    #[serde(rename = "schemaVersion")]
+    version: u64,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadReport {
     Fresh,
@@ -299,20 +309,21 @@ impl Store {
             onboarding: OnboardingState::default(),
         };
         match fs::read(store.state_file()) {
-            Ok(bytes) => {
-                let document = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-                match document["schemaVersion"].as_u64() {
-                    Some(CURRENT_SCHEMA_VERSION) => {
-                        let state = decode_state(&document, platform, profile, decode_binding);
-                        return (store, state, LoadReport::Loaded);
-                    }
-                    Some(version) if version > CURRENT_SCHEMA_VERSION => sink.line(
-                        "store: unsupported-schema",
-                        &[("version", version.to_string())],
-                    ),
-                    _ => sink.line("store: corrupt", &[]),
+            Ok(bytes) => match serde_json::from_slice::<StateDocument>(&bytes) {
+                Ok(StateDocument {
+                    version: CURRENT_SCHEMA_VERSION,
+                    fields,
+                }) => {
+                    let state =
+                        decode_state(&Value::Object(fields), platform, profile, decode_binding);
+                    return (store, state, LoadReport::Loaded);
                 }
-            }
+                Ok(StateDocument { version, .. }) if version > CURRENT_SCHEMA_VERSION => sink.line(
+                    "store: unsupported-schema",
+                    &[("version", version.to_string())],
+                ),
+                _ => sink.line("store: corrupt", &[]),
+            },
             Err(e) if confirmed_missing(store.state_file(), &e) => {
                 let snapshot = legacy::read_source(
                     store.paths.migrate_from.as_deref(),
@@ -496,10 +507,6 @@ fn decode_settings(value: &Value) -> Settings {
 
 fn decode_region(value: &Value) -> Option<CustomRegion> {
     let name = value["name"].as_str()?;
-    // Dart String.trim also treats the BOM as whitespace.
-    if name.chars().all(|c| c.is_whitespace() || c == '\u{feff}') {
-        return None;
-    }
     let number = |key: &str| u32::try_from(value[key].as_u64()?).ok();
     CustomRegion::new(
         value["id"].as_str()?.into(),
@@ -1037,6 +1044,20 @@ mod tests {
             (r#"{"schemaVersion":"1"}"#, "corrupt"),
             (r#"{"schemaVersion":1.0}"#, "corrupt"),
             (r#"{"schemaVersion":0}"#, "corrupt"),
+            (
+                r#"{"schemaVersion":99,"opaque":"future","schemaVersion":1}"#,
+                "corrupt",
+            ),
+            (
+                r#"{"schemaVersion":1,"opaque":"future","schemaVersion":99}"#,
+                "corrupt",
+            ),
+            (r#"{"schemaVersion":1,"schemaVersion":1}"#, "corrupt"),
+            (
+                r#"{"schemaVersion":null,"schema\u0056ersion":1}"#,
+                "corrupt",
+            ),
+            (r#"[1]"#, "corrupt"),
             (r#"{"schemaVersion":99}"#, "unsupported-schema version=99"),
         ] {
             fs::write(&file, bytes).unwrap();

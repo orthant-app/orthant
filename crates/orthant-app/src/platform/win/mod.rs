@@ -250,13 +250,13 @@ mod host {
 
     pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
         with_host(cx, |engine, host| {
-            engine.on_event(event, host, Instant::now(), &mut Stdout)
+            engine.on_event(event, host, Instant::now, &mut Stdout)
         })
     }
 
     pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) -> OpenBatch {
         with_host(cx, |engine, host| {
-            engine.finish_open(id, result, host, Instant::now(), &mut Stdout)
+            engine.finish_open(id, result, host, Instant::now, &mut Stdout)
         })
     }
 

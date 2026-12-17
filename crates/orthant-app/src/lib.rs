@@ -70,25 +70,41 @@ pub fn start(
     // Arm the receiver before the host announces readiness. No callback
     // runs until this launch update returns to GPUI.
     cx.spawn(async move |cx| {
-        while let Ok(event) = rx.recv().await {
-            #[cfg(target_os = "macos")]
-            let tray_click = matches!(event, NativeEvent::TrayClicked);
-            let batch = cx.update(|cx| platform::handle(event, cx));
-            #[cfg(target_os = "macos")]
-            if tray_click {
-                platform::mac::track_menu(cx);
+        event_pump(rx, |step| match step {
+            PumpStep::Native(event) => {
+                let batch = cx.update(|cx| platform::handle(event, cx));
+                #[cfg(target_os = "macos")]
+                if matches!(event, NativeEvent::TrayClicked) {
+                    platform::mac::track_menu(cx);
+                }
+                batch
             }
-            drain_open_batches(batch, |session, result| {
+            PumpStep::Finished(session, result) => {
                 cx.update(|cx| platform::finish_open(session, result, cx))
-            })
-            .await;
-            if rx.is_closed() {
-                break;
             }
-        }
+        })
+        .await;
     })
     .detach();
     platform::start(cx, flags, identity, store, state, tx)
+}
+
+enum PumpStep {
+    Native(NativeEvent),
+    Finished(SessionId, OpenResult),
+}
+
+async fn event_pump(
+    rx: async_channel::Receiver<NativeEvent>,
+    mut dispatch: impl FnMut(PumpStep) -> OpenBatch,
+) {
+    while let Ok(event) = rx.recv().await {
+        let batch = dispatch(PumpStep::Native(event));
+        drain_open_batches(batch, |id, result| dispatch(PumpStep::Finished(id, result))).await;
+        if rx.is_closed() {
+            break;
+        }
+    }
 }
 
 async fn drain_open_batches(

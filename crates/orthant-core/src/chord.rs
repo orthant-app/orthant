@@ -527,9 +527,9 @@ pub const WINDOWS_OVERLAY_GRABS: &[WinGrabSpec] = {
 
 #[cfg(test)]
 mod tests {
-    //! Every expected value is read from `tests/fixtures/key_expectations.json`,
-    //! which `key_expectations_test.dart` writes by calling
-    //! Orthant's own functions. Nothing here retypes a key number.
+    //! Parity tests read `tests/fixtures/key_expectations.json`, generated
+    //! by `key_expectations_test.dart` using Orthant's own functions.
+    //! Focused examples below also pin individual key and modifier values.
 
     use super::*;
     use serde_json::Value;

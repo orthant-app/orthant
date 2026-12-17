@@ -59,7 +59,7 @@ use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
 use orthant_core::tray::TrayEntry;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// NSString indexes count UTF-16 code units.
 #[repr(C)]
@@ -281,13 +281,13 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
 
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
     with_host(cx, |engine, host| {
-        engine.on_event(event, host, Instant::now(), &mut log::Stdout)
+        engine.on_event(event, host, Instant::now, &mut log::Stdout)
     })
 }
 
 pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) -> OpenBatch {
     with_host(cx, |engine, host| {
-        engine.finish_open(id, result, host, Instant::now(), &mut log::Stdout)
+        engine.finish_open(id, result, host, Instant::now, &mut log::Stdout)
     })
 }
 
@@ -428,6 +428,18 @@ impl EngineHost for MacAppHost<'_> {
     }
     fn request_quit(&mut self, reason: &'static str) {
         self.shell.request_quit(reason, self.events);
+        std::mem::take(self.eui).restore_on_quit(
+            Instant::now,
+            ax_sys::check_incarnation,
+            |el, timeout| {
+                if !el.set_timeout(timeout) {
+                    return None;
+                }
+                ax_sys::SysAx.flag(el, windows::ENHANCED_UI).ok().flatten()
+            },
+            |el| ax_sys::SysAx.set_flag(el, windows::ENHANCED_UI, true),
+            &mut log::Stdout,
+        );
     }
 }
 
@@ -868,6 +880,57 @@ impl<H> EuiDebtStore<H> for EuiRetryState<H> {
 }
 
 impl<H> EuiRetryState<H> {
+    /// The event channel is closed. Consume the ledger on the main thread
+    /// before the delayed tasks lose their global and retained elements.
+    fn restore_on_quit(
+        self,
+        now: impl Fn() -> Instant,
+        mut check: impl FnMut(AppIncarnation) -> IncarnationCheck,
+        mut read: impl FnMut(&H, Duration) -> Option<bool>,
+        mut write: impl FnMut(&H) -> AxOutcome,
+        sink: &mut dyn Sink,
+    ) {
+        let deadline = now() + Duration::from_secs(1);
+        let mut pending = self.ledger.pending();
+        while let Some((app, generation)) = pending.next() {
+            // Budget for a read, the write and its possible verification.
+            // A hung target cannot consume the entire budget on one read.
+            let left = deadline.saturating_duration_since(now());
+            if left < Duration::from_millis(3) {
+                sink.line(
+                    "eui: quit deadline",
+                    &[("remaining", (pending.len() + 1).to_string())],
+                );
+                break;
+            }
+            let timeout = (left / 3).min(Duration::from_millis(100));
+            let el = &self.handles[&app];
+            let debt = DeferredEuiRestore {
+                incarnation: app,
+                generation,
+            };
+            let probe = match on_probe_incarnation(check(app)) {
+                ProbeAction::SettleWithoutWrite => continue,
+                ProbeAction::Probe if now() + timeout <= deadline => match read(el, timeout) {
+                    Some(true) => continue,
+                    Some(false) => ProbeResult::Responsive,
+                    None => ProbeResult::Retry,
+                },
+                ProbeAction::Probe | ProbeAction::RetryNext => ProbeResult::Retry,
+            };
+            let restore = |el: &H| {
+                if now() + timeout * 2 <= deadline {
+                    write(el)
+                } else {
+                    AxOutcome::Unavailable
+                }
+            };
+            if self.needs_retry(debt, probe, &mut check, restore) {
+                sink.line("eui: unresolved at quit", &debt_fields(debt));
+            }
+        }
+    }
+
     /// Returns true only when another delayed attempt is still owed.
     fn complete(
         &mut self,
@@ -889,19 +952,7 @@ impl<H> EuiRetryState<H> {
                 &[pid, generation, ("attempt", (attempt + 1).to_string())],
             );
         }
-        let check = match probe {
-            ProbeResult::Responsive if owns => recheck(app),
-            ProbeResult::Gone => IncarnationCheck::Different,
-            ProbeResult::Responsive | ProbeResult::Retry => IncarnationCheck::Unavailable,
-        };
-        let retry = match on_main_retry(owns, check) {
-            MainRetryAction::DiscardStale => return false,
-            MainRetryAction::SettleWithoutWrite => false,
-            MainRetryAction::RetryNext => true,
-            MainRetryAction::WriteRestore => {
-                restore_verdict(write(&self.handles[&app])) == RestoreVerdict::Retry
-            }
-        };
+        let retry = self.needs_retry(debt, probe, recheck, write);
         if retry && attempt + 1 < EUI_RESTORE_DELAYS.len() {
             return true;
         }
@@ -912,6 +963,29 @@ impl<H> EuiRetryState<H> {
             }
         }
         false
+    }
+
+    fn needs_retry(
+        &self,
+        debt: DeferredEuiRestore,
+        probe: ProbeResult,
+        recheck: impl FnOnce(AppIncarnation) -> IncarnationCheck,
+        write: impl FnOnce(&H) -> AxOutcome,
+    ) -> bool {
+        let app = debt.incarnation;
+        let owns = self.ledger.owns(app, debt.generation);
+        let check = match probe {
+            ProbeResult::Responsive if owns => recheck(app),
+            ProbeResult::Gone => IncarnationCheck::Different,
+            ProbeResult::Responsive | ProbeResult::Retry => IncarnationCheck::Unavailable,
+        };
+        match on_main_retry(owns, check) {
+            MainRetryAction::DiscardStale | MainRetryAction::SettleWithoutWrite => false,
+            MainRetryAction::RetryNext => true,
+            MainRetryAction::WriteRestore => {
+                restore_verdict(write(&self.handles[&app])) == RestoreVerdict::Retry
+            }
+        }
     }
 }
 
@@ -1129,6 +1203,141 @@ mod tests {
             |_| panic!("stale completion wrote"),
             &mut lines
         ));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn orderly_quit_restores_only_the_current_generation_of_a_recovered_app() {
+        let mut state = EuiRetryState::default();
+        state.defer(APP, 1);
+        assert!(state.claim(APP));
+        state.defer(APP, 2);
+        let mut writes = Vec::new();
+        let mut lines = Vec::<String>::new();
+        state.restore_on_quit(
+            Instant::now,
+            |app| {
+                assert_eq!(app, APP);
+                IncarnationCheck::Same
+            },
+            |&handle, timeout| {
+                assert_eq!(handle, 2);
+                assert!(!timeout.is_zero());
+                Some(false)
+            },
+            |&handle| {
+                writes.push(handle);
+                AxOutcome::Ok
+            },
+            &mut lines,
+        );
+        assert_eq!(writes, [2]);
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn orderly_quit_rechecks_the_process_after_probing_and_reports_unresolved_restores() {
+        use IncarnationCheck::*;
+        for (before, flag, after, unresolved) in [
+            (Different, None, Different, false),
+            (Unavailable, None, Same, true),
+            (Same, None, Same, true),
+            (Same, Some(true), Same, false),
+            (Same, Some(false), Different, false),
+            (Same, Some(false), Unavailable, true),
+        ] {
+            let mut state = EuiRetryState::default();
+            state.defer(APP, 7);
+            let mut checks = [before, after].into_iter();
+            let mut reads = 0;
+            let mut lines = Vec::<String>::new();
+            state.restore_on_quit(
+                Instant::now,
+                |_| checks.next().unwrap(),
+                |_, _| {
+                    reads += 1;
+                    flag
+                },
+                |_| panic!("unsafe or redundant write"),
+                &mut lines,
+            );
+            assert_eq!(reads, usize::from(before == Same));
+            assert_eq!(lines.len(), usize::from(unresolved));
+            if unresolved {
+                assert_eq!(lines, ["[orthant] eui: unresolved at quit pid=501 gen=1"]);
+            }
+        }
+    }
+
+    #[test]
+    fn orderly_quit_bounds_total_time_across_targets_and_reports_a_failed_write() {
+        let mut state = EuiRetryState::default();
+        for pid in 501..505 {
+            state.defer(AppIncarnation { pid, ..APP }, pid);
+        }
+        let now = Cell::new(Instant::now());
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut lines = Vec::<String>::new();
+        state.restore_on_quit(
+            || now.get(),
+            |_| IncarnationCheck::Same,
+            |_, timeout| {
+                reads += 1;
+                assert!(timeout * 3 <= Duration::from_secs(1));
+                Some(false)
+            },
+            |_| {
+                writes += 1;
+                now.set(now.get() + Duration::from_secs(1));
+                AxOutcome::Unavailable
+            },
+            &mut lines,
+        );
+        assert_eq!((reads, writes), (1, 1));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("[orthant] eui: unresolved at quit pid="));
+        assert_eq!(lines[1], "[orthant] eui: quit deadline remaining=3");
+    }
+
+    #[test]
+    fn orderly_quit_stops_if_the_deadline_passes_during_the_identity_recheck() {
+        let mut state = EuiRetryState::default();
+        state.defer(APP, 1);
+        let now = Cell::new(Instant::now());
+        let mut checks = 0;
+        let mut writes = 0;
+        let mut lines = Vec::<String>::new();
+        state.restore_on_quit(
+            || now.get(),
+            |_| {
+                checks += 1;
+                if checks == 2 {
+                    now.set(now.get() + Duration::from_secs(1));
+                }
+                IncarnationCheck::Same
+            },
+            |_, _| Some(false),
+            |_| {
+                writes += 1;
+                AxOutcome::Ok
+            },
+            &mut lines,
+        );
+        assert_eq!(writes, 0);
+        assert_eq!(lines, ["[orthant] eui: unresolved at quit pid=501 gen=1"]);
+    }
+
+    #[test]
+    fn orderly_quit_without_debt_never_messages_ax() {
+        let mut lines = Vec::<String>::new();
+        EuiRetryState::<u32>::default().restore_on_quit(
+            Instant::now,
+            |_| panic!("no process lookup"),
+            |_, _| panic!("no probe"),
+            |_| panic!("no write"),
+            &mut lines,
+        );
         assert!(lines.is_empty());
     }
 

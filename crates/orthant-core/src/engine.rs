@@ -62,6 +62,9 @@ pub struct AppEngine<H, P, T> {
     controller: Controller<H, P, T>,
     queue: CommandQueue,
     pending_direct: Option<Pending>,
+    // The serial event pump waits for panel opens. A native press can be
+    // older than the live session's transition from opening to shown.
+    async_shown: Option<(SessionId, Instant)>,
     unavailable: BTreeSet<CommandRef>,
     labels: HashMap<u64, String>,
     permission_granted: bool,
@@ -91,6 +94,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             controller: Controller::with_config(hotkeys, config).with_announce(announce),
             queue: CommandQueue::default(),
             pending_direct: None,
+            async_shown: None,
             unavailable: BTreeSet::new(),
             labels: HashMap::new(),
             permission_granted: false,
@@ -235,7 +239,10 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
                 pressed: Some(pressed),
                 from_tray: false,
             });
-        } else if !self.is_blocking() && self.controller.live_session().is_some() {
+        } else if !self.is_blocking()
+            && let Some(live) = self.controller.live_session()
+            && !matches!(self.async_shown, Some((id, shown)) if id == live && pressed < shown)
+        {
             sink.line("direct: suppressed", &[("reason", "overlay-live".into())]);
         } else {
             self.queue.push(QueuedCommand::Direct {
@@ -248,7 +255,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         &mut self,
         event: NativeEvent,
         host: &mut X,
-        now: Instant,
+        now: impl Fn() -> Instant,
         sink: &mut dyn Sink,
     ) {
         if self.quitting {
@@ -337,15 +344,17 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         id: SessionId,
         result: Result<(), (DisplayId, String)>,
         host: &mut X,
-        now: Instant,
+        now: impl Fn() -> Instant,
         sink: &mut dyn Sink,
     ) {
-        if !self.quitting
-            && self
-                .controller
-                .finish_open(id, result, host, sink)
-                .is_some()
-        {
+        if self.quitting {
+            return;
+        }
+        let completed_at = now();
+        if let Some(outcome) = self.controller.finish_open(id, result, host, sink) {
+            if matches!(outcome, Summon::Shown { .. }) {
+                self.async_shown = Some((id, completed_at));
+            }
             self.drain_queue(host, now, sink);
         }
     }
@@ -359,13 +368,15 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
     fn drain_queue<X: EngineHost<Panel = P, Target = T>>(
         &mut self,
         host: &mut X,
-        now: Instant,
+        now: impl Fn() -> Instant,
         sink: &mut dyn Sink,
     ) {
         while !self.is_blocking() {
             let Some(next) = self.queue.pop() else { break };
             match next {
                 QueuedCommand::Summon { pressed, from_tray } => {
+                    // A synchronous refusal earlier in this drain can age the press.
+                    let now = now();
                     if self.platform == PlatformKind::Windows
                         && !from_tray
                         && pressed.is_some_and(|stamp| stale_windows_press(stamp, now))
@@ -555,6 +566,7 @@ mod tests {
         cursor: Option<DisplayInfo>,
         captures: Vec<Vec<DisplayInfo>>,
         next_refusal: Option<CaptureRefusal>,
+        refusal_clock: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
         placements: Vec<(SessionId, usize, WinRect)>,
         opens_async: bool,
         fail_open: bool,
@@ -602,6 +614,9 @@ mod tests {
             self.steps.push("capture");
             self.captures.push(displays.to_vec());
             if let Some(reason) = self.next_refusal.take() {
+                if let Some(clock) = &self.refusal_clock {
+                    clock.set(clock.get() + Duration::from_millis(25));
+                }
                 return Err(reason);
             }
             Ok(Captured {
@@ -692,7 +707,7 @@ mod tests {
 
         fn event(&mut self, event: NativeEvent) {
             self.engine
-                .on_event(event, &mut self.host, self.now, &mut self.lines);
+                .on_event(event, &mut self.host, || self.now, &mut self.lines);
         }
 
         fn press(&mut self, id: u32) {
@@ -714,7 +729,7 @@ mod tests {
                 SessionId(id),
                 result,
                 &mut self.host,
-                self.now,
+                || self.now,
                 &mut self.lines,
             );
         }
@@ -922,6 +937,31 @@ mod tests {
         r.complete(2, PlaceOutcome::Placed { landed: RIGHT });
         assert_eq!(r.host.opens, [SessionId(3)]);
         assert_eq!(r.host.beeps, 1);
+    }
+
+    #[test]
+    fn windows_summon_ages_past_deadline_during_a_synchronous_direct_refusal() {
+        let mut r = Rig::new(Windows);
+        r.start();
+        for id in [1, 1, 0, 2] {
+            r.press(id);
+        }
+        let clock = std::rc::Rc::new(std::cell::Cell::new(r.now + Duration::from_millis(990)));
+        r.host.next_refusal = Some(CaptureRefusal::NoWindow);
+        r.host.refusal_clock = Some(clock.clone());
+        r.engine.on_event(
+            NativeEvent::Placed {
+                session: SessionId(1),
+                outcome: PlaceOutcome::Placed { landed: LEFT },
+            },
+            &mut r.host,
+            || clock.get(),
+            &mut r.lines,
+        );
+        assert!(r.logged("summon: outcome=stale"), "{:?}", r.lines);
+        assert_eq!(r.host.beeps, 2, "one refusal and one stale summon");
+        assert!(r.host.opens.is_empty());
+        assert_eq!(r.host.placements[1..], [(SessionId(2), 3, RIGHT)]);
     }
 
     #[test]

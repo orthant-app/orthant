@@ -171,6 +171,7 @@ mod tests {
     use super::*;
     use orthant_core::login_item::LoginItemStatus::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, WIN32_ERROR};
     use windows::Win32::System::Registry::{REG_BINARY, RegDeleteTreeW};
 
     struct Fixture {
@@ -226,11 +227,30 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: only the unique HKCU test subtree for this fixture.
             let result = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &self.root) };
-            assert!(
-                matches!(result, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND),
-                "{result:?}"
-            );
+            check_cleanup(result, std::thread::panicking(), std::io::stderr());
         }
+    }
+
+    fn check_cleanup(result: WIN32_ERROR, unwinding: bool, mut report: impl std::io::Write) {
+        if !matches!(result, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+            assert!(unwinding, "fixture cleanup failed: {result:?}");
+            let _ = writeln!(report, "fixture cleanup failed: {result:?}");
+        }
+    }
+
+    #[test]
+    fn cleanup_failure_panics_only_without_an_existing_panic() {
+        assert!(
+            std::panic::catch_unwind(|| check_cleanup(ERROR_ACCESS_DENIED, false, Vec::new()))
+                .is_err()
+        );
+        let mut report = Vec::new();
+        check_cleanup(ERROR_ACCESS_DENIED, true, &mut report);
+        assert!(
+            String::from_utf8(report)
+                .unwrap()
+                .contains("WIN32_ERROR(5)")
+        );
     }
 
     #[test]

@@ -123,7 +123,7 @@ for ((i=0; i<timeout*5; i++)); do
     if [ -n "$pid" ] && grep -q '^\[orthant\] ready ' "$log"; then
       grep -F '[orthant] accessibility:' "$log"
       if ! grep -Fxq '[orthant] accessibility: trusted=true' "$log"; then
-        echo "Grant OrthantDev Accessibility access with $0 request-accessibility." >&2
+        echo "Choose Enable Accessibility… from the OrthantDev menu bar icon." >&2
       fi
       exit 0
     fi

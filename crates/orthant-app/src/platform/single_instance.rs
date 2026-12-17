@@ -1,7 +1,7 @@
 //! Keep the instance marker alive for as long as the process owns the shell.
 
+use crate::store::StorePaths;
 use orthant_core::identity::AppIdentity;
-use std::path::Path;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 
@@ -20,21 +20,14 @@ pub(crate) struct SingleInstanceGuard {
 
 impl SingleInstanceGuard {
     #[cfg(target_os = "macos")]
-    pub(crate) fn acquire(_: &AppIdentity, lock_file: &Path) -> Result<Self, SingleInstanceError> {
+    pub(crate) fn acquire(
+        _: &AppIdentity,
+        paths: &mut StorePaths,
+    ) -> Result<Self, SingleInstanceError> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
 
         let io = |error: std::io::Error| SingleInstanceError::Io(error.to_string());
-        if let Some(parent) = lock_file.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
-        }
-        let file = std::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(lock_file)
-            .map_err(io)?;
+        let file = paths.open_lock().map_err(io)?;
         // SAFETY: The open file owns this descriptor throughout flock.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
@@ -49,7 +42,10 @@ impl SingleInstanceGuard {
     }
 
     #[cfg(target_os = "windows")]
-    pub(crate) fn acquire(identity: &AppIdentity, _: &Path) -> Result<Self, SingleInstanceError> {
+    pub(crate) fn acquire(
+        identity: &AppIdentity,
+        _: &mut StorePaths,
+    ) -> Result<Self, SingleInstanceError> {
         use windows::Win32::System::Threading::CreateMutexW;
         use windows::core::PCWSTR;
 
@@ -95,13 +91,25 @@ mod tests {
             ..AppIdentity::dev()
         };
 
-        let first = SingleInstanceGuard::acquire(&identity, &lock).unwrap();
+        let parent = lock.parent().unwrap().to_owned();
+        let mut paths = StorePaths::resolve(
+            &identity,
+            &crate::flags::Flags {
+                state_dir: Some(parent.clone()),
+                ..Default::default()
+            },
+            &crate::store::OsBaseDirs::Windows {
+                app_data: parent.with_extension("roaming"),
+            },
+        )
+        .unwrap();
+        let first = SingleInstanceGuard::acquire(&identity, &mut paths).unwrap();
         assert!(matches!(
-            SingleInstanceGuard::acquire(&identity, &lock),
+            SingleInstanceGuard::acquire(&identity, &mut paths),
             Err(SingleInstanceError::AlreadyRunning)
         ));
         drop(first);
-        drop(SingleInstanceGuard::acquire(&identity, &lock).unwrap());
+        drop(SingleInstanceGuard::acquire(&identity, &mut paths).unwrap());
 
         #[cfg(target_os = "macos")]
         {

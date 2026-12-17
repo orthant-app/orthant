@@ -1,6 +1,6 @@
 //! Read-only adapters for the 1.2.0 shared_preferences stores.
 
-use super::{OsBaseDirs, confirmed_missing, decode_binding, decode_state};
+use super::{GuardedFile, OsBaseDirs, decode_binding, decode_state, normalize};
 use orthant_core::{
     bindings::Binding,
     chord::KeyChord,
@@ -9,7 +9,12 @@ use orthant_core::{
     identity::{AppIdentity, HotkeyProfile, PlatformKind},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, BufReader},
+    path::Path,
+};
 
 pub type LegacySnapshot = BTreeMap<String, LegacyValue>;
 pub type LegacyError = io::Error;
@@ -43,8 +48,17 @@ fn invalid(message: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
+fn open_file(source: &GuardedFile) -> io::Result<File> {
+    source.open()?.ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
 pub fn read_plist_file(path: &Path) -> Result<LegacySnapshot, LegacyError> {
-    let dictionary = plist::Value::from_file(path)
+    let source = GuardedFile::new(normalize(path, &[])?)?;
+    read_plist(open_file(&source)?)
+}
+
+fn read_plist(file: File) -> Result<LegacySnapshot, LegacyError> {
+    let dictionary = plist::Value::from_reader(BufReader::new(file))
         .map_err(invalid)?
         .into_dictionary()
         .ok_or_else(|| invalid("expected a plist dictionary"))?;
@@ -62,7 +76,12 @@ pub fn read_plist_file(path: &Path) -> Result<LegacySnapshot, LegacyError> {
 }
 
 pub fn read_shared_preferences_file(path: &Path) -> Result<LegacySnapshot, LegacyError> {
-    let text = fs::read_to_string(path)?;
+    let source = GuardedFile::new(normalize(path, &[])?)?;
+    read_json(open_file(&source)?)
+}
+
+fn read_json(file: File) -> Result<LegacySnapshot, LegacyError> {
+    let text = io::read_to_string(file)?;
     let entries: BTreeMap<String, Value> = serde_json::from_str(&text).map_err(invalid)?;
     Ok(entries
         .into_iter()
@@ -81,30 +100,29 @@ pub fn read_windows_defaults(dirs: &OsBaseDirs) -> Result<Option<LegacySnapshot>
     let OsBaseDirs::Windows { .. } = dirs else {
         return Err("expected Windows application data directory".into());
     };
-    let path = dirs
-        .state_dir(&AppIdentity::prod())
-        .join("shared_preferences.json");
-    match read_shared_preferences_file(&path) {
-        Ok(snapshot) => Ok(Some(snapshot)),
-        Err(e) if confirmed_missing(&path, &e) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+    let dir = dirs.state_dir(&AppIdentity::prod());
+    let read = || {
+        let path = normalize(&dir, &[])?.join("shared_preferences.json");
+        GuardedFile::new(path)?.open()?.map(read_json).transpose()
+    };
+    read().map_err(|e| e.to_string())
 }
 
 pub(super) fn read_source(
-    source: Option<&Path>,
+    source: Option<&GuardedFile>,
     identity: &AppIdentity,
     platform: PlatformKind,
     prod_legacy_reader: impl FnOnce() -> Result<Option<LegacySnapshot>, String>,
 ) -> Result<Option<(LegacySourceKind, LegacySnapshot)>, String> {
-    if let Some(path) = source {
-        let (kind, result) = match path.extension().and_then(|ext| ext.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("plist") => {
-                (LegacySourceKind::Plist, read_plist_file(path))
-            }
+    if let Some(source) = source {
+        let (kind, result) = match source.path().extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("plist") => (
+                LegacySourceKind::Plist,
+                open_file(source).and_then(read_plist),
+            ),
             Some(ext) if ext.eq_ignore_ascii_case("json") => (
                 LegacySourceKind::SharedPreferences,
-                read_shared_preferences_file(path),
+                open_file(source).and_then(read_json),
             ),
             _ => return Err("expected .plist or .json migration source".into()),
         };

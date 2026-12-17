@@ -1,9 +1,11 @@
 //! State paths, atomic persistence and read-only import of 1.2.0 preferences.
 #![forbid(unsafe_code)]
 
+mod files;
 pub mod legacy;
 
 use crate::flags::Flags;
+use files::{GuardedFile, Snapshot};
 use legacy::{LegacySnapshot, LegacySourceKind};
 use orthant_core::{
     bindings::{Binding, complete_bindings, default_bindings},
@@ -19,71 +21,110 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind},
     path::{Component, Path, PathBuf},
 };
 
 pub enum OsBaseDirs {
-    Mac { library: PathBuf },
-    Windows { app_data: PathBuf },
+    Mac {
+        library: PathBuf,
+        account_library: PathBuf,
+    },
+    Windows {
+        app_data: PathBuf,
+    },
 }
 
 impl OsBaseDirs {
     pub fn current() -> Result<Self, PathGuardError> {
-        match PlatformKind::current() {
-            PlatformKind::Mac => dirs::home_dir().map(|home| Self::Mac {
-                library: home.join("Library"),
-            }),
-            PlatformKind::Windows => dirs::data_dir().map(|app_data| Self::Windows { app_data }),
+        #[cfg(target_os = "macos")]
+        {
+            let account = crate::platform::storage::account_home()?;
+            let effective = dirs::home_dir().unwrap_or_else(|| account.clone());
+            if !effective.is_absolute() || !account.is_absolute() {
+                return Err(invalid("ambiguous home directory"));
+            }
+            Ok(Self::Mac {
+                library: effective.join("Library"),
+                account_library: account.join("Library"),
+            })
         }
-        .ok_or_else(|| io::Error::other("cannot locate application data directory"))
+        #[cfg(windows)]
+        dirs::data_dir()
+            .map(|app_data| Self::Windows { app_data })
+            .ok_or_else(|| io::Error::other("cannot locate application data directory"))
     }
 
     fn state_dir(&self, identity: &AppIdentity) -> PathBuf {
         match self {
-            Self::Mac { library } => library
+            Self::Mac { library, .. } => library
                 .join("Application Support")
                 .join(identity.mac_bundle_id),
             Self::Windows { app_data } => app_data.join("Orthant").join(identity.win_app_dir),
         }
     }
 
-    // A production link can point out of a protected directory. Its target
-    // may look like an ordinary, single-link dev file, or not exist yet.
-    fn production_file_targets(&self) -> io::Result<Vec<PathBuf>> {
-        let identity = AppIdentity::prod();
-        let dir = self.state_dir(&identity);
-        let legacy = match self {
-            Self::Mac { library } => library
-                .join("Preferences")
-                .join(format!("{}.plist", identity.mac_bundle_id)),
-            Self::Windows { .. } => dir.join("shared_preferences.json"),
-        };
-        let mut targets = Vec::new();
-        for path in [dir.join("state.json"), dir.join("instance.lock"), legacy] {
-            let target = match fs::canonicalize(&path) {
-                Ok(target) => target,
-                Err(e) if confirmed_missing(&path, &e) => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    // Resolve a dangling link relative to its own parent.
-                    let link = fs::read_link(&path)?;
-                    normalize(&path.with_file_name(link), &[])?
-                }
-                Err(e) => return Err(e),
-            };
-            targets.push(folded(&target)?);
+    fn production_locations(&self) -> Vec<(PathBuf, PathBuf)> {
+        let prod = AppIdentity::prod();
+        match self {
+            Self::Mac {
+                library,
+                account_library,
+            } => {
+                let mut libraries = vec![library, account_library];
+                libraries.dedup();
+                libraries
+                    .into_iter()
+                    .map(|base| {
+                        (
+                            base.join("Application Support").join(prod.mac_bundle_id),
+                            base.join("Preferences")
+                                .join(format!("{}.plist", prod.mac_bundle_id)),
+                        )
+                    })
+                    .collect()
+            }
+            Self::Windows { .. } => {
+                let dir = self.state_dir(&prod);
+                vec![(dir.clone(), dir.join("shared_preferences.json"))]
+            }
         }
-        Ok(targets)
     }
+}
+
+// A production link may protect an otherwise ordinary external target.
+// Only inspect metadata for plain files, including installed preferences.
+fn production_file_targets(dir: &Path, legacy: PathBuf) -> io::Result<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    for path in [dir.join("state.json"), dir.join("instance.lock"), legacy] {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !is_link(&meta) => continue,
+            Ok(_) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+        let target = match fs::canonicalize(&path) {
+            Ok(target) => target,
+            Err(e) if confirmed_missing(&path, &e) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Resolve a dangling link relative to its own parent.
+                let link = fs::read_link(&path)?;
+                normalize(&path.with_file_name(link), &[])?
+            }
+            Err(e) => return Err(e),
+        };
+        targets.push(folded(&target)?);
+    }
+    Ok(targets)
 }
 
 pub type PathGuardError = io::Error;
 
 #[derive(Debug)]
 pub struct StorePaths {
-    state_file: PathBuf,
+    state_file: GuardedFile,
     lock_file: PathBuf,
-    migrate_from: Option<PathBuf>,
+    migrate_from: Option<GuardedFile>,
 }
 
 impl StorePaths {
@@ -92,32 +133,35 @@ impl StorePaths {
         flags: &Flags,
         dirs: &OsBaseDirs,
     ) -> Result<Self, PathGuardError> {
-        let mut dir = flags
+        let requested = flags
             .state_dir
             .clone()
             .unwrap_or_else(|| dirs.state_dir(identity));
-        let mut source = flags.migrate_from.clone();
+        let mut protected = Vec::new();
+        let mut targets = Vec::new();
         if !identity.auto_migrate_legacy {
             // Metadata only. Use the resolved paths for all later operations too.
-            let prod = dirs.state_dir(&AppIdentity::prod());
-            let mut protected = vec![folded(&normalize(&prod, &[])?)?];
-            if let OsBaseDirs::Mac { library } = dirs {
-                protected.push(folded(&normalize(&library.join("Preferences"), &[])?)?);
+            for (dir, legacy) in dirs.production_locations() {
+                protected.push(folded(&normalize(&dir, &[])?)?);
+                if let Some(parent) = legacy.parent().filter(|p| *p != dir) {
+                    protected.push(folded(&normalize(parent, &[])?)?);
+                }
+                targets.extend(production_file_targets(&dir, legacy)?);
             }
-            dir = normalize(&dir, &protected)?;
+        }
+        let dir = normalize(&requested, &protected)?;
+        let source = flags
+            .migrate_from
+            .as_deref()
+            .map(|path| normalize(path, &protected))
+            .transpose()?;
+        let state_file = dir.join("state.json");
+        let lock_file = dir.join("instance.lock");
+        if !identity.auto_migrate_legacy {
             let state = folded(&dir)?;
             if protected.iter().any(|path| path.starts_with(&state)) {
                 return Err(invalid("--state-dir is an ancestor of production storage"));
             }
-            source = source
-                .as_deref()
-                .map(|path| normalize(path, &protected))
-                .transpose()?;
-        }
-        let state_file = dir.join("state.json");
-        let lock_file = dir.join("instance.lock");
-        if !identity.auto_migrate_legacy {
-            let targets = dirs.production_file_targets()?;
             for path in [&state_file, &lock_file].into_iter().chain(source.iter()) {
                 let candidate = folded(path)?;
                 if targets.iter().any(|target| candidate.starts_with(target)) {
@@ -132,14 +176,18 @@ impl StorePaths {
             }
         }
         Ok(Self {
-            state_file,
+            state_file: GuardedFile::new(state_file)?,
             lock_file,
-            migrate_from: source,
+            migrate_from: source.map(GuardedFile::new).transpose()?,
         })
     }
 
     pub fn state_file(&self) -> &Path {
-        &self.state_file
+        self.state_file.path()
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_lock(&mut self) -> io::Result<fs::File> {
+        self.state_file.open_lock(&self.lock_file)
     }
     pub fn lock_file(&self) -> &Path {
         &self.lock_file
@@ -218,22 +266,30 @@ fn folded(path: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(text.to_lowercase()))
 }
 
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+    #[cfg(unix)]
+    metadata.is_symlink()
+}
+
 fn check_file(path: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if metadata.is_symlink() {
+    if is_link(&metadata) {
         return Err(invalid("app file aliases a different path"));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(invalid("ambiguous app file reparse point"));
-        }
+    // A directory in place of state or an import is a recoverable read
+    // failure. Special files can block or cause side effects on open.
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(invalid("expected a regular file"));
     }
     if metadata.is_file() {
         #[cfg(unix)]
@@ -275,6 +331,7 @@ pub enum LoadReport {
 pub struct Store {
     paths: StorePaths,
     write_protected: bool,
+    snapshot: Option<Snapshot>,
     sequence: u64,
 }
 
@@ -299,6 +356,7 @@ impl Store {
         let mut store = Self {
             paths,
             write_protected: false,
+            snapshot: None,
             sequence: 0,
         };
         let profile = identity.hotkey_profile;
@@ -308,14 +366,15 @@ impl Store {
             regions: Vec::new(),
             onboarding: OnboardingState::default(),
         };
-        match fs::read(store.state_file()) {
-            Ok(bytes) => match serde_json::from_slice::<StateDocument>(&bytes) {
+        match store.paths.state_file.read_state() {
+            Ok(Some(snapshot)) => match serde_json::from_slice::<StateDocument>(&snapshot.bytes) {
                 Ok(StateDocument {
                     version: CURRENT_SCHEMA_VERSION,
                     fields,
                 }) => {
                     let state =
                         decode_state(&Value::Object(fields), platform, profile, decode_binding);
+                    store.snapshot = Some(snapshot);
                     return (store, state, LoadReport::Loaded);
                 }
                 Ok(StateDocument { version, .. }) if version > CURRENT_SCHEMA_VERSION => sink.line(
@@ -324,9 +383,9 @@ impl Store {
                 ),
                 _ => sink.line("store: corrupt", &[]),
             },
-            Err(e) if confirmed_missing(store.state_file(), &e) => {
+            Ok(None) => {
                 let snapshot = legacy::read_source(
-                    store.paths.migrate_from.as_deref(),
+                    store.paths.migrate_from.as_ref(),
                     identity,
                     platform,
                     prod_legacy_reader,
@@ -371,7 +430,12 @@ impl Store {
         let bytes = serde_json::to_vec(&encode_state(state)).map_err(|e| e.to_string())?;
         let sequence = self.sequence;
         self.sequence += 1;
-        atomic_write(self.state_file(), &bytes, sequence).map_err(|e| e.to_string())?;
+        self.snapshot = Some(
+            self.paths
+                .state_file
+                .atomic_write(bytes, self.snapshot.as_ref(), sequence)
+                .map_err(|e| e.to_string())?,
+        );
         Ok(true)
     }
 }
@@ -380,26 +444,6 @@ impl Store {
 fn confirmed_missing(path: &Path, error: &io::Error) -> bool {
     error.kind() == ErrorKind::NotFound
         && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-}
-
-fn atomic_write(path: &Path, bytes: &[u8], sequence: u64) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .expect("state.json always has a parent directory");
-    fs::create_dir_all(dir)?;
-    let temp = dir.join(format!("state.json.tmp.{}.{sequence}", std::process::id()));
-    // Cleanup is valid only once this call has acquired its own new file.
-    let mut file = fs::File::create_new(&temp)?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|_| file.flush())
-        .and_then(|_| file.sync_all());
-    drop(file);
-    let result = written.and_then(|_| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
 }
 
 fn encode_state(state: &AppState) -> Value {
@@ -575,6 +619,7 @@ mod tests {
         fn mac(&self) -> OsBaseDirs {
             OsBaseDirs::Mac {
                 library: self.0.join("Library"),
+                account_library: self.0.join("Library"),
             }
         }
 
@@ -646,6 +691,104 @@ mod tests {
         };
         let result = StorePaths::resolve(&AppIdentity::dev(), &flags, dirs);
         assert!(result.is_err(), "accepted {flags:?}");
+    }
+
+    #[test]
+    fn dev_protects_both_the_account_and_effective_library() {
+        let fixture = Fixture::new();
+        let effective = fixture.0.join("effective/Library");
+        let account = fixture.0.join("account/Library");
+        let dirs = OsBaseDirs::Mac {
+            library: effective.clone(),
+            account_library: account.clone(),
+        };
+        for library in [&effective, &account] {
+            let support = library.join("Application Support");
+            let production = support.join("app.orthant.orthant");
+            let preferences = library.join("Preferences");
+            for path in [&production, &preferences] {
+                reject(&dirs, path, true);
+                reject(&dirs, &path.join("missing"), true);
+                reject(&dirs, &path.join("state.json"), false);
+            }
+            reject(&dirs, &support, true);
+            let plist = preferences.join("app.orthant.orthant.plist");
+            reject(&dirs, &plist, false);
+            assert!(!library.exists());
+            fs::create_dir_all(&preferences).unwrap();
+            let external = library.join("external.plist");
+            fs::write(&external, "private").unwrap();
+            link_file(&external, &plist).unwrap();
+            reject(&dirs, &external, false);
+        }
+        let paths = StorePaths::resolve(&AppIdentity::dev(), &Flags::default(), &dirs).unwrap();
+        assert_eq!(
+            paths.state_file(),
+            effective
+                .canonicalize()
+                .unwrap()
+                .join("Application Support/app.orthant.dev/state.json")
+        );
+    }
+
+    #[test]
+    fn a_changed_state_parent_before_load_does_not_trigger_migration() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        let paths = fixture.paths(None);
+        fs::rename(&dir, fixture.0.join("old")).unwrap();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        link_dir(&other, &dir).unwrap();
+        let (store, state, _) = Store::load(
+            &AppIdentity::prod(),
+            PlatformKind::Mac,
+            paths,
+            || panic!("unconfirmed absence must not migrate"),
+            &mut vec![],
+        );
+        assert_protected(store, state, HotkeyProfile::Prod);
+        assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn migration_refuses_a_redirected_source_after_preflight() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("export");
+        fs::create_dir(&dir).unwrap();
+        let paths = fixture.paths(Some(dir.join("source.json")));
+        fs::rename(&dir, fixture.0.join("old")).unwrap();
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("source.json"),
+            br#"{"flutter.orthant.onboarded.v1":true}"#,
+        )
+        .unwrap();
+        link_dir(&other, &dir).unwrap();
+        let (store, state, _) = Store::load(
+            &AppIdentity::dev(),
+            PlatformKind::Mac,
+            paths,
+            || panic!("no auto migration"),
+            &mut vec![],
+        );
+        assert_protected(store, state, HotkeyProfile::Dev);
+        assert!(!fixture.0.join("dev").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn instance_lock_refuses_a_redirected_parent_after_preflight() {
+        let fixture = Fixture::new();
+        let mut paths = fixture.paths(None);
+        let other = fixture.0.join("other");
+        fs::create_dir(&other).unwrap();
+        link_dir(&other, fixture.0.join("dev")).unwrap();
+        let result = crate::acquire_instance(AppIdentity::dev(), &mut paths);
+        assert!(!other.join("instance.lock").exists());
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1156,6 +1299,119 @@ mod tests {
     }
 
     #[test]
+    fn save_rejects_a_redirected_state_directory_even_when_initially_missing() {
+        for existing in [true, false] {
+            let fixture = Fixture::new();
+            let dir = fixture.0.join("dev");
+            if existing {
+                fs::create_dir(&dir).unwrap();
+            }
+            let (mut store, mut state, report) = fixture.load(None, &mut vec![]);
+            assert_eq!(report, LoadReport::Fresh);
+            assert_eq!(dir.exists(), existing);
+            let old = fixture.0.join("old");
+            if existing {
+                fs::rename(&dir, &old).unwrap();
+            }
+            let protected = fixture
+                .0
+                .join("Library/Application Support/app.orthant.orthant");
+            fs::create_dir_all(&protected).unwrap();
+            let future = protected.join("state.json");
+            let bytes = br#"{"schemaVersion":99}"#;
+            fs::write(&future, bytes).unwrap();
+            link_dir(&protected, &dir).unwrap();
+            state.onboarding.accessibility_prompted = true;
+            let saved = store.save(&state, &mut vec![]);
+            assert_eq!(fs::read(&future).unwrap(), bytes);
+            assert_eq!(fs::read_dir(&protected).unwrap().count(), 1);
+            assert!(!old.join("state.json").exists());
+            assert!(saved.is_err());
+        }
+    }
+
+    #[test]
+    fn save_rejects_an_unrelated_directory_at_the_same_path() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        let (mut store, state, _) = fixture.load(None, &mut vec![]);
+        let old = fixture.0.join("old");
+        fs::rename(&dir, &old).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(store.save(&state, &mut vec![]).is_err());
+        for path in [&old, &dir] {
+            assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn save_preserves_uninspected_state_that_appeared_after_load() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        let (mut store, state, _) = fixture.load(None, &mut vec![]);
+        let file = dir.join("state.json");
+        let future = br#"{"schemaVersion":99}"#;
+        fs::write(&file, future).unwrap();
+        assert!(store.save(&state, &mut vec![]).is_err());
+        assert_eq!(fs::read(file).unwrap(), future);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_rejects_same_bytes_in_a_different_state_file() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("state.json");
+        let original = br#"{"schemaVersion":1}"#;
+        fs::write(&file, original).unwrap();
+        let (mut store, state, report) = fixture.load(None, &mut vec![]);
+        assert_eq!(report, LoadReport::Loaded);
+        fs::rename(&file, dir.join("previous")).unwrap();
+        fs::write(&file, original).unwrap();
+        assert!(store.save(&state, &mut vec![]).is_err());
+        assert_eq!(fs::read(file).unwrap(), original);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn successive_saves_recheck_the_last_written_state() {
+        let fixture = Fixture::new();
+        let (mut store, mut state, _) = fixture.load(None, &mut vec![]);
+        assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+        state.settings.grid_rows = 8;
+        assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+        assert_eq!(fixture.load(None, &mut vec![]).1, state);
+        let future = br#"{"schemaVersion":99}"#;
+        fs::write(store.state_file(), future).unwrap();
+        assert!(store.save(&state, &mut vec![]).is_err());
+        assert_eq!(fs::read(store.state_file()).unwrap(), future);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_rejects_special_files_before_opening_state_lock_or_migration_source() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        for leaf in ["state.json", "instance.lock", "legacy.plist"] {
+            let file = dir.join(leaf);
+            assert!(
+                std::process::Command::new("/usr/bin/mkfifo")
+                    .arg(&file)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let state = leaf != "legacy.plist";
+            reject(&fixture.mac(), if state { &dir } else { &file }, state);
+            fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
     fn failed_rename_cleans_only_our_temp_file() {
         let fixture = Fixture::new();
         let (mut store, state, _) = fixture.load(None, &mut vec![]);
@@ -1324,6 +1580,37 @@ mod tests {
                 .any(|l| l.starts_with("[orthant] store: migrated source=")
                     && l.ends_with("bindings=12 regions=1"))
         );
+    }
+
+    #[test]
+    fn explicit_snapshot_with_a_resolved_parent_takes_precedence_in_production() {
+        let fixture = Fixture::new();
+        let export = fixture.0.join("export");
+        let alias = fixture.0.join("alias");
+        fs::create_dir(&export).unwrap();
+        link_dir(&export, &alias).unwrap();
+        let file = export.join("snapshot.plist");
+        let data = std::collections::BTreeMap::from([("flutter.orthant.onboarded.v1", true)]);
+        plist::to_file_binary(&file, &data).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let identity = AppIdentity::prod();
+        let flags = Flags {
+            state_dir: Some(fixture.0.join("state")),
+            migrate_from: Some(alias.join("snapshot.plist")),
+            ..Flags::default()
+        };
+        let paths = StorePaths::resolve(&identity, &flags, &fixture.mac()).unwrap();
+        let (store, state, report) = Store::load(
+            &identity,
+            PlatformKind::Mac,
+            paths,
+            || panic!("explicit source wins"),
+            &mut vec![],
+        );
+        assert_eq!(report, LoadReport::Migrated(LegacySourceKind::Plist));
+        assert!(state.onboarding.onboarded);
+        assert!(store.state_file().is_file());
+        assert_eq!(fs::read(file).unwrap(), bytes);
     }
 
     #[test]

@@ -13,6 +13,9 @@ use tray::AppTray;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac;
 pub(crate) mod single_instance;
+#[cfg_attr(target_os = "macos", path = "mac/storage.rs")]
+#[cfg_attr(target_os = "windows", path = "win/storage.rs")]
+pub(crate) mod storage;
 pub(crate) mod tray;
 #[cfg(any(target_os = "windows", test))]
 mod win;

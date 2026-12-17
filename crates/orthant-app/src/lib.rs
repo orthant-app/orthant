@@ -25,9 +25,9 @@ pub struct Instance {
 
 pub fn acquire_instance(
     identity: AppIdentity,
-    paths: &StorePaths,
+    paths: &mut StorePaths,
 ) -> Result<Option<Instance>, String> {
-    match SingleInstanceGuard::acquire(&identity, paths.lock_file()) {
+    match SingleInstanceGuard::acquire(&identity, paths) {
         Ok(guard) => Ok(Some(Instance { _guard: guard })),
         Err(SingleInstanceError::AlreadyRunning) => Ok(None),
         Err(SingleInstanceError::Io(error)) => Err(error),

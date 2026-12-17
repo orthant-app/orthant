@@ -30,7 +30,7 @@ fn main() {
         std::process::exit(0);
     }
     let identity = AppIdentity::dev();
-    let (flags, announce, dirs, paths) = match startup_options(
+    let (flags, announce, dirs, mut paths) = match startup_options(
         identity,
         std::env::args().skip(1),
         std::env::var(AnnouncePath::ENV).ok().as_deref(),
@@ -42,7 +42,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let _instance_guard = match orthant_app::acquire_instance(identity, &paths) {
+    let _instance_guard = match orthant_app::acquire_instance(identity, &mut paths) {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             log::line("instance: already-running", &[]);
@@ -118,6 +118,7 @@ mod tests {
             (
                 OsBaseDirs::Mac {
                     library: home.join("Library"),
+                    account_library: home.join("Library"),
                 },
                 home.join("Library/Application Support/app.orthant.orthant"),
             ),

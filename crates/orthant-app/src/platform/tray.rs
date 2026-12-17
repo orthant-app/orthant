@@ -52,14 +52,31 @@ impl AppTray {
         install_handlers(events)?;
         let icon = builder.build().map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
-        if let Some(item) = icon.ns_status_item()
-            && let Some(button) =
-                item.button(objc2::MainThreadMarker::new().expect("tray requires the main thread"))
-            && let Some(window) = button.window()
         {
-            let window: &objc2::runtime::AnyObject = &window;
-            let class = window.class().name().to_string_lossy().into_owned();
-            crate::log::line("tray: status-window", &[("class", class)]);
+            let mtm = objc2::MainThreadMarker::new().expect("tray requires the main thread");
+            let button = icon
+                .ns_status_item()
+                .and_then(|item| item.button(mtm))
+                .ok_or("missing tray button")?;
+            let image = button.image().ok_or("missing tray image")?;
+            // Reattach the retained image so AppKit sees a changed button image.
+            button.setImage(None);
+            // SAFETY: tray-icon built this NSImage from our own PNG on this thread.
+            unsafe { size_status_image(&image) };
+            button.setImage(Some(&image));
+            // In tray-icon 0.26.1 this refreshes the click target from the
+            // button's new frame without rebuilding the 22-point image.
+            icon.set_tooltip(tooltip).map_err(|e| e.to_string())?;
+            let size = button.image().ok_or("missing tray image")?.size();
+            crate::log::line(
+                "tray: icon-size",
+                &[("points", format!("{}x{}", size.width, size.height))],
+            );
+            if let Some(window) = button.window() {
+                let window: &objc2::runtime::AnyObject = &window;
+                let class = window.class().name().to_string_lossy().into_owned();
+                crate::log::line("tray: status-window", &[("class", class)]);
+            }
         }
         Ok(Self {
             icon: Some(icon),
@@ -121,6 +138,20 @@ fn install_handlers(events: Sender<NativeEvent>) -> Result<(), String> {
         }
     }));
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+/// # Safety
+/// The argument must be a live NSImage owned by the calling thread.
+unsafe fn size_status_image(image: &objc2::runtime::AnyObject) {
+    // Flutter 1.2.0 uses tray_manager 0.5.3's default iconSize in points.
+    const ICON_POINTS: f64 = 18.0;
+    let size = super::mac::CGSize {
+        width: ICON_POINTS,
+        height: ICON_POINTS,
+    };
+    // SAFETY: NSImage takes an NSSize (CGSize), leaving its bitmap unchanged.
+    unsafe { objc2::msg_send![image, setSize: size] }
 }
 
 #[cfg(target_os = "macos")]
@@ -251,6 +282,41 @@ mod tests {
             assert_eq!(tray_action(&MenuId::new(id)), Some(action));
         }
         assert_eq!(tray_action(&MenuId::new("unknown")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_tray_image_uses_18_points_without_losing_its_template_or_pixels() {
+        use crate::platform::mac::CGSize;
+        use objc2::rc::{Allocated, Retained, autoreleasepool};
+        use objc2::{class, msg_send, runtime::AnyObject};
+
+        autoreleasepool(|_| {
+            let png = include_bytes!("../../assets/tray_icon.png");
+            // SAFETY: NSData copies the embedded PNG. The NSImage and its
+            // representations stay local to this thread and pool.
+            unsafe {
+                let data: Retained<AnyObject> = msg_send![class!(NSData),
+                    dataWithBytes: png.as_ptr().cast::<std::ffi::c_void>(), length: png.len()];
+                let alloc: Allocated<AnyObject> = msg_send![class!(NSImage), alloc];
+                let image: Retained<AnyObject> = msg_send![alloc, initWithData: &*data];
+                // tray-icon 0.26.1 caps the 32px template at 22 points.
+                let _: () = msg_send![&image, setSize: CGSize { width: 22.0, height: 22.0 }];
+                let _: () = msg_send![&image, setTemplate: true];
+
+                size_status_image(&image);
+
+                let size: CGSize = msg_send![&image, size];
+                assert_eq!((size.width, size.height), (18.0, 18.0));
+                let template: bool = msg_send![&image, isTemplate];
+                assert!(template);
+                let reps: Retained<AnyObject> = msg_send![&image, representations];
+                let rep: Retained<AnyObject> = msg_send![&reps, firstObject];
+                let width: isize = msg_send![&rep, pixelsWide];
+                let height: isize = msg_send![&rep, pixelsHigh];
+                assert_eq!((width, height), (32, 32));
+            }
+        });
     }
 
     #[cfg(target_os = "macos")]

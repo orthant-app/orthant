@@ -71,6 +71,7 @@ const fn four_cc(code: &[u8; 4]) -> u32 {
 
 const K_EVENT_CLASS_KEYBOARD: u32 = four_cc(b"keyb");
 const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+const K_EVENT_HOT_KEY_EXCLUSIVE: u32 = 1 << 0;
 const K_EVENT_PARAM_DIRECT_OBJECT: u32 = four_cc(b"----");
 const TYPE_EVENT_HOT_KEY_ID: u32 = four_cc(b"hkid");
 const EVENT_HOT_KEY_EXISTS_ERR: OSStatus = -9878;
@@ -262,6 +263,16 @@ impl Drop for Registration {
     }
 }
 
+// Carbon reports a conflict with another process's exclusive hotkey only
+// when we also request exclusivity. Temporary overlay grabs stay shared.
+fn registration_options(id: u32) -> u32 {
+    if HotkeyId(id).is_shortcut() {
+        K_EVENT_HOT_KEY_EXCLUSIVE
+    } else {
+        0
+    }
+}
+
 fn keep_session_grabs<T>(registrations: &mut HashMap<u32, T>) {
     registrations.retain(|&id, _| !HotkeyId(id).is_shortcut());
 }
@@ -323,7 +334,7 @@ impl CarbonHotkeys {
                     id,
                 },
                 GetApplicationEventTarget(),
-                0,
+                registration_options(id),
                 &mut out,
             )
         };
@@ -540,6 +551,17 @@ mod tests {
                 rx.try_recv(),
                 Ok(NativeEvent::Hotkey { id: HotkeyId(899), pressed: time }) if time == pressed
             ));
+        }
+    }
+
+    #[test]
+    fn only_user_shortcuts_request_exclusive_carbon_registration() {
+        for id in 0..=899 {
+            assert_eq!(registration_options(id), 1, "shortcut {id}");
+        }
+        assert_eq!(registration_options(900), 0, "reserved id");
+        for grab in grabs() {
+            assert_eq!(registration_options(grab.id), 0, "overlay {}", grab.name);
         }
     }
 

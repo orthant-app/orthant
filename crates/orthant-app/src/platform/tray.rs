@@ -8,9 +8,7 @@ use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use orthant_core::identity::AppIdentity;
 use orthant_core::platform::NativeEvent;
 use orthant_core::tray::{TrayAction, TrayEntry};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
-#[cfg(target_os = "macos")]
-use tray_icon::{MouseButton, MouseButtonState};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub(crate) struct AppTray {
     icon: Option<TrayIcon>,
@@ -34,20 +32,17 @@ impl AppTray {
         let menu = build_menu(entries)?;
         let mut builder = TrayIconBuilder::new()
             .with_id(identity.display_name)
-            .with_menu(Box::new(menu.clone()));
+            .with_menu(Box::new(menu.clone()))
+            // The engine refreshes shortcut labels before opening the menu.
+            .with_menu_on_left_click(false)
+            .with_menu_on_right_click(false);
         if let Some(tooltip) = tooltip {
             builder = builder.with_tooltip(tooltip);
         }
         #[cfg(target_os = "macos")]
-        let builder = builder
-            .with_icon_templated(icon)
-            .with_menu_on_left_click(false)
-            .with_menu_on_right_click(false);
+        let builder = builder.with_icon_templated(icon);
         #[cfg(target_os = "windows")]
-        let builder = builder
-            .with_icon(icon)
-            .with_menu_on_left_click(true)
-            .with_menu_on_right_click(true);
+        let builder = builder.with_icon(icon);
 
         install_handlers(events)?;
         let icon = builder.build().map_err(|e| e.to_string())?;
@@ -98,9 +93,8 @@ impl AppTray {
         Ok(())
     }
 
-    /// AppKit runs a nested loop here. Finish the GPUI update and release
+    /// Menu tracking runs a nested loop. Finish the GPUI update and release
     /// any state borrows before calling this from the serial event pump.
-    #[cfg(target_os = "macos")]
     pub(crate) fn show_menu(&self) {
         self.icon.as_ref().unwrap().show_menu();
     }
@@ -122,15 +116,8 @@ fn install_handlers(events: Sender<NativeEvent>) -> Result<(), String> {
         .set(())
         .map_err(|_| "tray handlers already installed")?;
 
-    #[cfg(target_os = "macos")]
-    {
-        let clicks = events.clone();
-        TrayIconEvent::set_event_handler(Some(move |event| forward_click(&clicks, event)));
-    }
-    // Windows opens both menus automatically. Consume pointer events so
-    // they don't accumulate in tray-icon's unbounded default receiver.
-    #[cfg(target_os = "windows")]
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    let clicks = events.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| forward_click(&clicks, event)));
 
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if let Some(action) = tray_action(event.id()) {
@@ -159,6 +146,18 @@ fn forward_click(events: &Sender<NativeEvent>, event: TrayIconEvent) {
     if let TrayIconEvent::Click {
         button: MouseButton::Left,
         button_state: MouseButtonState::Down,
+        ..
+    } = event
+    {
+        let _ = events.try_send(NativeEvent::TrayClicked);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn forward_click(events: &Sender<NativeEvent>, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button: MouseButton::Left | MouseButton::Right,
+        button_state: MouseButtonState::Up,
         ..
     } = event
     {
@@ -347,5 +346,69 @@ mod tests {
             }
             assert!(received.is_empty());
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_left_and_right_mouse_up_request_one_menu_each() {
+        use tray_icon::{MouseButton::*, MouseButtonState::*};
+        let (events, received) = async_channel::unbounded();
+        let position = Default::default();
+        let rect = Default::default();
+        for (button, button_state, opens) in [
+            (Left, Down, false),
+            (Left, Up, true),
+            (Right, Down, false),
+            (Right, Up, true),
+            (Middle, Down, false),
+            (Middle, Up, false),
+        ] {
+            forward_click(
+                &events,
+                TrayIconEvent::Click {
+                    id: "test".into(),
+                    position,
+                    rect,
+                    button,
+                    button_state,
+                },
+            );
+            if opens {
+                assert!(matches!(received.try_recv(), Ok(NativeEvent::TrayClicked)));
+            }
+            assert!(received.is_empty());
+        }
+        for button in [Left, Right, Middle] {
+            forward_click(
+                &events,
+                TrayIconEvent::DoubleClick {
+                    id: "test".into(),
+                    position,
+                    rect,
+                    button,
+                },
+            );
+        }
+        use TrayIconEvent::{Enter, Leave, Move};
+        for event in [
+            Enter {
+                id: "test".into(),
+                position,
+                rect,
+            },
+            Move {
+                id: "test".into(),
+                position,
+                rect,
+            },
+            Leave {
+                id: "test".into(),
+                position,
+                rect,
+            },
+        ] {
+            forward_click(&events, event);
+        }
+        assert!(received.is_empty());
     }
 }

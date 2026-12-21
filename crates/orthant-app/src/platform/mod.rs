@@ -21,9 +21,9 @@ pub(crate) mod tray;
 mod win;
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{finish_open, handle, native_left_mouse, start};
+pub(crate) use mac::{finish_open, handle, native_left_mouse, start, track_menu};
 #[cfg(target_os = "windows")]
-pub(crate) use win::{finish_open, handle, start};
+pub(crate) use win::{finish_open, handle, start, track_menu};
 #[cfg(target_os = "windows")]
 pub(crate) fn native_left_mouse() -> bool {
     false

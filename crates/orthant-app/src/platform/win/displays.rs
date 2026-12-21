@@ -11,6 +11,8 @@
 //! for these broadcasts and the installer's registered quit request:
 //! top-level, never shown, not GPUI's and not an
 //! overlay panel, so it is no override of anything and is in every mode.
+//! It also forwards any `WM_INPUTLANGCHANGE` it receives. A layout change in
+//! another app can miss this window, so tray clicks refresh labels too.
 //!
 //! The decision is plain data, compiled everywhere so its test runs on any
 //! machine; the window is `cfg(windows)`.
@@ -44,7 +46,8 @@ mod win32 {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, MSGFLT_ALLOW, RegisterClassW,
-        RegisterWindowMessageW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        RegisterWindowMessageW, WM_INPUTLANGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_POPUP,
     };
     use windows::core::{HSTRING, w};
 
@@ -67,7 +70,9 @@ mod win32 {
             EventWindow::send(hwnd, NativeEvent::QuitRequested);
             return LRESULT(0);
         }
-        if let Some(reason) = reason_for(msg, wparam.0) {
+        if msg == WM_INPUTLANGCHANGE {
+            EventWindow::send(hwnd, NativeEvent::KeyboardLayoutChanged);
+        } else if let Some(reason) = reason_for(msg, wparam.0) {
             EventWindow::send(hwnd, NativeEvent::DisplaysChanged { reason });
         }
         // Passed on whatever it was: the window takes nothing from anyone.
@@ -164,6 +169,7 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging as wm;
         assert_eq!(WM_SETTINGCHANGE, wm::WM_SETTINGCHANGE);
         assert_eq!(WM_DISPLAYCHANGE, wm::WM_DISPLAYCHANGE);
+        assert_eq!(0x0051, wm::WM_INPUTLANGCHANGE);
         assert_eq!(SPI_SETWORKAREA as u32, wm::SPI_SETWORKAREA.0);
     }
 
@@ -191,6 +197,13 @@ mod tests {
             })
             .collect();
         assert_eq!(reasons, ["WM_DISPLAYCHANGE", "SPI_SETWORKAREA"]);
+
+        send(0x0051, 0); // WM_INPUTLANGCHANGE
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NativeEvent::KeyboardLayoutChanged)
+        ));
+        assert!(rx.is_empty());
     }
 
     #[cfg(target_os = "windows")]

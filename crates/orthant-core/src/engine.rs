@@ -295,10 +295,10 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             NativeEvent::TrayClicked => {
                 if self.platform == PlatformKind::Mac {
                     self.refresh_permission(host, sink);
-                    self.labels = host.read_keyboard_labels();
-                    self.sync_tray(host);
-                    host.show_tray_menu();
                 }
+                self.labels = host.read_keyboard_labels();
+                self.sync_tray(host);
+                host.show_tray_menu();
             }
             NativeEvent::TrayAction(TrayAction::EnableAccessibility)
                 if self.platform == PlatformKind::Mac && !self.permission_granted =>
@@ -638,6 +638,7 @@ mod tests {
             self.cursor
         }
         fn is_accessibility_trusted(&mut self) -> bool {
+            self.steps.push("trust");
             self.trusted
         }
         fn sync_tray(&mut self, entries: &[TrayEntry]) {
@@ -655,6 +656,7 @@ mod tests {
             self.trusted
         }
         fn read_keyboard_labels(&mut self) -> HashMap<u64, String> {
+            self.steps.push("labels");
             self.labels.clone()
         }
         fn persist_state(&mut self, state: &AppState) {
@@ -1399,7 +1401,7 @@ mod tests {
         );
         r.host.trusted = false;
         r.event(NativeEvent::TrayClicked);
-        assert!(r.host.steps.ends_with(&["sync", "show"]));
+        assert!(r.host.steps.ends_with(&["trust", "labels", "sync", "show"]));
         assert_eq!(
             r.tray_entry(TrayAction::OpenGrid),
             Some(("Open Grid", false))
@@ -1438,7 +1440,41 @@ mod tests {
         r.event(NativeEvent::TrayAction(TrayAction::EnableAccessibility));
         assert!(r.host.prompts.is_empty());
         assert!(r.host.polling.is_empty());
-        assert!(!r.host.steps.contains(&"show"));
+        assert_eq!(r.host.steps, ["labels", "sync", "labels", "sync", "show"]);
+        assert!(r.host.saved.is_empty());
+    }
+
+    #[test]
+    fn windows_refreshes_a_saved_oem_shortcut_before_opening_the_menu() {
+        let mut r = Rig::new(Windows);
+        // VK_OEM_1, the semicolon key on a US keyboard.
+        let grid = &mut r.engine.state.bindings[0];
+        grid.chord = KeyChord::us(0x0007_0033, grid.chord.unwrap().mods);
+        r.host.labels.insert(0x3B, ";".into());
+        assert_eq!(r.start().registered, 11);
+        assert_eq!(
+            r.tray_entry(TrayAction::OpenGrid),
+            Some(("Open Grid\tWin+Alt+Shift+;", true))
+        );
+        r.host.labels.insert(0x3B, "Ö".into());
+        r.event(NativeEvent::TrayClicked);
+        assert_eq!(
+            r.tray_entry(TrayAction::OpenGrid),
+            Some(("Open Grid\tWin+Alt+Shift+Ö", true))
+        );
+        assert_eq!(r.host.steps, ["labels", "sync", "labels", "sync", "show"]);
+
+        // A notification updates the same menu without opening it again.
+        r.host.steps.clear();
+        r.host.labels.insert(0x3B, ";".into());
+        r.event(NativeEvent::KeyboardLayoutChanged);
+        assert_eq!(
+            r.tray_entry(TrayAction::OpenGrid),
+            Some(("Open Grid\tWin+Alt+Shift+;", true))
+        );
+        assert_eq!(r.host.steps, ["labels", "sync"]);
+        assert_eq!(r.engine.controller.hotkeys().resets, 1);
+        assert_eq!(r.engine.controller.hotkeys().attempts.len(), 11);
         assert!(r.host.saved.is_empty());
     }
 

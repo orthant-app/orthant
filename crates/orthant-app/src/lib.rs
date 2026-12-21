@@ -73,9 +73,8 @@ pub fn start(
         event_pump(rx, |step| match step {
             PumpStep::Native(event) => {
                 let batch = cx.update(|cx| platform::handle(event, cx));
-                #[cfg(target_os = "macos")]
                 if matches!(event, NativeEvent::TrayClicked) {
-                    platform::mac::track_menu(cx);
+                    platform::track_menu(cx);
                 }
                 batch
             }

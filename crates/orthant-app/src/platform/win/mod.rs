@@ -22,7 +22,7 @@ mod subclass;
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
-pub(crate) use host::{finish_open, handle, start};
+pub(crate) use host::{finish_open, handle, start, track_menu};
 
 #[cfg(target_os = "windows")]
 mod event_window {
@@ -95,7 +95,9 @@ mod host {
         self, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot, SharedSession, fade_fields,
         placement_scale, summon_fields,
     };
-    use crate::platform::{DisplayInfo, NativeEvent, Rect, Shell, finish_update, log_login_status};
+    use crate::platform::{
+        DisplayInfo, NativeEvent, Rect, Shell, finish_update, log_login_status, tray::AppTray,
+    };
     use crate::store::Store;
     use gpui::{
         AnyWindowHandle, App, AppContext, BackgroundExecutor, BorrowAppContext, Bounds,
@@ -140,6 +142,7 @@ mod host {
     struct WinOverlay {
         engine: WinEngine,
         shell: Shell,
+        pending_menu: Option<AppTray>,
         labels: HashMap<u64, String>,
         _login_item: WinLoginItem,
         events: async_channel::Sender<NativeEvent>,
@@ -205,6 +208,7 @@ mod host {
                 overlay::a11y::announce_path(),
             ),
             shell: Shell::new(identity, store),
+            pending_menu: None,
             labels: HashMap::new(),
             _login_item: login_item,
             events,
@@ -230,6 +234,7 @@ mod host {
             let mut host = WinAppHost {
                 cx,
                 shell: &mut overlay.shell,
+                pending_menu: &mut overlay.pending_menu,
                 labels: &mut overlay.labels,
                 opens: &mut opens,
                 flags: &overlay.flags,
@@ -260,8 +265,19 @@ mod host {
         })
     }
 
+    /// TrackPopupMenu can dispatch native callbacks. Let them queue events
+    /// without holding a GPUI borrow, then restore the tray before dispatch.
+    pub(crate) fn track_menu(cx: &mut gpui::AsyncApp) {
+        let menu = cx.update_global::<WinOverlay, _>(|overlay, _| overlay.pending_menu.take());
+        if let Some(tray) = menu {
+            tray.show_menu();
+            cx.update_global::<WinOverlay, _>(|overlay, _| overlay.shell.tray = Some(tray));
+        }
+    }
+
     struct WinAppHost<'a> {
         shell: &'a mut Shell,
+        pending_menu: &'a mut Option<AppTray>,
         labels: &'a mut HashMap<u64, String>,
         cx: &'a mut App,
         opens: &'a mut OpenBatch,
@@ -288,8 +304,9 @@ mod host {
         fn sync_tray(&mut self, entries: &[TrayEntry]) {
             self.shell.sync_tray(entries, self.events);
         }
-        // Windows tracks both mouse buttons itself. AX is macOS-only.
-        fn show_tray_menu(&mut self) {}
+        fn show_tray_menu(&mut self) {
+            *self.pending_menu = self.shell.tray.take();
+        }
         fn set_ax_polling(&mut self, _: bool) {}
         fn request_or_open_accessibility(&mut self, _: bool) -> bool {
             false

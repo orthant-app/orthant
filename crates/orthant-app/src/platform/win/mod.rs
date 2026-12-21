@@ -28,18 +28,30 @@ pub(crate) use host::{finish_open, handle, start, track_menu};
 mod event_window {
     use crate::platform::NativeEvent;
     use async_channel::Sender;
-    use std::{cell::RefCell, collections::HashMap};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        rc::Rc,
+    };
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::DestroyWindow};
 
     struct Route {
         sender: Sender<NativeEvent>,
         quit_msg: u32,
+        menu: Cell<MenuState>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MenuState {
+        Idle,
+        Tracking,
+        QuitPending,
     }
 
     thread_local! {
         // Keep Rust addresses out of window data. Messages can arrive during
         // creation and destruction too, when the window has no receiver.
-        static ROUTES: RefCell<HashMap<usize, Route>> = RefCell::default();
+        static ROUTES: RefCell<HashMap<usize, Rc<Route>>> = RefCell::default();
     }
 
     /// A hotkey or display watch window owned by this thread.
@@ -48,25 +60,53 @@ mod event_window {
     }
     impl EventWindow {
         pub(super) fn new(hwnd: HWND, sender: Sender<NativeEvent>, quit_msg: u32) -> Self {
-            ROUTES.with_borrow_mut(|routes| {
-                routes.insert(hwnd.0 as usize, Route { sender, quit_msg })
+            let route = Rc::new(Route {
+                sender,
+                quit_msg,
+                menu: Cell::new(MenuState::Idle),
             });
+            ROUTES.with_borrow_mut(|routes| routes.insert(hwnd.0 as usize, route));
             Self { hwnd }
         }
         pub(super) fn handle(&self) -> HWND {
             self.hwnd
         }
-        pub(super) fn is_quit(hwnd: HWND, msg: u32) -> bool {
-            msg != 0 && Self::route(hwnd, |route| route.quit_msg) == Some(msg)
+        pub(super) fn request_quit(hwnd: HWND, msg: u32, end_menu: impl FnOnce()) -> bool {
+            let Some(route) = Self::route(hwnd).filter(|r| msg != 0 && r.quit_msg == msg) else {
+                return false;
+            };
+            let _ = route.sender.try_send(NativeEvent::QuitRequested);
+            // The only receiver is inside the menu loop. Wake it and prevent
+            // an earlier buffered click from opening another menu before quit.
+            if route.menu.replace(MenuState::QuitPending) == MenuState::Tracking {
+                end_menu();
+            }
+            true
         }
-        fn route<T>(hwnd: HWND, read: impl FnOnce(&Route) -> T) -> Option<T> {
+        pub(super) fn track_menu(watch: Option<HWND>, show: impl FnOnce()) {
+            let Some(route) = watch.and_then(Self::route) else {
+                // A failed display watch does not disable the tray.
+                return show();
+            };
+            if route.menu.get() != MenuState::Idle {
+                return;
+            }
+            route.menu.set(MenuState::Tracking);
+            show();
+            if route.menu.get() == MenuState::Tracking {
+                route.menu.set(MenuState::Idle);
+            }
+        }
+        // A native callback can reenter while tracking. Never hold the
+        // thread-local map borrow across a call into Windows.
+        fn route(hwnd: HWND) -> Option<Rc<Route>> {
             ROUTES
-                .try_with(|routes| routes.try_borrow().ok()?.get(&(hwnd.0 as usize)).map(read))
+                .try_with(|routes| routes.try_borrow().ok()?.get(&(hwnd.0 as usize)).cloned())
                 .ok()?
         }
         pub(super) fn send(hwnd: HWND, event: NativeEvent) {
-            if let Some(sender) = Self::route(hwnd, |route| route.sender.clone()) {
-                let _ = sender.try_send(event);
+            if let Some(route) = Self::route(hwnd) {
+                let _ = route.sender.try_send(event);
             }
         }
     }
@@ -82,6 +122,7 @@ mod event_window {
 #[cfg(target_os = "windows")]
 mod host {
     use super::displays::DisplayWatch;
+    use super::event_window::EventWindow;
     use super::hotkeys::{HotkeyHost, Win32Registrar, WinHotkeys};
     use super::keyboard_layout;
     use super::login_item::WinLoginItem;
@@ -154,7 +195,7 @@ mod host {
         pool: Pool<WinPanel>,
         /// The display broadcasts, for the life of the app (Orthant's main
         /// window's `WM_DISPLAYCHANGE` and `SPI_SETWORKAREA`).
-        _displays: Option<DisplayWatch>,
+        displays: Option<DisplayWatch>,
         /// Owns the window the hotkeys are registered on; dropped last.
         _host: HotkeyHost,
     }
@@ -216,7 +257,7 @@ mod host {
             watch: None,
             notifier: None,
             pool: Pool::default(),
-            _displays: displays,
+            displays,
             _host: host,
         });
         with_host(cx, |engine, host| {
@@ -268,9 +309,14 @@ mod host {
     /// TrackPopupMenu can dispatch native callbacks. Let them queue events
     /// without holding a GPUI borrow, then restore the tray before dispatch.
     pub(crate) fn track_menu(cx: &mut gpui::AsyncApp) {
-        let menu = cx.update_global::<WinOverlay, _>(|overlay, _| overlay.pending_menu.take());
+        let (menu, watch) = cx.update_global::<WinOverlay, _>(|overlay, _| {
+            (
+                overlay.pending_menu.take(),
+                overlay.displays.as_ref().map(DisplayWatch::hwnd),
+            )
+        });
         if let Some(tray) = menu {
-            tray.show_menu();
+            EventWindow::track_menu(watch, || tray.show_menu());
             cx.update_global::<WinOverlay, _>(|overlay, _| overlay.shell.tray = Some(tray));
         }
     }

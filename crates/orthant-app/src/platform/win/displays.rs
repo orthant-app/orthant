@@ -45,9 +45,9 @@ mod win32 {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, MSGFLT_ALLOW, RegisterClassW,
-        RegisterWindowMessageW, WM_INPUTLANGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_POPUP,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, EndMenu, MSGFLT_ALLOW,
+        RegisterClassW, RegisterWindowMessageW, WM_INPUTLANGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{HSTRING, w};
 
@@ -66,8 +66,11 @@ mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if EventWindow::is_quit(hwnd, msg) {
-            EventWindow::send(hwnd, NativeEvent::QuitRequested);
+        if EventWindow::request_quit(hwnd, msg, || {
+            // SAFETY: this watch and the tray menu share the UI thread.
+            // EndMenu only dismisses the calling thread's active menu.
+            let _ = unsafe { EndMenu() };
+        }) {
             return LRESULT(0);
         }
         if msg == WM_INPUTLANGCHANGE {
@@ -128,8 +131,6 @@ mod win32 {
             }
         }
 
-        /// The window, for tests that send it messages.
-        #[cfg(test)]
         pub fn hwnd(&self) -> HWND {
             self._window.handle()
         }
@@ -203,6 +204,71 @@ mod tests {
             rx.try_recv(),
             Ok(NativeEvent::KeyboardLayoutChanged)
         ));
+        assert!(rx.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_the_matching_quit_ends_tracking_and_blocks_a_buffered_second_click() {
+        use super::super::event_window::EventWindow;
+        use crate::platform::NativeEvent;
+        use std::cell::Cell;
+        use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NULL};
+        use windows::core::w;
+
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx.clone(), "OrthantDevQuitRequest").unwrap();
+        let hwnd = watch.hwnd();
+        // SAFETY: a static, terminated message name.
+        let quit = unsafe { RegisterWindowMessageW(w!("OrthantDevQuitRequest")) };
+        assert_ne!(quit, 0);
+        let ended = Cell::new(false);
+        EventWindow::track_menu(Some(hwnd), || {
+            for msg in [WM_NULL, WM_DISPLAYCHANGE, 0x0051, quit + 1] {
+                assert!(!EventWindow::request_quit(hwnd, msg, || panic!(
+                    "wrong message"
+                )));
+            }
+            assert!(rx.is_empty());
+            tx.try_send(NativeEvent::TrayClicked).unwrap();
+            assert!(EventWindow::request_quit(hwnd, quit, || {
+                assert_eq!(rx.len(), 2, "queue quit before dismissing the menu");
+                ended.set(true);
+            }));
+        });
+        assert!(ended.get(), "the active menu still blocks the event pump");
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::TrayClicked)));
+        EventWindow::track_menu(Some(hwnd), || panic!("opened over a pending quit"));
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+        assert!(rx.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_quit_before_tracking_skips_the_pending_click_only_for_this_watch() {
+        use super::super::event_window::EventWindow;
+        use crate::platform::NativeEvent;
+        use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SendMessageW};
+        use windows::core::w;
+
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx.clone(), "OrthantDevQuitRequest").unwrap();
+        let other = DisplayWatch::new(tx.clone(), "OrthantDevTestOtherRequest").unwrap();
+        tx.try_send(NativeEvent::TrayClicked).unwrap();
+        // SAFETY: static name, no message pointers, our own hidden window.
+        unsafe {
+            let quit = RegisterWindowMessageW(w!("OrthantDevQuitRequest"));
+            assert_ne!(quit, 0);
+            SendMessageW(watch.hwnd(), quit, None, None);
+        }
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::TrayClicked)));
+        EventWindow::track_menu(Some(watch.hwnd()), || panic!("opened over a pending quit"));
+        let mut shown = 0;
+        for _ in 0..2 {
+            EventWindow::track_menu(Some(other.hwnd()), || shown += 1);
+        }
+        assert_eq!(shown, 2);
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
         assert!(rx.is_empty());
     }
 

@@ -47,6 +47,20 @@ impl Mods {
             | (if self.meta { CARBON_CMD } else { 0 })
     }
 
+    /// Decode a stored Carbon mask without silently dropping unfamiliar flags.
+    pub fn from_carbon_mask(mask: u32) -> Option<Self> {
+        const KNOWN: u32 = CARBON_CONTROL | CARBON_OPTION | CARBON_SHIFT | CARBON_CMD;
+        if mask & !KNOWN != 0 {
+            return None;
+        }
+        Some(Self {
+            ctrl: mask & CARBON_CONTROL != 0,
+            alt: mask & CARBON_OPTION != 0,
+            shift: mask & CARBON_SHIFT != 0,
+            meta: mask & CARBON_CMD != 0,
+        })
+    }
+
     /// The `RegisterHotKey` flags, 0 when none is held (`windowsModifiers`).
     pub fn windows_flags(self) -> u32 {
         (if self.alt { MOD_ALT } else { 0 })

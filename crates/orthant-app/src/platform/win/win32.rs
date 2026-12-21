@@ -2,10 +2,9 @@
 //! nothing: which window to capture is `capture.rs`, how to place it is
 //! `place.rs` (1.2.0's `windows_win32_ops.dart`, as `FfiWin32WindowOps`).
 //!
-//! Every call here is thread-agnostic, and none sends the target window a
-//! message, which is what keeps a hung target from hanging the app:
+//! The queries and placement calls never wait on the target window:
 //! `GetClassNameW`, `IsWindowVisible`, `IsIconic`, `IsZoomed`, `IsWindow`,
-//! `GetWindowRect`, `GetDpiForWindow` and `GetWindowDpiAwarenessContext` read
+//! `GetWindowLongW`, `GetWindowRect`, `GetDpiForWindow` and `GetWindowDpiAwarenessContext` read
 //! window-manager state; `MonitorFromRect`, `MonitorFromWindow` and
 //! `GetDpiForMonitor` read display state; `DwmGetWindowAttribute` asks DWM;
 //! `ShowWindowAsync` and `SetWindowPos` with `SWP_ASYNCWINDOWPOS` post.
@@ -28,9 +27,11 @@ use windows::Win32::UI::HiDpi::{
     GetWindowDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, MB_OK, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
+    GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetTopWindow,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, MB_OK, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 use windows::core::PWSTR;
 
@@ -100,6 +101,13 @@ fn facts(hwnd: WindowId) -> WindowFacts {
     let mut name = [0u16; 256];
     // SAFETY: a buffer of this function's own.
     let len = unsafe { GetClassNameW(h, &mut name) }.max(0) as usize;
+    // SAFETY: both style slots are 32-bit values. A gone HWND gives zero.
+    let (style, ex_style) = unsafe {
+        (
+            GetWindowLongW(h, GWL_STYLE) as u32,
+            GetWindowLongW(h, GWL_EXSTYLE) as u32,
+        )
+    };
     WindowFacts {
         hwnd,
         pid,
@@ -111,6 +119,10 @@ fn facts(hwnd: WindowId) -> WindowFacts {
         iconic: unsafe { IsIconic(h) }.as_bool(),
         // SAFETY: as above.
         zoomed: unsafe { IsZoomed(h) }.as_bool(),
+        tool_window: ex_style & WS_EX_TOOLWINDOW.0 != 0,
+        topmost: ex_style & WS_EX_TOPMOST.0 != 0,
+        // A border alone is only half of WS_CAPTION.
+        framed: style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0,
         frame: extended_frame(h),
     }
 }
@@ -136,6 +148,25 @@ impl Desktop for SysWin32 {
 
     fn facts(&self, hwnd: WindowId) -> WindowFacts {
         facts(hwnd)
+    }
+
+    fn z_order(&self) -> Vec<WindowId> {
+        // Windows can reorder or vanish during the walk. Bound it even if
+        // a handle comes around again.
+        // SAFETY: plain queries. A vanished handle or end of list stops us.
+        unsafe {
+            std::iter::successors(GetTopWindow(None).ok(), |&hwnd| {
+                GetWindow(hwnd, GW_HWNDNEXT).ok()
+            })
+            .take(1024)
+            .map(|hwnd| WindowId(hwnd.0 as isize))
+            .collect()
+        }
+    }
+
+    fn set_foreground(&self, hwnd: WindowId) -> bool {
+        // SAFETY: an opaque handle. Windows may refuse the activation.
+        unsafe { SetForegroundWindow(hwnd_of(hwnd)) }.as_bool()
     }
 
     fn process_name(&self, pid: u32) -> Option<String> {
@@ -248,6 +279,52 @@ impl Placer for SysWin32 {
                 ok: false,
                 error: win32_code(&error),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::displays::DisplayWatch;
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SetWindowLongW, WS_BORDER, WS_POPUP,
+    };
+
+    #[test]
+    fn desktop_walk_includes_the_hidden_watch_and_reads_its_actual_styles() {
+        let (tx, _rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx, "OrthantDevQuitRequest").unwrap();
+        let hwnd = watch.hwnd();
+        let id = WindowId(hwnd.0 as isize);
+        let order = SysWin32.z_order();
+        assert!(order.contains(&id));
+        assert!(order.len() <= 1024);
+        let popup = Desktop::facts(&SysWin32, id);
+        assert!(popup.tool_window);
+        assert!(!popup.topmost);
+        assert!(!popup.framed);
+        // SAFETY: only our own hidden window. Neither show nor activate it.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(Desktop::facts(&SysWin32, id).topmost);
+            for (style, framed) in [
+                (WS_BORDER, false),
+                (WS_CAPTION, true),
+                (WS_THICKFRAME, true),
+            ] {
+                SetWindowLongW(hwnd, GWL_STYLE, (WS_POPUP | style).0 as i32);
+                assert_eq!(Desktop::facts(&SysWin32, id).framed, framed, "{style:?}");
+            }
         }
     }
 }

@@ -901,6 +901,9 @@ pub mod fake {
                 cloaked: false,
                 iconic: false,
                 zoomed: w.zoomed,
+                tool_window: false,
+                topmost: false,
+                framed: true,
                 frame: w.frame_readable.then(|| w.border.inside(w.outer)),
             })
         }

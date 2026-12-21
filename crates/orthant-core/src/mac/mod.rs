@@ -1,5 +1,7 @@
+pub mod activation;
 pub mod ax;
 pub mod eui;
+pub mod keyboard_layout;
 pub mod monitors;
 pub mod windows;
 

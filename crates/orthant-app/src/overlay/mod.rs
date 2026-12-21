@@ -13,8 +13,8 @@ use std::rc::Rc;
 pub(crate) use orthant_core::{
     a11y,
     controller::{
-        Controller, ControllerConfig, OverlayEvent, PanelHost, PanelOpen, SharedSession,
-        fade_fields, placement_scale, summon_fields,
+        OverlayEvent, PanelHost, PanelOpen, SharedSession, fade_fields, placement_scale,
+        summon_fields,
     },
 };
 use view::PanelView;
@@ -34,6 +34,13 @@ pub(crate) struct OpenBatch {
 }
 
 impl OpenBatch {
+    /// Called after closing every panel for the session. A synchronous
+    /// failure on a later display can leave earlier tasks queued. Drop
+    /// them and their shared deadline before another summon in this update.
+    pub(crate) fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
     pub(crate) fn session(&self) -> Option<SessionId> {
         self.tasks.first().map(|entry| entry.0)
     }
@@ -199,8 +206,20 @@ pub fn init(cx: &mut App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn panel_batch(
+        cx: &mut gpui::TestAppContext,
+        id: SessionId,
+        result: Result<(), String>,
+    ) -> OpenBatch {
+        let task = cx.spawn(async move |_| result);
+        OpenBatch {
+            tasks: vec![(id, DisplayId(1), task)],
+            ..OpenBatch::default()
+        }
+    }
 
     #[gpui::test]
     async fn drain_panel_tasks_even_after_an_earlier_panel_fails(cx: &mut gpui::TestAppContext) {
@@ -229,6 +248,10 @@ mod tests {
     }
 
     fn panel_open(id: u32) -> PanelOpen {
+        session_panel(SessionId(42), id)
+    }
+
+    fn session_panel(session: SessionId, id: u32) -> PanelOpen {
         use crate::platform::{DisplayInfo, Rect};
         use orthant_core::{controller::session_display, session::Session, timing::Press};
         let bounds = Rect {
@@ -243,7 +266,6 @@ mod tests {
             visible: bounds,
             scale: 1.0,
         };
-        let session = SessionId(42);
         let shared = Rc::new(std::cell::RefCell::new(Session::new(
             session,
             vec![session_display(&display)],
@@ -287,7 +309,7 @@ mod tests {
         batch: &mut OpenBatch,
         open: &PanelOpen,
         reveal: impl Fn() -> Result<(), String> + 'static,
-    ) {
+    ) -> gpui::AnyWindowHandle {
         use gpui::AppContext;
         let handle = cx.add_window(|_, _| gpui::Empty);
         let (events, _) = async_channel::unbounded();
@@ -302,6 +324,344 @@ mod tests {
                 })
                 .unwrap()
         });
+        handle.into()
+    }
+
+    mod pump {
+        use super::*;
+        use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, RegisterError};
+        use orthant_core::{
+            bindings::default_bindings,
+            chord::KeyChord,
+            engine::{AppEngine, AppState, EngineHost},
+            geometry::WinRect,
+            identity::{AppIdentity, PlatformKind},
+            target::{CaptureRefusal, Captured, PlaceOutcome, WindowControl},
+            tray::TrayEntry,
+        };
+        use std::time::Instant;
+
+        struct Keys(Rc<Cell<bool>>);
+
+        impl Hotkeys for Keys {
+            fn register(&mut self, _: HotkeyId, _: &KeyChord) -> Result<(), RegisterError> {
+                Ok(())
+            }
+            fn unregister(&mut self, _: HotkeyId) {}
+            fn unregister_all_shortcuts(&mut self) {}
+            fn grab_overlay_keys(&mut self) -> bool {
+                !self.0.replace(true)
+            }
+            fn release_overlay_keys(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        struct Host<'a> {
+            cx: &'a mut gpui::TestAppContext,
+            opens: OpenBatch,
+            disconnect: bool,
+            captures: usize,
+            placements: Vec<(SessionId, usize, WinRect)>,
+        }
+
+        impl PanelHost for Host<'_> {
+            type Panel = gpui::AnyWindowHandle;
+            fn displays(&mut self) -> Vec<DisplayInfo> {
+                vec![panel_open(1).display, panel_open(2).display]
+            }
+            fn opens_async(&self) -> bool {
+                self.opens.session().is_some()
+            }
+            fn open(&mut self, open: &PanelOpen, _: &mut dyn Sink) -> Result<Self::Panel, String> {
+                if self.disconnect
+                    && open.session == SessionId(2)
+                    && open.display.id == DisplayId(2)
+                {
+                    return Err("disconnected".into());
+                }
+                Ok(replace(self.cx, &mut self.opens, open, || Ok(())))
+            }
+            fn close(&mut self, panel: Self::Panel) {
+                self.cx
+                    .update(|cx| panel.update(cx, |_, window, _| window.remove_window()))
+                    .unwrap();
+            }
+            fn end(&mut self) {
+                self.opens.cancel();
+            }
+            fn watch_clicks(&mut self, _: Option<u32>) {}
+            fn beep(&mut self) {}
+        }
+
+        const FRAME: WinRect = WinRect::new(0., 0., 720., 900.);
+        impl WindowControl for Host<'_> {
+            type Target = usize;
+            fn capture(&mut self, _: &[DisplayInfo]) -> Result<Captured<usize>, CaptureRefusal> {
+                assert!(self.cx.windows().is_empty(), "captured before dismissal");
+                self.captures += 1;
+                Ok(Captured {
+                    target: self.captures,
+                    app_name: "Editor".into(),
+                    pid: 42,
+                    frame: FRAME,
+                    display: DisplayId(1),
+                })
+            }
+            fn place(&mut self, id: SessionId, target: usize, want: WinRect) {
+                self.placements.push((id, target, want));
+            }
+        }
+
+        impl EngineHost for Host<'_> {
+            fn active_display(&mut self) -> Option<DisplayInfo> {
+                None
+            }
+            fn is_accessibility_trusted(&mut self) -> bool {
+                true
+            }
+            fn sync_tray(&mut self, _: &[TrayEntry]) {}
+            fn show_tray_menu(&mut self) {}
+            fn set_ax_polling(&mut self, _: bool) {}
+            fn request_or_open_accessibility(&mut self, _: bool) -> bool {
+                false
+            }
+            fn read_keyboard_labels(&mut self) -> std::collections::HashMap<u64, String> {
+                Default::default()
+            }
+            fn persist_state(&mut self, _: &AppState) {}
+            fn request_quit(&mut self, _: &'static str) {}
+        }
+
+        fn engine(grabbed: &Rc<Cell<bool>>) -> AppEngine<Keys, gpui::AnyWindowHandle, usize> {
+            let identity = AppIdentity::dev();
+            let platform = PlatformKind::current();
+            let state = AppState {
+                settings: Default::default(),
+                bindings: default_bindings(platform, identity.hotkey_profile),
+                regions: Vec::new(),
+                onboarding: Default::default(),
+            };
+            AppEngine::new(
+                identity,
+                platform,
+                state,
+                Keys(grabbed.clone()),
+                0.,
+                a11y::AnnouncePath::Off,
+            )
+        }
+
+        #[gpui::test]
+        async fn direct_channel_presses_respect_the_shown_boundary(cx: &mut gpui::TestAppContext) {
+            use crate::PumpStep;
+            use std::time::Duration;
+
+            for case in ["failed", "post", "during", "chained"] {
+                let (tx, rx) = async_channel::unbounded();
+                let grabbed = Rc::new(Cell::new(false));
+                let mut engine = engine(&grabbed);
+                let mut host = Host {
+                    cx,
+                    opens: OpenBatch::default(),
+                    disconnect: false,
+                    captures: 0,
+                    placements: Vec::new(),
+                };
+                let mut lines = Vec::<String>::new();
+                engine.start(&mut host, &mut lines);
+                let mut now = Instant::now();
+                let hotkey = |id, pressed| NativeEvent::Hotkey {
+                    id: HotkeyId(id),
+                    pressed,
+                };
+                let chained = case == "chained";
+                if chained {
+                    // A direct holds two summons. The failed first open starts the next.
+                    for id in [1, 0, 0] {
+                        tx.try_send(hotkey(id, now)).unwrap();
+                    }
+                    tx.try_send(NativeEvent::Placed {
+                        session: SessionId(1),
+                        outcome: PlaceOutcome::Placed { landed: FRAME },
+                    })
+                    .unwrap();
+                } else {
+                    tx.try_send(hotkey(0, now)).unwrap();
+                }
+                let last_open = if chained { SessionId(3) } else { SessionId(1) };
+                let mut trace = Vec::new();
+                crate::event_pump(rx, |step| {
+                    match step {
+                        PumpStep::Native(event) => {
+                            match event {
+                                NativeEvent::KeyboardLayoutChanged => trace.push("layout"),
+                                NativeEvent::Hotkey {
+                                    id: HotkeyId(1), ..
+                                } => trace.push("direct"),
+                                NativeEvent::ClickAway => {
+                                    trace.push("away");
+                                    tx.close();
+                                }
+                                _ => {}
+                            }
+                            engine.on_event(event, &mut host, || now, &mut lines);
+                        }
+                        PumpStep::Finished(id, result) => {
+                            trace.push("finished");
+                            now += Duration::from_millis(10);
+                            engine.finish_open(id, result, &mut host, || now, &mut lines);
+                            if id == last_open {
+                                if case == "post" {
+                                    tx.try_send(hotkey(1, now + Duration::from_millis(1)))
+                                        .unwrap();
+                                }
+                                tx.try_send(NativeEvent::ClickAway).unwrap();
+                            }
+                        }
+                    }
+                    let mut batch = std::mem::take(&mut host.opens);
+                    if let Some(id) = batch.session() {
+                        let tx = tx.clone();
+                        let pressed = now + Duration::from_millis(5);
+                        // This task runs while the pump is awaiting the batch.
+                        let task = host.cx.spawn(async move |_| {
+                            if id == last_open {
+                                tx.try_send(NativeEvent::KeyboardLayoutChanged).unwrap();
+                                if case != "post" {
+                                    tx.try_send(hotkey(1, pressed)).unwrap();
+                                }
+                            }
+                            if case == "failed" || id != last_open {
+                                Err("failed".into())
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        batch.tasks.push((id, DisplayId(1), task));
+                    }
+                    batch
+                })
+                .await;
+                if chained {
+                    assert_eq!(
+                        trace,
+                        ["direct", "finished", "finished", "layout", "direct", "away"]
+                    );
+                    assert_eq!(
+                        host.placements,
+                        [(SessionId(1), 1, FRAME), (SessionId(4), 4, FRAME)]
+                    );
+                } else {
+                    assert_eq!(trace, ["finished", "layout", "direct", "away"]);
+                    if case == "post" {
+                        assert!(host.placements.is_empty());
+                        assert!(
+                            lines
+                                .iter()
+                                .any(|s| s.contains("direct: suppressed reason=overlay-live"))
+                        );
+                    } else {
+                        assert_eq!(
+                            host.placements,
+                            [(SessionId(2), 2, FRAME)],
+                            "{case}: {lines:?}"
+                        );
+                    }
+                }
+                assert!(!grabbed.get());
+                assert!(host.cx.windows().is_empty());
+            }
+        }
+
+        #[gpui::test]
+        async fn partial_sync_failure_cannot_strand_the_next_queued_summon(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let grabbed = Rc::new(Cell::new(false));
+            let mut engine = engine(&grabbed);
+            let mut host = Host {
+                cx,
+                opens: OpenBatch::default(),
+                disconnect: true,
+                captures: 0,
+                placements: Vec::new(),
+            };
+            let mut lines = Vec::<String>::new();
+            engine.start(&mut host, &mut lines);
+            let now = Instant::now();
+            // Both summons queue behind a direct placement. Its answer runs
+            // both opens in the same host update, before the pump can await.
+            for id in [1, 0, 0] {
+                engine.on_event(
+                    NativeEvent::Hotkey {
+                        id: HotkeyId(id),
+                        pressed: now,
+                    },
+                    &mut host,
+                    || now,
+                    &mut lines,
+                );
+            }
+            assert!(host.cx.windows().is_empty());
+            engine.on_event(
+                NativeEvent::Placed {
+                    session: SessionId(1),
+                    outcome: PlaceOutcome::Placed { landed: FRAME },
+                },
+                &mut host,
+                || now,
+                &mut lines,
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|s| s.contains("summon: outcome=failed id=2 display=2"))
+            );
+            assert_eq!(
+                host.cx.windows().len(),
+                2,
+                "rollback left the first panel open"
+            );
+            crate::drain_open_batches(std::mem::take(&mut host.opens), |id, result| {
+                engine.finish_open(id, result, &mut host, || now, &mut lines);
+                std::mem::take(&mut host.opens)
+            })
+            .await;
+            assert!(
+                lines
+                    .iter()
+                    .any(|s| s.contains("summon: outcome=shown id=3 panels=2")),
+                "{lines:?}"
+            );
+            engine.on_event(NativeEvent::ClickAway, &mut host, || now, &mut lines);
+            assert!(!grabbed.get());
+            assert!(host.cx.windows().is_empty());
+        }
+    }
+
+    #[gpui::test]
+    async fn cancelled_reveal_does_not_shorten_the_next_sessions_deadline(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::time::Duration;
+        cx.skip_drawing();
+        let mut batch = OpenBatch::default();
+        let first = panel_open(1);
+        replace(cx, &mut batch, &first, || panic!("no frame"));
+        first.shared.borrow_mut().end();
+        batch.cancel();
+        let executor = cx.executor();
+        executor.advance_clock(Duration::from_millis(100));
+        let start = executor.now();
+        let second = session_panel(SessionId(43), 2);
+        replace(cx, &mut batch, &second, || panic!("no frame"));
+        let result = batch.finish().await;
+        assert_eq!(executor.now() - start, Duration::from_millis(750));
+        assert_eq!(
+            result,
+            Err((DisplayId(2), "resident reveal timed out".into()))
+        );
     }
 
     #[gpui::test]

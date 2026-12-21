@@ -71,6 +71,22 @@ fn screen_number(screen: &Screen) -> DisplayId {
     }
 }
 
+fn display_info(screen: &Screen, height: f64) -> DisplayInfo {
+    // SAFETY: `screen` is an NSScreen.
+    let (visible, scale): (CGRect, f64) = unsafe {
+        (
+            msg_send![&*screen.0, visibleFrame],
+            msg_send![&*screen.0, backingScaleFactor],
+        )
+    };
+    DisplayInfo {
+        id: screen_number(screen),
+        frame: to_top_left(frame(screen), height),
+        visible: to_top_left(visible, height),
+        scale,
+    }
+}
+
 /// Every display `NSScreen` lists, primary first, in top-left global points.
 pub fn displays() -> Vec<DisplayInfo> {
     let all = screens();
@@ -79,21 +95,7 @@ pub fn displays() -> Vec<DisplayInfo> {
     };
     let height = frame(primary).size.height;
     all.iter()
-        .map(|screen| {
-            // SAFETY: `screen` is an NSScreen.
-            let (visible, scale): (CGRect, f64) = unsafe {
-                (
-                    msg_send![&*screen.0, visibleFrame],
-                    msg_send![&*screen.0, backingScaleFactor],
-                )
-            };
-            DisplayInfo {
-                id: screen_number(screen),
-                frame: to_top_left(frame(screen), height),
-                visible: to_top_left(visible, height),
-                scale,
-            }
-        })
+        .map(|screen| display_info(screen, height))
         .collect()
 }
 
@@ -112,12 +114,19 @@ pub fn mouse_in_rect(p: super::CGPoint, r: CGRect) -> bool {
 /// holds it (Orthant then falls back to the main screen; the caller uses the
 /// first).
 pub fn pointer_display() -> Option<DisplayId> {
+    active_display().map(|display| display.id)
+}
+
+/// Match in AppKit coordinates, then convert using the same screen
+/// snapshot and primary height as the display inventory.
+pub fn active_display() -> Option<DisplayInfo> {
+    let all = screens();
+    let height = frame(all.first()?).size.height;
     // SAFETY: an NSEvent class property on the main thread.
     let mouse: super::CGPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
-    screens()
-        .iter()
+    all.iter()
         .find(|screen| mouse_in_rect(mouse, frame(screen)))
-        .map(screen_number)
+        .map(|screen| display_info(screen, height))
 }
 
 /// `NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown`.

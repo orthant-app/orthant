@@ -10,6 +10,7 @@
 //! hotkey is matched against the layout of whichever app is in front. A key
 //! event carries both, so a chord always holds both.
 
+use crate::identity::PlatformKind;
 use crate::mods::Mods;
 use crate::platform::{Direction, OverlayKey};
 
@@ -36,6 +37,29 @@ impl KeyChord {
         })
     }
 
+    /// Whether both chords would register the same hotkey on this platform.
+    pub fn same_chord_as(&self, other: &Self, platform: PlatformKind) -> bool {
+        self.mods == other.mods && self.label_key(platform) == other.label_key(platform)
+    }
+
+    /// Decode a legacy macOS binding. The US logical key is a placeholder.
+    pub fn from_carbon(code: u16, mask: u32) -> Option<Self> {
+        let mods = Mods::from_carbon_mask(mask)?;
+        if mods.is_empty() {
+            return None;
+        }
+        Self::us(hid_from_mac_keycode(code)?, mods)
+    }
+
+    /// The keyboard layout labels a chord by physical position on macOS and
+    /// by the registered key's logical id on Windows.
+    pub(crate) fn label_key(&self, platform: PlatformKind) -> u64 {
+        match platform {
+            PlatformKind::Mac => self.physical.into(),
+            PlatformKind::Windows => self.windows_key(),
+        }
+    }
+
     /// The id Windows registers, compares and labels this chord's key by
     /// (`KeyChord.windowsKey`): its logical key, except for the two keys the
     /// engine names with another key's id.
@@ -44,16 +68,18 @@ impl KeyChord {
     }
 }
 
-/// The USB HID usages (page 7) of the keys the app names in code: the summon
-/// and log chords' keys and the overlay's session grabs. Every other key
-/// reaches the app from a key event. `tests::named_keys_match_orthant`
-/// checks each against the fixture Orthant's own code wrote, so a mistyped
-/// usage fails there rather than registering the wrong key.
+/// The USB HID usages (page 7) named in the default bindings, the log chord
+/// and the overlay's session grabs.
 pub mod hid {
+    pub const C: u32 = 0x0007_0006;
     pub const G: u32 = 0x0007_000A;
+    pub const I: u32 = 0x0007_000C;
+    pub const J: u32 = 0x0007_000D;
+    pub const K: u32 = 0x0007_000E;
     pub const O: u32 = 0x0007_0012;
     pub const P: u32 = 0x0007_0013;
     pub const S: u32 = 0x0007_0016;
+    pub const U: u32 = 0x0007_0018;
     pub const ENTER: u32 = 0x0007_0028;
     /// Not a key a shortcut may use (`is_bindable` is false), so it has no
     /// `KeyChord::us` and no Carbon code here: each platform grabs it by its
@@ -111,6 +137,43 @@ pub fn windows_virtual_key(id: u64) -> Option<u16> {
         return Some(id as u16);
     }
     None
+}
+
+/// OEM and ABNT keys whose printed symbols vary with the Windows layout.
+pub const WINDOWS_LABELLED_VKS: &[u16] = &[
+    0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, // OEM_1, PLUS, COMMA, MINUS, PERIOD, 2, 3
+    0xC1, 0xC2, // ABNT_C1, ABNT_C2
+    0xDB, 0xDC, 0xDD, 0xDE, // OEM_4, 5, 6, 7
+    0xDF, 0xE1, 0xE2, // OEM_8, OEM_AX, OEM_102
+];
+
+/// The shortcut key id of a bindable Windows virtual key.
+pub fn windows_key_of(vk: u16) -> Option<u64> {
+    if let Some(&(logical, _)) = VIRTUAL_KEYS.iter().find(|&&(_, key)| key == vk) {
+        return Some(logical);
+    }
+    let key = u64::from(vk);
+    match key {
+        0x41..=0x5A => Some(key + 0x20),
+        0x30..=0x39 => Some(key),
+        _ => OWN_IDS.contains(&key).then_some(key),
+    }
+}
+
+/// Whether this shortcut would preempt a hotkey the Windows overlay needs.
+pub fn collides_with_windows_overlay_grab(chord: &KeyChord) -> bool {
+    let Some(vk) = windows_virtual_key(chord.windows_key()) else {
+        return false;
+    };
+    let flags = chord.mods.windows_flags();
+    WINDOWS_OVERLAY_GRABS
+        .iter()
+        .any(|grab| grab.vk == u32::from(vk) && grab.mods == flags)
+}
+
+/// The physical position with this logical key on a US layout.
+pub(crate) fn us_physical_for(logical: u64) -> Option<u32> {
+    KEYS.iter().find(|k| k.us_logical == logical).map(|k| k.hid)
 }
 
 /// The Carbon key code for the key at `physical` (`carbonKeyCode`).
@@ -464,13 +527,143 @@ pub const WINDOWS_OVERLAY_GRABS: &[WinGrabSpec] = {
 
 #[cfg(test)]
 mod tests {
-    //! Every expected value is read from `tests/fixtures/key_expectations.json`,
-    //! which `key_expectations_test.dart` writes by calling
-    //! Orthant's own functions. Nothing here retypes a key number.
+    //! Parity tests read `tests/fixtures/key_expectations.json`, generated
+    //! by `key_expectations_test.dart` using Orthant's own functions.
+    //! Focused examples below also pin individual key and modifier values.
 
     use super::*;
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn carbon_migration_rejects_unknown_keys_bits_and_bare_shortcuts() {
+        let mods = Mods {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            meta: true,
+        };
+        assert_eq!(Mods::from_carbon_mask(0), Some(Mods::NONE));
+        assert_eq!(Mods::from_carbon_mask(0x1B00), Some(mods));
+        for mask in [1, 0x0400, 0x2000, 0x8000_1000] {
+            assert_eq!(Mods::from_carbon_mask(mask), None);
+            assert_eq!(KeyChord::from_carbon(31, mask), None);
+        }
+        assert_eq!(KeyChord::from_carbon(31, 0), None);
+        for code in [48, 53, 56, 0xFFFF] {
+            assert_eq!(KeyChord::from_carbon(code, 0x1800), None);
+        }
+        assert_eq!(
+            KeyChord::from_carbon(31, 0x1B00),
+            Some(KeyChord {
+                physical: hid::O,
+                logical: 0x6F,
+                mods
+            })
+        );
+    }
+
+    #[test]
+    fn windows_hotkeys_compare_the_abnt_keys_separately_from_their_oem_aliases() {
+        let mods = Mods {
+            ctrl: true,
+            ..Mods::NONE
+        };
+        for (physical, logical, expected) in [(0x0007_0087, 0xE1, 0xC1), (0x0007_0085, 0xE2, 0xC2)]
+        {
+            let abnt = KeyChord {
+                physical,
+                logical,
+                mods,
+            };
+            let other = KeyChord {
+                physical: 0x0007_0064,
+                ..abnt
+            };
+            let same_physical = KeyChord {
+                logical: 0x22,
+                ..abnt
+            };
+            assert_eq!(abnt.windows_key(), expected);
+            assert_eq!(other.windows_key(), logical);
+            assert!(!abnt.same_chord_as(&other, PlatformKind::Windows));
+            assert!(abnt.same_chord_as(&same_physical, PlatformKind::Mac));
+            assert!(!abnt.same_chord_as(
+                &KeyChord {
+                    mods: Mods::NONE,
+                    ..abnt
+                },
+                PlatformKind::Mac
+            ));
+        }
+    }
+
+    #[test]
+    fn windows_label_ids_reverse_virtual_keys_and_keep_oem_punctuation_distinct() {
+        for (vk, expected) in [
+            (0x0D, 0x01_0000_000D),
+            (0x47, 0x67),
+            (0x38, 0x38),
+            (0xC0, 0x60),
+            (0xDE, 0x22),
+            (0xC1, 0xC1),
+            (0xC2, 0xC2),
+            (0xE1, 0xE1),
+            (0xE2, 0xE2),
+        ] {
+            assert_eq!(windows_key_of(vk), Some(expected));
+        }
+        assert_eq!(windows_key_of(0xFFFF), None);
+    }
+
+    #[test]
+    fn windows_overlay_collision_checks_virtual_key_and_exact_modifiers() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::NONE
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::NONE
+        };
+        assert!(collides_with_windows_overlay_grab(
+            &KeyChord::us(hid::S, ctrl).unwrap()
+        ));
+        for key in [
+            hid::ARROW_LEFT,
+            hid::ARROW_RIGHT,
+            hid::ARROW_UP,
+            hid::ARROW_DOWN,
+        ] {
+            assert!(collides_with_windows_overlay_grab(
+                &KeyChord::us(key, Mods::NONE).unwrap()
+            ));
+            assert!(collides_with_windows_overlay_grab(
+                &KeyChord::us(key, shift).unwrap()
+            ));
+            assert!(!collides_with_windows_overlay_grab(
+                &KeyChord::us(key, ctrl).unwrap()
+            ));
+        }
+        assert!(collides_with_windows_overlay_grab(
+            &KeyChord::us(hid::ENTER, Mods::NONE).unwrap()
+        ));
+        assert!(!collides_with_windows_overlay_grab(
+            &KeyChord::us(hid::ENTER, shift).unwrap()
+        ));
+        assert!(!collides_with_windows_overlay_grab(
+            &KeyChord::us(
+                hid::G,
+                Mods {
+                    meta: true,
+                    alt: true,
+                    shift: true,
+                    ..Mods::NONE
+                }
+            )
+            .unwrap()
+        ));
+    }
 
     const FIXTURE: &str = include_str!("../tests/fixtures/key_expectations.json");
 

@@ -8,8 +8,11 @@
 //!
 //! The app has no main window, and its hotkey window is message-only, which
 //! no broadcast reaches. So [`DisplayWatch`] is a window of the app's own
-//! for these two broadcasts: top-level, never shown, not GPUI's and not an
+//! for these broadcasts and the installer's registered quit request:
+//! top-level, never shown, not GPUI's and not an
 //! overlay panel, so it is no override of anything and is in every mode.
+//! It also forwards any `WM_INPUTLANGCHANGE` it receives. A layout change in
+//! another app can miss this window, so tray clicks refresh labels too.
 //!
 //! The decision is plain data, compiled everywhere so its test runs on any
 //! machine; the window is `cfg(windows)`.
@@ -42,15 +45,15 @@ mod win32 {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE,
+        ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, EndMenu, MSGFLT_ALLOW,
+        RegisterClassW, RegisterWindowMessageW, WM_INPUTLANGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::w;
+    use windows::core::{HSTRING, w};
 
     type Events = async_channel::Sender<NativeEvent>;
 
-    /// A hidden top-level window whose procedure turns the two display
-    /// broadcasts into `NativeEvent::DisplaysChanged`, and decides nothing.
+    /// A hidden top-level window receiving display and quit broadcasts.
     pub struct DisplayWatch {
         _window: EventWindow,
     }
@@ -63,7 +66,16 @@ mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if let Some(reason) = reason_for(msg, wparam.0) {
+        if EventWindow::request_quit(hwnd, msg, || {
+            // SAFETY: this watch and the tray menu share the UI thread.
+            // EndMenu only dismisses the calling thread's active menu.
+            let _ = unsafe { EndMenu() };
+        }) {
+            return LRESULT(0);
+        }
+        if msg == WM_INPUTLANGCHANGE {
+            EventWindow::send(hwnd, NativeEvent::KeyboardLayoutChanged);
+        } else if let Some(reason) = reason_for(msg, wparam.0) {
             EventWindow::send(hwnd, NativeEvent::DisplaysChanged { reason });
         }
         // Passed on whatever it was: the window takes nothing from anyone.
@@ -72,11 +84,18 @@ mod win32 {
     }
 
     impl DisplayWatch {
-        pub fn new(events: Events) -> Result<Self, String> {
+        pub fn new(events: Events, quit_message: &str) -> Result<Self, String> {
             let class = w!("OrthantDisplays");
-            // SAFETY: a class and a hidden window of the app's own; the
-            // returned HWND is owned by EventWindow for this thread.
+            // SAFETY: names are NUL-terminated and the hidden window is
+            // owned by EventWindow on this thread, including on filter error.
             unsafe {
+                let quit_msg = RegisterWindowMessageW(&HSTRING::from(quit_message));
+                if quit_msg == 0 {
+                    return Err(format!(
+                        "RegisterWindowMessageW: {}",
+                        windows::core::Error::from_thread()
+                    ));
+                }
                 let hinstance =
                     GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
                 let wc = WNDCLASSW {
@@ -104,14 +123,14 @@ mod win32 {
                     None,
                 )
                 .map_err(|e| format!("CreateWindowExW: {e}"))?;
-                Ok(DisplayWatch {
-                    _window: EventWindow::new(hwnd, events),
-                })
+                let window = EventWindow::new(hwnd, events, quit_msg);
+                // A normal installer can ask an elevated agent to exit.
+                ChangeWindowMessageFilterEx(hwnd, quit_msg, MSGFLT_ALLOW, None)
+                    .map_err(|e| format!("ChangeWindowMessageFilterEx: {e}"))?;
+                Ok(DisplayWatch { _window: window })
             }
         }
 
-        /// The window, for tests that send it messages.
-        #[cfg(test)]
         pub fn hwnd(&self) -> HWND {
             self._window.handle()
         }
@@ -151,6 +170,7 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging as wm;
         assert_eq!(WM_SETTINGCHANGE, wm::WM_SETTINGCHANGE);
         assert_eq!(WM_DISPLAYCHANGE, wm::WM_DISPLAYCHANGE);
+        assert_eq!(0x0051, wm::WM_INPUTLANGCHANGE);
         assert_eq!(SPI_SETWORKAREA as u32, wm::SPI_SETWORKAREA.0);
     }
 
@@ -163,7 +183,7 @@ mod tests {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
         let (tx, rx) = async_channel::unbounded();
-        let watch = DisplayWatch::new(tx).unwrap();
+        let watch = DisplayWatch::new(tx, "OrthantDevQuitRequest").unwrap();
         let send = |msg: u32, wparam: usize| {
             // SAFETY: messages with no pointers in them, to a window of this thread.
             unsafe { SendMessageW(watch.hwnd(), msg, Some(WPARAM(wparam)), Some(LPARAM(0))) };
@@ -178,5 +198,109 @@ mod tests {
             })
             .collect();
         assert_eq!(reasons, ["WM_DISPLAYCHANGE", "SPI_SETWORKAREA"]);
+
+        send(0x0051, 0); // WM_INPUTLANGCHANGE
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NativeEvent::KeyboardLayoutChanged)
+        ));
+        assert!(rx.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_the_matching_quit_ends_tracking_and_blocks_a_buffered_second_click() {
+        use super::super::event_window::EventWindow;
+        use crate::platform::NativeEvent;
+        use std::cell::Cell;
+        use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NULL};
+        use windows::core::w;
+
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx.clone(), "OrthantDevQuitRequest").unwrap();
+        let hwnd = watch.hwnd();
+        // SAFETY: a static, terminated message name.
+        let quit = unsafe { RegisterWindowMessageW(w!("OrthantDevQuitRequest")) };
+        assert_ne!(quit, 0);
+        let ended = Cell::new(false);
+        EventWindow::track_menu(Some(hwnd), || {
+            for msg in [WM_NULL, WM_DISPLAYCHANGE, 0x0051, quit + 1] {
+                assert!(!EventWindow::request_quit(hwnd, msg, || panic!(
+                    "wrong message"
+                )));
+            }
+            assert!(rx.is_empty());
+            tx.try_send(NativeEvent::TrayClicked).unwrap();
+            assert!(EventWindow::request_quit(hwnd, quit, || {
+                assert_eq!(rx.len(), 2, "queue quit before dismissing the menu");
+                ended.set(true);
+            }));
+        });
+        assert!(ended.get(), "the active menu still blocks the event pump");
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::TrayClicked)));
+        EventWindow::track_menu(Some(hwnd), || panic!("opened over a pending quit"));
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+        assert!(rx.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_quit_before_tracking_skips_the_pending_click_only_for_this_watch() {
+        use super::super::event_window::EventWindow;
+        use crate::platform::NativeEvent;
+        use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SendMessageW};
+        use windows::core::w;
+
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx.clone(), "OrthantDevQuitRequest").unwrap();
+        let other = DisplayWatch::new(tx.clone(), "OrthantDevTestOtherRequest").unwrap();
+        tx.try_send(NativeEvent::TrayClicked).unwrap();
+        // SAFETY: static name, no message pointers, our own hidden window.
+        unsafe {
+            let quit = RegisterWindowMessageW(w!("OrthantDevQuitRequest"));
+            assert_ne!(quit, 0);
+            SendMessageW(watch.hwnd(), quit, None, None);
+        }
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::TrayClicked)));
+        EventWindow::track_menu(Some(watch.hwnd()), || panic!("opened over a pending quit"));
+        let mut shown = 0;
+        for _ in 0..2 {
+            EventWindow::track_menu(Some(other.hwnd()), || shown += 1);
+        }
+        assert_eq!(shown, 2);
+        assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+        assert!(rx.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_the_configured_quit_message_reaches_each_watch() {
+        use crate::platform::NativeEvent;
+        use orthant_core::identity::AppIdentity;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            RegisterWindowMessageW, SendMessageW, WM_NULL,
+        };
+        use windows::core::w;
+
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::new(tx.clone(), AppIdentity::dev().win_quit_message).unwrap();
+        let other = DisplayWatch::new(tx, "OrthantDevTestOtherRequest").unwrap();
+        // SAFETY: static terminated names, no pointers in the messages and
+        // only this thread's two test windows as recipients.
+        unsafe {
+            let quit = RegisterWindowMessageW(w!("OrthantDevQuitRequest"));
+            let second = RegisterWindowMessageW(w!("OrthantDevTestOtherRequest"));
+            assert_ne!(quit, 0);
+            assert_ne!(second, 0);
+            SendMessageW(watch.hwnd(), WM_NULL, None, None);
+            SendMessageW(watch.hwnd(), second, None, None);
+            SendMessageW(other.hwnd(), quit, None, None);
+            assert!(rx.is_empty());
+            SendMessageW(watch.hwnd(), quit, None, None);
+            assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+            SendMessageW(other.hwnd(), second, None, None);
+            assert!(matches!(rx.try_recv(), Ok(NativeEvent::QuitRequested)));
+            assert!(rx.is_empty());
+        }
     }
 }

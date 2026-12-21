@@ -1,11 +1,15 @@
 //! Developer launch switches and their identity log spelling.
 
+use std::path::PathBuf;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Flags {
     pub per_summon_panels: bool,
     pub no_overrides: bool,
     pub seed_delay_ms: Option<u64>,
     pub seed_rect_offset: f64,
+    pub state_dir: Option<PathBuf>,
+    pub migrate_from: Option<PathBuf>,
 }
 
 impl Flags {
@@ -13,8 +17,7 @@ impl Flags {
         !self.per_summon_panels
     }
 
-    /// Parses the arguments after the program name. Any argument that is not
-    /// one of the four flags, a flag given twice, or a bad number is an error.
+    /// Parses arguments after the program name, rejecting unknown and repeated flags.
     pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Flags, String> {
         let mut flags = Flags::default();
         let mut seen: Vec<String> = Vec::new();
@@ -34,6 +37,8 @@ impl Flags {
                     );
                 }
                 "--seed-rect-offset" => flags.seed_rect_offset = number(&arg)?,
+                "--state-dir" => flags.state_dir = Some(path(&arg)?),
+                "--migrate-from" => flags.migrate_from = Some(path(&arg)?),
                 _ => return Err(format!("unknown flag: {arg}")),
             }
             seen.push(name);
@@ -59,12 +64,25 @@ impl Flags {
         if n != 0.0 {
             out.push(format!("--seed-rect-offset={n}"));
         }
+        if let Some(path) = &self.state_dir {
+            out.push(format!("--state-dir={}", path.display()));
+        }
+        if let Some(path) = &self.migrate_from {
+            out.push(format!("--migrate-from={}", path.display()));
+        }
         if out.is_empty() {
             "none".into()
         } else {
             out.join(",")
         }
     }
+}
+
+fn path(arg: &str) -> Result<PathBuf, String> {
+    arg.split_once('=')
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(_, value)| PathBuf::from(value))
+        .ok_or_else(|| format!("{arg}: needs a non-empty path"))
 }
 
 fn switch(arg: &str) -> Result<bool, String> {
@@ -95,6 +113,28 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_required_once_and_follow_seed_flags_in_description() {
+        let flags = Flags::parse(args(&[
+            "--migrate-from=/tmp/b.plist",
+            "--state-dir=/tmp/a",
+            "--seed-rect-offset=20",
+        ]));
+        assert!(flags.is_ok(), "{flags:?}");
+        let flags = flags.unwrap();
+        assert_eq!(flags.state_dir, Some(PathBuf::from("/tmp/a")));
+        assert_eq!(flags.migrate_from, Some(PathBuf::from("/tmp/b.plist")));
+        assert_eq!(
+            flags.describe(),
+            "--seed-rect-offset=20,--state-dir=/tmp/a,--migrate-from=/tmp/b.plist"
+        );
+        for name in ["--state-dir", "--migrate-from"] {
+            assert!(Flags::parse(args(&[name])).is_err());
+            assert!(Flags::parse(args(&[&format!("{name}=")])).is_err());
+            assert!(Flags::parse(args(&[&format!("{name}=a"), &format!("{name}=b")])).is_err());
+        }
+    }
+
+    #[test]
     fn parses_every_seed_flag() {
         let flags = Flags::parse(args(&[
             "--no-overrides",
@@ -109,6 +149,8 @@ mod tests {
                 no_overrides: true,
                 seed_delay_ms: Some(150),
                 seed_rect_offset: 20.0,
+                state_dir: None,
+                migrate_from: None,
             }
         );
     }
@@ -123,6 +165,8 @@ mod tests {
                 no_overrides: false,
                 seed_delay_ms: None,
                 seed_rect_offset: 0.0,
+                state_dir: None,
+                migrate_from: None,
             }
         );
     }

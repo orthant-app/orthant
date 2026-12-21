@@ -193,6 +193,16 @@ impl Element {
     fn raw(&self) -> Result<CFTypeRef, Unread> {
         self.value.as_ref().map(Cf::raw).ok_or(Unread::NoElement)
     }
+
+    /// Limit only this retained app element, including the restore readback.
+    pub(super) fn set_timeout(&self, timeout: std::time::Duration) -> bool {
+        let Ok(element) = self.raw() else {
+            return false;
+        };
+        // SAFETY: a live retained element. Zero would reset its timeout.
+        !timeout.is_zero()
+            && unsafe { AXUIElementSetMessagingTimeout(element, timeout.as_secs_f32()) == 0 }
+    }
 }
 
 fn element_type() -> CFTypeID {

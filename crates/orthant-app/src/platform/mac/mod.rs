@@ -5,10 +5,15 @@
 //! capture and placement over the Accessibility API (`windows`, deciding over
 //! the `ax` trait, which `ax_sys` implements).
 
+mod activation;
 mod announce;
 mod ax_sys;
+mod defaults;
+pub(crate) use defaults::read_persistent_domain;
 mod fade;
 mod hotkeys;
+mod keyboard_layout;
+mod login_item;
 mod monitors;
 mod panel;
 
@@ -16,19 +21,29 @@ use crate::flags::Flags;
 use crate::log::{self, Sink};
 use crate::overlay::view::{Notifier, PanelView};
 use crate::overlay::{
-    self, Controller, ControllerConfig, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot,
-    SharedSession, fade_fields, placement_scale, summon_fields,
+    self, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot, SharedSession, fade_fields,
+    placement_scale, summon_fields,
 };
-use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, PanelSetup, Rect};
+use crate::platform::{
+    DisplayInfo, NativeEvent, PanelSetup, Rect, Shell, finish_update, log_login_status,
+    tray::AppTray,
+};
+use crate::store::Store;
 pub use ax_sys::{request_trust as request_accessibility, trusted as accessibility_trusted};
 use gpui::{
     AnyWindowHandle, App, AppContext, BorrowAppContext, Bounds, DisplayId as GpuiDisplayId, Entity,
     Global, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use hotkeys::CarbonHotkeys;
+use keyboard_layout::LayoutObserver;
+use login_item::MacLoginItemWorker;
+use objc2::MainThreadMarker;
 use objc2::encode::{Encode, Encoding};
+use orthant_core::engine::{AppEngine, AppState, EngineHost};
 use orthant_core::fading::{self, Fading, Removal};
 use orthant_core::geometry::WinRect;
+use orthant_core::identity::{AppIdentity, PlatformKind};
+use orthant_core::login_item::LoginItemStatus;
 use orthant_core::mac::{
     Generation,
     ax::Ax,
@@ -41,8 +56,46 @@ use orthant_core::mac::{
 };
 use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
+use orthant_core::tray::TrayEntry;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// NSString indexes count UTF-16 code units.
+#[repr(C)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
+// SAFETY: Foundation's _NSRange contains two consecutive NSUInteger fields.
+unsafe impl Encode for NSRange {
+    const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+}
+
+fn ns_string(value: &str) -> objc2::rc::Retained<objc2::runtime::AnyObject> {
+    let units: Vec<_> = value.encode_utf16().collect();
+    // SAFETY: NSString copies the supplied UTF-16 units before returning.
+    unsafe {
+        objc2::msg_send![objc2::class!(NSString), stringWithCharacters: units.as_ptr(), length: units.len()]
+    }
+}
+
+/// # Safety
+/// The argument must be a live, unchanging NSString throughout this copy.
+unsafe fn rust_string(value: *const objc2::runtime::AnyObject) -> Option<String> {
+    // SAFETY: the buffer holds exactly the receiver's length in UTF-16 units.
+    unsafe {
+        let length: usize = objc2::msg_send![value, length];
+        let mut units = vec![0_u16; length];
+        let range = NSRange {
+            location: 0,
+            length,
+        };
+        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr(), range: range];
+        String::from_utf16(&units).ok()
+    }
+}
 
 /// AppKit's geometry, for messages that return it.
 #[repr(C)]
@@ -101,9 +154,16 @@ struct FadingPanel {
 
 type FadingPanels = Rc<RefCell<Fading<FadingPanel>>>;
 
-/// The overlay, for the life of the app.
+type MacEngine = AppEngine<CarbonHotkeys, PanelSlot<MacPanel>, Target>;
+
+/// UI-thread owners retained until explicit shutdown.
 struct MacOverlay {
-    controller: Controller<CarbonHotkeys, PanelSlot<MacPanel>, Target>,
+    engine: MacEngine,
+    shell: Shell,
+    pending_menu: Option<AppTray>,
+    ax_poll_task: Option<gpui::Task<()>>,
+    _layout: Option<LayoutObserver>,
+    _login_item: MacLoginItemWorker,
     /// Main-thread ownership outlives both the placement and its host.
     eui: EuiRetryState<ax_sys::Element>,
     events: async_channel::Sender<NativeEvent>,
@@ -122,10 +182,15 @@ struct MacOverlay {
 
 impl Global for MacOverlay {}
 
-/// Logs the display lists, registers the summon chord, and keeps the overlay
-/// as a global.
-/// Returns whether the summon chord registered.
-pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEvent>) -> bool {
+pub(crate) fn start(
+    cx: &mut App,
+    flags: &Flags,
+    identity: AppIdentity,
+    store: Store,
+    state: AppState,
+    events: async_channel::Sender<NativeEvent>,
+) -> bool {
+    let _main = MainThreadMarker::new().expect("macOS startup requires the main thread");
     // Once, before any capture: a hung target then costs one timeout per
     // message, not macOS's default.
     let timeout = ax_sys::set_messaging_timeout(windows::MESSAGING_TIMEOUT_S);
@@ -142,115 +207,98 @@ pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEv
             ("gpui", cx.displays().len().to_string()),
         ],
     );
-    let mut hotkeys = match CarbonHotkeys::new(events.clone()) {
+    let hotkeys = match CarbonHotkeys::new(identity.carbon_signature, events.clone()) {
         Ok(hotkeys) => hotkeys,
         Err(status) => {
             log::line("hotkey: handler failed", &[("status", status.to_string())]);
             return false;
         }
     };
-    let summon_registered = register_global(&mut hotkeys);
-    let screens = monitors::ScreenWatch::install(events.clone());
-    let panels: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let login_item = MacLoginItemWorker::new();
+    let reply = login_item.status();
+    cx.spawn(async move |_| {
+        log_login_status(reply.recv().await.unwrap_or(LoginItemStatus::Unsupported));
+    })
+    .detach();
+
     cx.set_global(MacOverlay {
-        eui: EuiRetryState::default(),
-        controller: Controller::with_config(
+        engine: AppEngine::new(
+            identity,
+            PlatformKind::Mac,
+            state,
             hotkeys,
-            ControllerConfig {
-                rect_offset: flags.seed_rect_offset,
-            },
-        )
-        .with_announce(overlay::a11y::announce_path()),
+            flags.seed_rect_offset,
+            overlay::a11y::announce_path(),
+        ),
+        shell: Shell::new(identity, store),
+        pending_menu: None,
+        ax_poll_task: None,
+        _layout: Some(LayoutObserver::install(events.clone())),
+        _login_item: login_item,
+        eui: EuiRetryState::default(),
+        _screens: monitors::ScreenWatch::install(events.clone()),
         events,
         flags: flags.clone(),
         clicks: None,
-        panels,
+        panels: Rc::default(),
         notifier: None,
         fading: FadingPanels::default(),
-        _screens: screens,
     });
-    summon_registered
+    with_host(cx, |engine, host| {
+        let summary = engine.start(host, &mut log::Stdout);
+        host.shell.ready(summary);
+    });
+    true
 }
 
-/// Registers the summon chord, logging it, at start-up. True when it
-/// registered.
-fn register_global(hotkeys: &mut CarbonHotkeys) -> bool {
-    let mut summon_registered = false;
-    let chords = [(HotkeyId::SUMMON, "summon", hotkeys::summon_chord())];
-    for (id, name, chord) in chords {
-        let code = orthant_core::chord::carbon_key_code(chord.physical).map_or(-1, i64::from);
-        match hotkeys.register(id, &chord) {
-            Ok(()) => {
-                summon_registered |= id == HotkeyId::SUMMON;
-                log::line(
-                    "hotkey: registered",
-                    &[
-                        ("id", name.into()),
-                        ("code", code.to_string()),
-                        ("mask", chord.mods.carbon_mask().to_string()),
-                    ],
-                )
-            }
-            Err(error) => log::line(
-                "hotkey: refused",
-                &[("id", name.into()), ("error", error.describe())],
-            ),
-        }
-    }
-    summon_registered
-}
-
-/// Runs `f` on the controller with the real host, then hands what the
-/// overlay said to its subscribers.
-fn with_host(
-    cx: &mut App,
-    f: impl FnOnce(&mut Controller<CarbonHotkeys, PanelSlot<MacPanel>, Target>, &mut MacHost),
-) -> OpenBatch {
+fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> OpenBatch {
     let mut opens = OpenBatch::default();
-    if !cx.has_global::<MacOverlay>() {
-        return opens;
-    }
-    let events = cx.update_global::<MacOverlay, _>(|overlay, cx| {
-        let MacOverlay {
-            controller,
-            eui,
-            events,
-            flags,
-            clicks,
-            panels,
-            notifier,
-            fading,
-            ..
-        } = overlay;
-        let mut host = MacHost {
+    let (events, quit) = cx.update_global::<MacOverlay, _>(|overlay, cx| {
+        let mut host = MacAppHost {
             cx,
-            eui,
+            shell: &mut overlay.shell,
+            pending_menu: &mut overlay.pending_menu,
+            ax_poll_task: &mut overlay.ax_poll_task,
+            eui: &mut overlay.eui,
             opens: &mut opens,
-            flags,
-            events,
-            clicks,
-            panels,
-            notifier,
-            fading,
+            flags: &overlay.flags,
+            events: &overlay.events,
+            clicks: &mut overlay.clicks,
+            panels: &overlay.panels,
+            notifier: &mut overlay.notifier,
+            fading: &overlay.fading,
             setup: PanelSetup::default(),
         };
-        f(controller, &mut host);
-        controller.take_events()
+        f(&mut overlay.engine, &mut host);
+        (
+            overlay.engine.take_overlay_events(),
+            overlay.shell.quit_reason,
+        )
     });
-    overlay::publish(cx, events);
+    finish_update::<MacOverlay>(cx, events, quit);
     opens
 }
 
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
-    with_host(cx, |controller, host| {
-        controller.on_event(event, host, &mut log::Stdout)
+    with_host(cx, |engine, host| {
+        engine.on_event(event, host, Instant::now, &mut log::Stdout)
     })
 }
 
-pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) {
-    with_host(cx, |controller, host| {
-        controller.finish_open(id, result, host, &mut log::Stdout);
-    });
+pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) -> OpenBatch {
+    with_host(cx, |engine, host| {
+        engine.finish_open(id, result, host, Instant::now, &mut log::Stdout)
+    })
+}
+
+/// AppKit tracks the menu inside a nested loop. Pause the serial pump,
+/// releasing the GPUI borrow while native callbacks enqueue new events.
+pub(crate) fn track_menu(cx: &mut gpui::AsyncApp) {
+    let menu = cx.update_global::<MacOverlay, _>(|overlay, _| overlay.pending_menu.take());
+    if let Some(tray) = menu {
+        tray.show_menu();
+        cx.update_global::<MacOverlay, _>(|overlay, _| overlay.shell.tray = Some(tray));
+    }
 }
 
 /// Whether the event AppKit is dispatching is a left mouse-down or mouse-up:
@@ -276,7 +324,33 @@ pub fn native_left_mouse() -> bool {
     }
 }
 
-struct MacHost<'a> {
+fn set_ax_polling(
+    task: &mut Option<gpui::Task<()>>,
+    enabled: bool,
+    events: &async_channel::Sender<NativeEvent>,
+    cx: &mut App,
+) {
+    if !enabled {
+        *task = None;
+    } else if task.is_none() {
+        let events = events.clone();
+        *task = Some(cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1500))
+                    .await;
+                if events.try_send(NativeEvent::AccessibilityPollTick).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+struct MacAppHost<'a> {
+    shell: &'a mut Shell,
+    pending_menu: &'a mut Option<AppTray>,
+    ax_poll_task: &'a mut Option<gpui::Task<()>>,
     eui: &'a mut EuiRetryState<ax_sys::Element>,
     cx: &'a mut App,
     opens: &'a mut OpenBatch,
@@ -322,7 +396,54 @@ fn remove_faded(cx: &mut App, panels: &Rc<RefCell<Vec<usize>>>, panel: FadingPan
     );
 }
 
-impl PanelHost for MacHost<'_> {
+impl EngineHost for MacAppHost<'_> {
+    fn active_display(&mut self) -> Option<DisplayInfo> {
+        monitors::active_display()
+    }
+    fn is_accessibility_trusted(&mut self) -> bool {
+        accessibility_trusted()
+    }
+    fn sync_tray(&mut self, entries: &[TrayEntry]) {
+        self.shell.sync_tray(entries, self.events);
+    }
+    fn show_tray_menu(&mut self) {
+        *self.pending_menu = self.shell.tray.take();
+    }
+    fn set_ax_polling(&mut self, enabled: bool) {
+        set_ax_polling(self.ax_poll_task, enabled, self.events, self.cx);
+    }
+    fn request_or_open_accessibility(&mut self, already_prompted: bool) -> bool {
+        if already_prompted {
+            activation::open_accessibility_settings()
+        } else {
+            request_accessibility()
+        }
+    }
+    fn read_keyboard_labels(&mut self) -> std::collections::HashMap<u64, String> {
+        let _main = MainThreadMarker::new().expect("keyboard labels require the main thread");
+        keyboard_layout::current_labels()
+    }
+    fn persist_state(&mut self, state: &AppState) {
+        self.shell.persist_state(state);
+    }
+    fn request_quit(&mut self, reason: &'static str) {
+        self.shell.request_quit(reason, self.events);
+        std::mem::take(self.eui).restore_on_quit(
+            Instant::now,
+            ax_sys::check_incarnation,
+            |el, timeout| {
+                if !el.set_timeout(timeout) {
+                    return None;
+                }
+                ax_sys::SysAx.flag(el, windows::ENHANCED_UI).ok().flatten()
+            },
+            |el| ax_sys::SysAx.set_flag(el, windows::ENHANCED_UI, true),
+            &mut log::Stdout,
+        );
+    }
+}
+
+impl PanelHost for MacAppHost<'_> {
     type Panel = PanelSlot<MacPanel>;
     fn opens_async(&self) -> bool {
         self.opens.session().is_some()
@@ -356,6 +477,7 @@ impl PanelHost for MacHost<'_> {
     }
 
     fn end(&mut self) {
+        self.opens.cancel();
         *self.notifier = None;
     }
 
@@ -628,7 +750,7 @@ pub type Target = windows::MacTarget<ax_sys::Element>;
 
 /// Capture and placement over the Accessibility API (`windows`), on the main
 /// thread, each message bounded by the messaging timeout `start` set.
-impl WindowControl for MacHost<'_> {
+impl WindowControl for MacAppHost<'_> {
     type Target = Target;
 
     fn capture(&mut self, displays: &[DisplayInfo]) -> Result<Captured<Target>, CaptureRefusal> {
@@ -710,6 +832,9 @@ fn schedule_restore(cx: &mut App, debt: DeferredEuiRestore) {
                     })
                 })
                 .await;
+            if !cx.has_global::<MacOverlay>() {
+                break;
+            }
             let retry = cx.update_global::<MacOverlay, _>(|overlay, _| {
                 overlay.eui.complete(
                     debt,
@@ -755,6 +880,57 @@ impl<H> EuiDebtStore<H> for EuiRetryState<H> {
 }
 
 impl<H> EuiRetryState<H> {
+    /// The event channel is closed. Consume the ledger on the main thread
+    /// before the delayed tasks lose their global and retained elements.
+    fn restore_on_quit(
+        self,
+        now: impl Fn() -> Instant,
+        mut check: impl FnMut(AppIncarnation) -> IncarnationCheck,
+        mut read: impl FnMut(&H, Duration) -> Option<bool>,
+        mut write: impl FnMut(&H) -> AxOutcome,
+        sink: &mut dyn Sink,
+    ) {
+        let deadline = now() + Duration::from_secs(1);
+        let mut pending = self.ledger.pending();
+        while let Some((app, generation)) = pending.next() {
+            // Budget for a read, the write and its possible verification.
+            // A hung target cannot consume the entire budget on one read.
+            let left = deadline.saturating_duration_since(now());
+            if left < Duration::from_millis(3) {
+                sink.line(
+                    "eui: quit deadline",
+                    &[("remaining", (pending.len() + 1).to_string())],
+                );
+                break;
+            }
+            let timeout = (left / 3).min(Duration::from_millis(100));
+            let el = &self.handles[&app];
+            let debt = DeferredEuiRestore {
+                incarnation: app,
+                generation,
+            };
+            let probe = match on_probe_incarnation(check(app)) {
+                ProbeAction::SettleWithoutWrite => continue,
+                ProbeAction::Probe if now() + timeout <= deadline => match read(el, timeout) {
+                    Some(true) => continue,
+                    Some(false) => ProbeResult::Responsive,
+                    None => ProbeResult::Retry,
+                },
+                ProbeAction::Probe | ProbeAction::RetryNext => ProbeResult::Retry,
+            };
+            let restore = |el: &H| {
+                if now() + timeout * 2 <= deadline {
+                    write(el)
+                } else {
+                    AxOutcome::Unavailable
+                }
+            };
+            if self.needs_retry(debt, probe, &mut check, restore) {
+                sink.line("eui: unresolved at quit", &debt_fields(debt));
+            }
+        }
+    }
+
     /// Returns true only when another delayed attempt is still owed.
     fn complete(
         &mut self,
@@ -776,19 +952,7 @@ impl<H> EuiRetryState<H> {
                 &[pid, generation, ("attempt", (attempt + 1).to_string())],
             );
         }
-        let check = match probe {
-            ProbeResult::Responsive if owns => recheck(app),
-            ProbeResult::Gone => IncarnationCheck::Different,
-            ProbeResult::Responsive | ProbeResult::Retry => IncarnationCheck::Unavailable,
-        };
-        let retry = match on_main_retry(owns, check) {
-            MainRetryAction::DiscardStale => return false,
-            MainRetryAction::SettleWithoutWrite => false,
-            MainRetryAction::RetryNext => true,
-            MainRetryAction::WriteRestore => {
-                restore_verdict(write(&self.handles[&app])) == RestoreVerdict::Retry
-            }
-        };
+        let retry = self.needs_retry(debt, probe, recheck, write);
         if retry && attempt + 1 < EUI_RESTORE_DELAYS.len() {
             return true;
         }
@@ -799,6 +963,29 @@ impl<H> EuiRetryState<H> {
             }
         }
         false
+    }
+
+    fn needs_retry(
+        &self,
+        debt: DeferredEuiRestore,
+        probe: ProbeResult,
+        recheck: impl FnOnce(AppIncarnation) -> IncarnationCheck,
+        write: impl FnOnce(&H) -> AxOutcome,
+    ) -> bool {
+        let app = debt.incarnation;
+        let owns = self.ledger.owns(app, debt.generation);
+        let check = match probe {
+            ProbeResult::Responsive if owns => recheck(app),
+            ProbeResult::Gone => IncarnationCheck::Different,
+            ProbeResult::Responsive | ProbeResult::Retry => IncarnationCheck::Unavailable,
+        };
+        match on_main_retry(owns, check) {
+            MainRetryAction::DiscardStale | MainRetryAction::SettleWithoutWrite => false,
+            MainRetryAction::RetryNext => true,
+            MainRetryAction::WriteRestore => {
+                restore_verdict(write(&self.handles[&app])) == RestoreVerdict::Retry
+            }
+        }
     }
 }
 
@@ -815,6 +1002,38 @@ mod tests {
         target::{PlaceFailure, PlaceOutcome},
     };
     use std::cell::Cell;
+    #[gpui::test]
+    fn ax_polling_ticks_once_per_interval_only_until_cancelled(cx: &mut gpui::TestAppContext) {
+        let (events, received) = async_channel::unbounded();
+        let mut task = None;
+        let executor = cx.executor();
+        let advance = |ms| {
+            executor.advance_clock(std::time::Duration::from_millis(ms));
+            while executor.tick() {}
+        };
+        cx.update(|cx| set_ax_polling(&mut task, true, &events, cx));
+        advance(0);
+        advance(1000);
+        cx.update(|cx| set_ax_polling(&mut task, true, &events, cx));
+        advance(499);
+        assert!(received.try_recv().is_err());
+        advance(1);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(NativeEvent::AccessibilityPollTick)
+        ));
+        advance(1500);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(NativeEvent::AccessibilityPollTick)
+        ));
+        assert!(received.try_recv().is_err());
+        cx.update(|cx| set_ax_polling(&mut task, false, &events, cx));
+        advance(3000);
+        assert!(received.try_recv().is_err());
+        assert!(task.is_none());
+    }
+
     const WANT: WinRect = WinRect::new(0.0, 25.0, 720.0, 875.0);
     const NO_VALUE: i32 = -25212;
     #[test]
@@ -984,6 +1203,141 @@ mod tests {
             |_| panic!("stale completion wrote"),
             &mut lines
         ));
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn orderly_quit_restores_only_the_current_generation_of_a_recovered_app() {
+        let mut state = EuiRetryState::default();
+        state.defer(APP, 1);
+        assert!(state.claim(APP));
+        state.defer(APP, 2);
+        let mut writes = Vec::new();
+        let mut lines = Vec::<String>::new();
+        state.restore_on_quit(
+            Instant::now,
+            |app| {
+                assert_eq!(app, APP);
+                IncarnationCheck::Same
+            },
+            |&handle, timeout| {
+                assert_eq!(handle, 2);
+                assert!(!timeout.is_zero());
+                Some(false)
+            },
+            |&handle| {
+                writes.push(handle);
+                AxOutcome::Ok
+            },
+            &mut lines,
+        );
+        assert_eq!(writes, [2]);
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn orderly_quit_rechecks_the_process_after_probing_and_reports_unresolved_restores() {
+        use IncarnationCheck::*;
+        for (before, flag, after, unresolved) in [
+            (Different, None, Different, false),
+            (Unavailable, None, Same, true),
+            (Same, None, Same, true),
+            (Same, Some(true), Same, false),
+            (Same, Some(false), Different, false),
+            (Same, Some(false), Unavailable, true),
+        ] {
+            let mut state = EuiRetryState::default();
+            state.defer(APP, 7);
+            let mut checks = [before, after].into_iter();
+            let mut reads = 0;
+            let mut lines = Vec::<String>::new();
+            state.restore_on_quit(
+                Instant::now,
+                |_| checks.next().unwrap(),
+                |_, _| {
+                    reads += 1;
+                    flag
+                },
+                |_| panic!("unsafe or redundant write"),
+                &mut lines,
+            );
+            assert_eq!(reads, usize::from(before == Same));
+            assert_eq!(lines.len(), usize::from(unresolved));
+            if unresolved {
+                assert_eq!(lines, ["[orthant] eui: unresolved at quit pid=501 gen=1"]);
+            }
+        }
+    }
+
+    #[test]
+    fn orderly_quit_bounds_total_time_across_targets_and_reports_a_failed_write() {
+        let mut state = EuiRetryState::default();
+        for pid in 501..505 {
+            state.defer(AppIncarnation { pid, ..APP }, pid);
+        }
+        let now = Cell::new(Instant::now());
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut lines = Vec::<String>::new();
+        state.restore_on_quit(
+            || now.get(),
+            |_| IncarnationCheck::Same,
+            |_, timeout| {
+                reads += 1;
+                assert!(timeout * 3 <= Duration::from_secs(1));
+                Some(false)
+            },
+            |_| {
+                writes += 1;
+                now.set(now.get() + Duration::from_secs(1));
+                AxOutcome::Unavailable
+            },
+            &mut lines,
+        );
+        assert_eq!((reads, writes), (1, 1));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("[orthant] eui: unresolved at quit pid="));
+        assert_eq!(lines[1], "[orthant] eui: quit deadline remaining=3");
+    }
+
+    #[test]
+    fn orderly_quit_stops_if_the_deadline_passes_during_the_identity_recheck() {
+        let mut state = EuiRetryState::default();
+        state.defer(APP, 1);
+        let now = Cell::new(Instant::now());
+        let mut checks = 0;
+        let mut writes = 0;
+        let mut lines = Vec::<String>::new();
+        state.restore_on_quit(
+            || now.get(),
+            |_| {
+                checks += 1;
+                if checks == 2 {
+                    now.set(now.get() + Duration::from_secs(1));
+                }
+                IncarnationCheck::Same
+            },
+            |_, _| Some(false),
+            |_| {
+                writes += 1;
+                AxOutcome::Ok
+            },
+            &mut lines,
+        );
+        assert_eq!(writes, 0);
+        assert_eq!(lines, ["[orthant] eui: unresolved at quit pid=501 gen=1"]);
+    }
+
+    #[test]
+    fn orderly_quit_without_debt_never_messages_ax() {
+        let mut lines = Vec::<String>::new();
+        EuiRetryState::<u32>::default().restore_on_quit(
+            Instant::now,
+            |_| panic!("no process lookup"),
+            |_, _| panic!("no probe"),
+            |_| panic!("no write"),
+            &mut lines,
+        );
         assert!(lines.is_empty());
     }
 

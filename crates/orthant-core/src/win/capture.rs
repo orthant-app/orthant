@@ -1,14 +1,13 @@
-//! Capture on Windows, decided over the [`Desktop`] trait: 1.2.0's
-//! `decideCapture` (`lib/core/windows_capture.dart`), its foreground branch
-//! only. There is no walk beneath the foreground: a summon with the taskbar,
-//! the desktop or this app's own window in front captures nothing.
+//! Windows capture over the [`Desktop`] trait. [`decide_capture`] follows
+//! 1.2.0's tray and foreground rules (`lib/core/windows_capture.dart`).
+//! [`decide_foreground_capture`] never walks beneath the foreground.
 //!
-//! Nothing here sends a window a message: [`Desktop::facts`] reads
-//! window-manager state and DWM's, so a hung window cannot hang a summon.
-//! `win32.rs` is the real desktop; the tests use a fake.
+//! The decision reads window-manager and DWM state without sending a
+//! message to the target. Reactivation is a separate best-effort step.
 
 use super::foreground;
 use crate::geometry::WinRect;
+use crate::log::Sink;
 use crate::platform::DisplayInfo;
 use crate::session::DisplayId;
 use crate::target::{CaptureRefusal, Captured, display_of};
@@ -86,6 +85,10 @@ pub struct WindowFacts {
     pub iconic: bool,
     /// `IsZoomed`: maximized.
     pub zoomed: bool,
+    pub tool_window: bool,
+    pub topmost: bool,
+    /// Window styles indicate a frame, independently of the DWM bounds.
+    pub framed: bool,
     /// `DWMWA_EXTENDED_FRAME_BOUNDS`, the frame the user sees; None when DWM
     /// will not describe it.
     pub frame: Option<PxRect>,
@@ -98,6 +101,13 @@ pub trait Desktop {
     /// change.
     fn foreground(&self) -> WindowId;
     fn facts(&self, hwnd: WindowId) -> WindowFacts;
+    /// Top-level windows from highest to lowest, including the foreground.
+    fn z_order(&self) -> Vec<WindowId> {
+        Vec::new()
+    }
+    fn set_foreground(&self, _hwnd: WindowId) -> bool {
+        false
+    }
     /// The executable's file stem, or None when the process cannot be opened.
     fn process_name(&self, pid: u32) -> Option<String>;
 }
@@ -121,7 +131,7 @@ pub fn is_placeable(w: &WindowFacts, own_pid: u32) -> bool {
 /// The window a summon captures (`decideCapture`'s foreground branch): the
 /// window in front, or a refusal saying why not. Only the foreground window's
 /// facts are read.
-pub fn decide_capture(desktop: &impl Desktop) -> Result<WindowFacts, CaptureRefusal> {
+pub fn decide_foreground_capture(desktop: &impl Desktop) -> Result<WindowFacts, CaptureRefusal> {
     let own_pid = desktop.own_pid();
     let fg = desktop.foreground();
     if fg == WindowId(0) {
@@ -137,6 +147,74 @@ pub fn decide_capture(desktop: &impl Desktop) -> Result<WindowFacts, CaptureRefu
     Ok(front)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureBranch {
+    Foreground,
+    Beneath,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureOutcome {
+    pub window: WindowFacts,
+    pub branch: CaptureBranch,
+    pub reactivate: bool,
+    pub reason: &'static str,
+}
+
+pub fn decide_capture(desktop: &impl Desktop) -> Result<CaptureOutcome, CaptureRefusal> {
+    let own_pid = desktop.own_pid();
+    let fg = desktop.foreground();
+    let (reactivate, reason) = if fg == WindowId(0) {
+        (true, "no-foreground")
+    } else {
+        let front = desktop.facts(fg);
+        if front.pid == own_pid {
+            if front.visible && !front.iconic {
+                (false, "orthant-window-in-front")
+            } else {
+                (true, "orthant-hidden-window")
+            }
+        } else if foreground::is_tray_class(&front.class_name) {
+            (true, "tray-holds-foreground")
+        } else if is_placeable(&front, own_pid) {
+            return Ok(CaptureOutcome {
+                window: front,
+                branch: CaptureBranch::Foreground,
+                reactivate: false,
+                reason: "foreground-placeable",
+            });
+        } else {
+            return Err(CaptureRefusal::Unsupported("not-placeable"));
+        }
+    };
+    Ok(CaptureOutcome {
+        window: beneath(desktop, fg, own_pid).ok_or(CaptureRefusal::NoWindow)?,
+        branch: CaptureBranch::Beneath,
+        reactivate,
+        reason,
+    })
+}
+
+/// A pinned window can be above the user's app even when inactive. Keep
+/// the first as a fallback, stopping at the first ordinary framed app.
+fn beneath(desktop: &impl Desktop, fg: WindowId, own_pid: u32) -> Option<WindowFacts> {
+    let mut pinned = None;
+    for hwnd in desktop.z_order() {
+        if hwnd == fg {
+            continue;
+        }
+        let w = desktop.facts(hwnd);
+        if w.tool_window || !w.framed || !is_placeable(&w, own_pid) {
+            continue;
+        }
+        if !w.topmost {
+            return Some(w);
+        }
+        pinned.get_or_insert(w);
+    }
+    pinned
+}
+
 /// A captured window: its handle, and the process and class it had at
 /// capture, which placement checks before it writes anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,7 +224,51 @@ pub struct WinTarget {
     pub class_name: String,
 }
 
-/// The whole capture: [`decide_capture`], the window's app name (its
+pub fn capture_with_beneath(
+    desktop: &impl Desktop,
+    displays: &[DisplayInfo],
+    monitor_of: impl FnOnce(WindowId) -> Option<u32>,
+    sink: &mut dyn Sink,
+) -> Result<Captured<WinTarget>, CaptureRefusal> {
+    let outcome = decide_capture(desktop).inspect_err(|refusal| {
+        let reason = match refusal {
+            CaptureRefusal::NoWindow => "nothing-placeable-beneath",
+            _ => "foreground-not-placeable",
+        };
+        sink.line(
+            "capture:",
+            &[("branch", "none".into()), ("reason", reason.into())],
+        );
+    })?;
+    let branch = match outcome.branch {
+        CaptureBranch::Foreground => "foreground",
+        CaptureBranch::Beneath => "beneath",
+    };
+    let (captured, frame) = capture_window(desktop, outcome.window, displays, monitor_of)?;
+    let target = &captured.target;
+    let reactivated = if !outcome.reactivate {
+        "no"
+    } else if desktop.set_foreground(target.hwnd) {
+        "yes"
+    } else {
+        "refused"
+    };
+    sink.line(
+        "capture:",
+        &[
+            ("branch", branch.into()),
+            ("hwnd", format!("{:#x}", target.hwnd.0)),
+            ("class", target.class_name.clone()),
+            ("pid", target.pid.to_string()),
+            ("frame", frame.to_string()),
+            ("reactivated", reactivated.into()),
+            ("reason", outcome.reason.into()),
+        ],
+    );
+    Ok(captured)
+}
+
+/// The whole capture: [`decide_foreground_capture`], the window's app name (its
 /// process's, else its class), its frame, and its display: `monitor_of`'s id
 /// for the window when the summon's list holds it, else the display holding
 /// its centre ([`display_of`]).
@@ -155,12 +277,19 @@ pub fn capture(
     displays: &[DisplayInfo],
     monitor_of: impl FnOnce(WindowId) -> Option<u32>,
 ) -> Result<Captured<WinTarget>, CaptureRefusal> {
-    let w = decide_capture(desktop)?;
-    // A placeable window has a frame.
-    let frame = w
-        .frame
-        .ok_or(CaptureRefusal::FrameUnreadable)?
-        .to_win_rect();
+    let w = decide_foreground_capture(desktop)?;
+    capture_window(desktop, w, displays, monitor_of).map(|(captured, _)| captured)
+}
+
+/// Retain the original DWM edges for the Windows capture trace.
+fn capture_window(
+    desktop: &impl Desktop,
+    w: WindowFacts,
+    displays: &[DisplayInfo],
+    monitor_of: impl FnOnce(WindowId) -> Option<u32>,
+) -> Result<(Captured<WinTarget>, PxRect), CaptureRefusal> {
+    let bounds = w.frame.ok_or(CaptureRefusal::FrameUnreadable)?;
+    let frame = bounds.to_win_rect();
     let display = monitor_of(w.hwnd)
         .map(DisplayId)
         .filter(|id| displays.iter().any(|d| d.id == *id))
@@ -172,24 +301,27 @@ pub fn capture(
     let app_name = desktop
         .process_name(w.pid)
         .unwrap_or_else(|| w.class_name.clone());
-    Ok(Captured {
-        target: WinTarget {
-            hwnd: w.hwnd,
+    Ok((
+        Captured {
+            target: WinTarget {
+                hwnd: w.hwnd,
+                pid: w.pid,
+                class_name: w.class_name,
+            },
+            app_name,
             pid: w.pid,
-            class_name: w.class_name,
+            frame,
+            display,
         },
-        app_name,
-        pid: w.pid,
-        frame,
-        display,
-    })
+        bounds,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::Rect;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
     const OWN: u32 = 1;
@@ -205,6 +337,9 @@ mod tests {
             cloaked: false,
             iconic: false,
             zoomed: false,
+            tool_window: false,
+            topmost: false,
+            framed: true,
             frame: Some(PxRect::new(0, 0, 800, 600)),
         }
     }
@@ -223,6 +358,9 @@ mod tests {
         names: HashMap<u32, String>,
         asked: RefCell<Vec<WindowId>>,
         named: RefCell<Vec<u32>>,
+        walked: Cell<bool>,
+        activations: RefCell<Vec<WindowId>>,
+        allows_foreground: bool,
     }
 
     fn desktop(windows: Vec<WindowFacts>, foreground: WindowId) -> FakeDesktop {
@@ -232,6 +370,9 @@ mod tests {
             names: HashMap::from([(200, "notepad".to_string())]),
             asked: RefCell::new(vec![]),
             named: RefCell::new(vec![]),
+            walked: Cell::new(false),
+            activations: RefCell::new(vec![]),
+            allows_foreground: true,
         }
     }
 
@@ -255,6 +396,14 @@ mod tests {
                     frame: None,
                     ..window(hwnd)
                 })
+        }
+        fn z_order(&self) -> Vec<WindowId> {
+            self.walked.set(true);
+            self.windows.iter().map(|w| w.hwnd).collect()
+        }
+        fn set_foreground(&self, hwnd: WindowId) -> bool {
+            self.activations.borrow_mut().push(hwnd);
+            self.allows_foreground
         }
         fn process_name(&self, pid: u32) -> Option<String> {
             self.named.borrow_mut().push(pid);
@@ -323,7 +472,7 @@ mod tests {
     #[test]
     fn a_placeable_foreground_window_is_captured_as_is() {
         let d = desktop(vec![window(WindowId(10))], WindowId(10));
-        assert_eq!(decide_capture(&d), Ok(window(WindowId(10))));
+        assert_eq!(decide_foreground_capture(&d), Ok(window(WindowId(10))));
         assert_eq!(
             *d.asked.borrow(),
             [WindowId(10)],
@@ -344,7 +493,7 @@ mod tests {
                 WindowId(5),
             );
             assert_eq!(
-                decide_capture(&d),
+                decide_foreground_capture(&d),
                 Err(CaptureRefusal::Unsupported("not-placeable")),
                 "{class}"
             );
@@ -360,7 +509,7 @@ mod tests {
     fn a_minimized_foreground_window_is_not_captured() {
         let d = desktop(vec![with(WindowId(10), |w| w.iconic = true)], WindowId(10));
         assert_eq!(
-            decide_capture(&d),
+            decide_foreground_capture(&d),
             Err(CaptureRefusal::Unsupported("not-placeable"))
         );
     }
@@ -369,7 +518,7 @@ mod tests {
     fn a_cloaked_or_invisible_foreground_window_is_not_captured() {
         let d = desktop(vec![with(WindowId(10), |w| w.cloaked = true)], WindowId(10));
         assert_eq!(
-            decide_capture(&d),
+            decide_foreground_capture(&d),
             Err(CaptureRefusal::Unsupported("not-placeable"))
         );
         let d = desktop(
@@ -377,7 +526,7 @@ mod tests {
             WindowId(10),
         );
         assert_eq!(
-            decide_capture(&d),
+            decide_foreground_capture(&d),
             Err(CaptureRefusal::Unsupported("not-placeable"))
         );
     }
@@ -395,7 +544,7 @@ mod tests {
                 WindowId(10),
             );
             assert_eq!(
-                decide_capture(&d),
+                decide_foreground_capture(&d),
                 Err(CaptureRefusal::Unsupported("not-placeable")),
                 "{class}"
             );
@@ -408,7 +557,7 @@ mod tests {
         // there, so it would pass the origin check for a target at the origin.
         let d = desktop(vec![with(WindowId(10), |w| w.frame = None)], WindowId(10));
         assert_eq!(
-            decide_capture(&d),
+            decide_foreground_capture(&d),
             Err(CaptureRefusal::Unsupported("not-placeable"))
         );
         let d = desktop(
@@ -418,7 +567,7 @@ mod tests {
             WindowId(10),
         );
         assert_eq!(
-            decide_capture(&d),
+            decide_foreground_capture(&d),
             Err(CaptureRefusal::Unsupported("not-placeable"))
         );
     }
@@ -426,7 +575,7 @@ mod tests {
     #[test]
     fn with_no_foreground_window_nothing_is_captured() {
         let d = desktop(vec![window(WindowId(10))], WindowId(0));
-        assert_eq!(decide_capture(&d), Err(CaptureRefusal::NoWindow));
+        assert_eq!(decide_foreground_capture(&d), Err(CaptureRefusal::NoWindow));
         assert!(d.asked.borrow().is_empty(), "no walk for a window beneath");
     }
 
@@ -461,7 +610,7 @@ mod tests {
         let front = with(WindowId(10), |w| w.zoomed = true);
         let d = desktop(vec![front.clone()], front.hwnd);
         assert!(is_placeable(&front, OWN));
-        assert_eq!(decide_capture(&d), Ok(front));
+        assert_eq!(decide_foreground_capture(&d), Ok(front));
     }
 
     #[test]
@@ -473,7 +622,10 @@ mod tests {
             with(WindowId(2), |w| (w.pid, w.visible) = (OWN, false)),
         ] {
             let d = desktop(vec![own, window(WindowId(10))], WindowId(2));
-            assert_eq!(decide_capture(&d), Err(CaptureRefusal::OwnProcess));
+            assert_eq!(
+                decide_foreground_capture(&d),
+                Err(CaptureRefusal::OwnProcess)
+            );
             assert_eq!(*d.asked.borrow(), [WindowId(2)], "nothing beneath is read");
         }
     }
@@ -557,5 +709,274 @@ mod tests {
             capture(&d, &displays, |_| None).expect("captured").display,
             DisplayId(1)
         );
+    }
+
+    // Full capture, including the tray path.
+
+    fn classified(id: isize, class: &str) -> WindowFacts {
+        with(WindowId(id), |w| w.class_name = class.into())
+    }
+
+    #[test]
+    fn full_capture_respects_the_chosen_foreground_even_if_borderless_tool_or_pinned() {
+        for front in [
+            window(WindowId(10)),
+            with(WindowId(10), |w| w.framed = false),
+            with(WindowId(10), |w| w.tool_window = true),
+            with(WindowId(10), |w| w.topmost = true),
+        ] {
+            let d = desktop(vec![front.clone(), window(WindowId(11))], front.hwnd);
+            assert_eq!(
+                decide_capture(&d),
+                Ok(CaptureOutcome {
+                    window: front,
+                    branch: CaptureBranch::Foreground,
+                    reactivate: false,
+                    reason: "foreground-placeable",
+                })
+            );
+            assert!(!d.walked.get());
+        }
+    }
+
+    #[test]
+    fn full_capture_refuses_unplaceable_foregrounds_without_guessing() {
+        for front in [
+            with(WindowId(2), |w| w.iconic = true),
+            with(WindowId(2), |w| w.cloaked = true),
+            with(WindowId(2), |w| w.visible = false),
+            with(WindowId(2), |w| w.frame = None),
+            with(WindowId(2), |w| w.frame = Some(PxRect::new(5, 5, 5, 400))),
+            classified(2, "Windows.UI.Core.CoreWindow"),
+            classified(2, "XamlExplorerHostIslandWindow"),
+            classified(2, "#32768"),
+        ] {
+            let d = desktop(vec![front, window(WindowId(10))], WindowId(2));
+            assert_eq!(
+                decide_capture(&d),
+                Err(CaptureRefusal::Unsupported("not-placeable"))
+            );
+            assert!(!d.walked.get());
+        }
+    }
+
+    #[test]
+    fn absent_foreground_walks_without_reading_the_null_handle() {
+        let d = desktop(vec![window(WindowId(10))], WindowId(0));
+        assert_eq!(
+            decide_capture(&d),
+            Ok(CaptureOutcome {
+                window: window(WindowId(10)),
+                branch: CaptureBranch::Beneath,
+                reactivate: true,
+                reason: "no-foreground",
+            })
+        );
+        assert_eq!(*d.asked.borrow(), [WindowId(10)]);
+    }
+
+    #[test]
+    fn only_visible_non_minimized_orthant_windows_keep_focus() {
+        for (visible, iconic, reactivate, reason) in [
+            (true, false, false, "orthant-window-in-front"),
+            (false, false, true, "orthant-hidden-window"),
+            (true, true, true, "orthant-hidden-window"),
+        ] {
+            let front = WindowFacts {
+                pid: OWN,
+                visible,
+                iconic,
+                ..classified(2, "tray_icon_app")
+            };
+            let d = desktop(
+                vec![front, window(WindowId(10)), window(WindowId(11))],
+                WindowId(2),
+            );
+            assert_eq!(
+                decide_capture(&d),
+                Ok(CaptureOutcome {
+                    window: window(WindowId(10)),
+                    branch: CaptureBranch::Beneath,
+                    reactivate,
+                    reason,
+                })
+            );
+            assert_eq!(*d.asked.borrow(), [WindowId(2), WindowId(10)]);
+        }
+    }
+
+    #[test]
+    fn taskbars_and_overflow_windows_return_focus_to_the_app_beneath() {
+        for class in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+        ] {
+            let d = desktop(
+                vec![classified(2, class), window(WindowId(10))],
+                WindowId(2),
+            );
+            assert_eq!(
+                decide_capture(&d),
+                Ok(CaptureOutcome {
+                    window: window(WindowId(10)),
+                    branch: CaptureBranch::Beneath,
+                    reactivate: true,
+                    reason: "tray-holds-foreground",
+                }),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
+    fn beneath_skips_tools_borderless_popups_and_unplaceable_windows() {
+        let d = desktop(
+            vec![
+                with(WindowId(2), |w| (w.pid, w.visible) = (OWN, false)),
+                classified(20, "Shell_TrayWnd"),
+                with(WindowId(21), |w| w.tool_window = true),
+                with(WindowId(22), |w| w.framed = false),
+                with(WindowId(23), |w| w.pid = OWN),
+                with(WindowId(24), |w| w.cloaked = true),
+                with(WindowId(25), |w| w.iconic = true),
+                with(WindowId(26), |w| w.frame = None),
+                classified(27, "Windows.UI.Core.CoreWindow"),
+                with(WindowId(28), |w| w.visible = false),
+                window(WindowId(30)),
+            ],
+            WindowId(2),
+        );
+        assert_eq!(decide_capture(&d).unwrap().window.hwnd, WindowId(30));
+    }
+
+    #[test]
+    fn beneath_prefers_non_topmost_over_topmost_and_never_walks_beneath_desktop() {
+        for class in ["Progman", "WorkerW"] {
+            let d = desktop(
+                vec![classified(2, class), window(WindowId(10))],
+                WindowId(2),
+            );
+            assert_eq!(
+                decide_capture(&d),
+                Err(CaptureRefusal::Unsupported("not-placeable"))
+            );
+            assert!(!d.walked.get(), "{class}");
+        }
+
+        let tray = classified(2, "Shell_TrayWnd");
+        let pinned = with(WindowId(15), |w| w.topmost = true);
+        let d = desktop(
+            vec![
+                tray.clone(),
+                pinned.clone(),
+                window(WindowId(10)),
+                window(WindowId(11)),
+            ],
+            WindowId(2),
+        );
+        assert_eq!(decide_capture(&d).unwrap().window.hwnd, WindowId(10));
+        assert_eq!(*d.asked.borrow(), [WindowId(2), WindowId(15), WindowId(10)]);
+
+        for below in [
+            classified(5, "Progman"),
+            with(WindowId(16), |w| w.topmost = true),
+        ] {
+            let d = desktop(vec![tray.clone(), pinned.clone(), below], WindowId(2));
+            assert_eq!(decide_capture(&d).unwrap().window.hwnd, WindowId(15));
+        }
+    }
+
+    #[test]
+    fn nothing_placeable_beneath_refuses_without_attempting_activation() {
+        let d = desktop(
+            vec![
+                with(WindowId(2), |w| (w.pid, w.visible) = (OWN, false)),
+                classified(20, "Shell_TrayWnd"),
+                classified(5, "Progman"),
+            ],
+            WindowId(2),
+        );
+        assert_eq!(decide_capture(&d), Err(CaptureRefusal::NoWindow));
+        let mut log = Vec::new();
+        let result = capture_with_beneath(&d, &[display(1, 0.0, 1920.0)], |_| None, &mut log);
+        assert!(matches!(result, Err(CaptureRefusal::NoWindow)));
+        assert!(d.activations.borrow().is_empty());
+        assert_eq!(
+            log,
+            ["[orthant] capture: branch=none reason=nothing-placeable-beneath"]
+        );
+    }
+
+    #[test]
+    fn capture_log_uses_dwm_edges_for_offset_windows() {
+        let w = with(WindowId(10), |w| {
+            w.frame = Some(PxRect::new(-810, 20, -10, 620))
+        });
+        let d = desktop(vec![w], WindowId(10));
+        let mut log = Vec::new();
+        let c =
+            capture_with_beneath(&d, &[display(1, -1920.0, 1920.0)], |_| None, &mut log).unwrap();
+        assert_eq!(c.frame, WinRect::new(-810.0, 20.0, 800.0, 600.0));
+        assert!(log[0].contains("frame=[-810,20,-10,620]"), "{log:?}");
+    }
+
+    #[test]
+    fn reactivation_is_best_effort_and_uses_the_captured_handle() {
+        for (allowed, outcome) in [(true, "yes"), (false, "refused")] {
+            let mut d = desktop(
+                vec![classified(2, "Shell_TrayWnd"), window(WindowId(10))],
+                WindowId(2),
+            );
+            d.allows_foreground = allowed;
+            let mut log = Vec::new();
+            let displays = [display(1, 0.0, 1920.0), display(3, 1920.0, 2560.0)];
+            let c = capture_with_beneath(
+                &d,
+                &displays,
+                |hwnd| {
+                    assert_eq!(hwnd, WindowId(10));
+                    Some(3)
+                },
+                &mut log,
+            )
+            .expect("captured even if activation is refused");
+            assert_eq!(c.target.hwnd, WindowId(10));
+            assert_eq!(c.app_name, "notepad");
+            assert_eq!(c.display, DisplayId(3));
+            assert_eq!(*d.activations.borrow(), [WindowId(10)]);
+            assert_eq!(
+                log,
+                [format!(
+                    "[orthant] capture: branch=beneath hwnd=0xa class=Notepad pid=200 frame=[0,0,800,600] reactivated={outcome} reason=tray-holds-foreground"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_and_visible_settings_capture_leave_focus_alone() {
+        for (fg, branch, reason) in [
+            (10, "foreground", "foreground-placeable"),
+            (2, "beneath", "orthant-window-in-front"),
+        ] {
+            let d = desktop(
+                vec![with(WindowId(2), |w| w.pid = OWN), window(WindowId(10))],
+                WindowId(fg),
+            );
+            let mut log = Vec::new();
+            let c =
+                capture_with_beneath(&d, &[display(1, 0.0, 1920.0)], |_| None, &mut log).unwrap();
+            assert_eq!(c.target.hwnd, WindowId(10));
+            assert_eq!(c.display, DisplayId(1));
+            assert!(d.activations.borrow().is_empty());
+            assert_eq!(
+                log,
+                [format!(
+                    "[orthant] capture: branch={branch} hwnd=0xa class=Notepad pid=200 frame=[0,0,800,600] reactivated=no reason={reason}"
+                )]
+            );
+        }
     }
 }

@@ -4,11 +4,15 @@
 //! press, and the press stamped from `GetMessageTime` (`PressTick`), not from
 //! when the message was handled. The app's window is message-only.
 
-use orthant_core::chord::{KeyChord, hid, windows_virtual_key};
+#[cfg(test)]
+use orthant_core::chord::hid;
+use orthant_core::chord::{KeyChord, windows_virtual_key};
 use orthant_core::chord::{WINDOWS_OVERLAY_GRABS, WinGrabSpec};
 use orthant_core::log::Sink;
+#[cfg(test)]
 use orthant_core::mods::Mods;
 use orthant_core::platform::{HotkeyId, Hotkeys, NativeEvent, RegisterError};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 /// `MOD_NOREPEAT`: a held chord fires once. Orthant's runner adds it to every
@@ -17,16 +21,18 @@ pub const MOD_NOREPEAT: u32 = 0x4000;
 /// `ERROR_HOTKEY_ALREADY_REGISTERED`: another registration holds the chord.
 pub const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 
-const CTRL_ALT_SHIFT: Mods = Mods {
-    ctrl: true,
+#[cfg(test)]
+const WIN_ALT_SHIFT: Mods = Mods {
+    ctrl: false,
     alt: true,
     shift: true,
-    meta: false,
+    meta: true,
 };
 
-/// The grid summon on Windows: Ctrl+Alt+Shift+G.
+/// The dev grid summon on Windows: Win+Alt+Shift+G.
+#[cfg(test)]
 pub fn summon_chord() -> KeyChord {
-    KeyChord::us(hid::G, CTRL_ALT_SHIFT).expect("G is a bindable key")
+    KeyChord::us(hid::G, WIN_ALT_SHIFT).expect("G is a bindable key")
 }
 
 fn grabs() -> &'static [WinGrabSpec] {
@@ -51,9 +57,10 @@ pub fn pressed_at(now: Instant, queued_ms: u64) -> Instant {
 
 /// The event a `WM_HOTKEY` of registration `id` becomes, if it is one of ours.
 pub fn native_event_for(id: i32, pressed: Instant) -> Option<NativeEvent> {
-    if id == HotkeyId::SUMMON.0 as i32 {
+    let shortcut = HotkeyId(u32::try_from(id).ok()?);
+    if shortcut.is_shortcut() {
         return Some(NativeEvent::Hotkey {
-            id: HotkeyId(id as u32),
+            id: shortcut,
             pressed,
         });
     }
@@ -83,11 +90,11 @@ pub trait Registrar {
     fn unregister(&mut self, id: i32);
 }
 
-/// The app's hotkeys over a [`Registrar`]: the summon chord and the session
-/// grabs.
+/// The app's shortcuts and session grabs over a [`Registrar`].
 pub struct WinHotkeys<R: Registrar, S: Sink> {
     reg: R,
     sink: S,
+    shortcuts: BTreeSet<i32>,
     grabbed: Vec<i32>,
 }
 
@@ -96,6 +103,7 @@ impl<R: Registrar, S: Sink> WinHotkeys<R, S> {
         WinHotkeys {
             reg,
             sink,
+            shortcuts: BTreeSet::new(),
             grabbed: Vec::new(),
         }
     }
@@ -113,19 +121,35 @@ impl<R: Registrar, S: Sink> WinHotkeys<R, S> {
 
 impl<R: Registrar, S: Sink> Hotkeys for WinHotkeys<R, S> {
     fn register(&mut self, id: HotkeyId, chord: &KeyChord) -> Result<(), RegisterError> {
+        if !id.is_shortcut() {
+            return Err(RegisterError::Unregistrable);
+        }
         // The key's meaning under the layout it was recorded on (a recorded
         // chord reaches here unchanged), as Orthant's runner registers it.
         let vk = windows_virtual_key(chord.windows_key()).ok_or(RegisterError::Unregistrable)?;
-        let id = id.0 as i32;
         // Registering a live id replaces its chord.
-        self.reg.unregister(id);
+        self.unregister(id);
         self.reg
-            .register(id, chord.mods.windows_flags() | MOD_NOREPEAT, u32::from(vk))
-            .map_err(register_error)
+            .register(
+                id.0 as i32,
+                chord.mods.windows_flags() | MOD_NOREPEAT,
+                u32::from(vk),
+            )
+            .map_err(register_error)?;
+        self.shortcuts.insert(id.0 as i32);
+        Ok(())
     }
 
     fn unregister(&mut self, id: HotkeyId) {
-        self.reg.unregister(id.0 as i32);
+        if self.shortcuts.remove(&(id.0 as i32)) {
+            self.reg.unregister(id.0 as i32);
+        }
+    }
+
+    fn unregister_all_shortcuts(&mut self) {
+        for id in std::mem::take(&mut self.shortcuts) {
+            self.reg.unregister(id);
+        }
     }
 
     fn grab_overlay_keys(&mut self) -> bool {
@@ -221,7 +245,9 @@ mod win32 {
             let now = Instant::now();
             let press = press_tick_at(now_tick, message_time);
             let pressed = pressed_at(now, now_tick - press);
-            if let Some(event) = native_event_for(wparam.0 as i32, pressed) {
+            if let Ok(id) = i32::try_from(wparam.0)
+                && let Some(event) = native_event_for(id, pressed)
+            {
                 EventWindow::send(hwnd, event);
             }
             return LRESULT(0);
@@ -262,7 +288,7 @@ mod win32 {
                 )
                 .map_err(|e| format!("CreateWindowExW: {e}"))?;
                 Ok(HotkeyHost {
-                    window: EventWindow::new(hwnd, events),
+                    window: EventWindow::new(hwnd, events, 0),
                 })
             }
         }
@@ -691,6 +717,59 @@ mod tests {
     }
 
     #[test]
+    fn unregister_all_shortcuts_leaves_every_overlay_grab_held() {
+        let system = Rc::new(RefCell::new(System::default()));
+        let mut hk = app_on(&system);
+        hk.register(HotkeyId(0), &summon_chord()).unwrap();
+        hk.register(HotkeyId(899), &KeyChord::us(hid::P, WIN_ALT_SHIFT).unwrap())
+            .unwrap();
+        assert!(hk.grab_overlay_keys());
+        hk.unregister_all_shortcuts();
+        assert_eq!(system.borrow().held.len(), 11);
+        for g in grabs() {
+            assert_eq!(
+                system.borrow().held.get(&(g.mods, g.vk)),
+                Some(&("app", g.id))
+            );
+        }
+        hk.release_overlay_keys();
+        assert!(system.borrow().held.is_empty());
+    }
+
+    #[test]
+    fn every_shortcut_id_can_be_registered_and_released_while_grabs_are_live() {
+        let system = Rc::new(RefCell::new(System::default()));
+        let mut hk = app_on(&system);
+        assert!(hk.grab_overlay_keys());
+        let overlay = system.borrow().held.clone();
+        for id in 0..=899 {
+            hk.register(HotkeyId(id), &summon_chord()).unwrap();
+            assert_eq!(
+                system.borrow().held.get(&(0xD, 0x47)),
+                Some(&("app", id as i32))
+            );
+            hk.unregister_all_shortcuts();
+            assert_eq!(system.borrow().held, overlay, "shortcut {id}");
+        }
+    }
+
+    #[test]
+    fn invalid_shortcut_ids_cannot_replace_or_release_a_grab() {
+        let system = Rc::new(RefCell::new(System::default()));
+        let mut hk = app_on(&system);
+        assert!(hk.grab_overlay_keys());
+        let overlay = system.borrow().held.clone();
+        for id in [900, 901, 903, 917, 918, u32::MAX] {
+            assert_eq!(
+                hk.register(HotkeyId(id), &summon_chord()),
+                Err(RegisterError::Unregistrable)
+            );
+            hk.unregister(HotkeyId(id));
+            assert_eq!(system.borrow().held, overlay, "invalid shortcut {id}");
+        }
+    }
+
+    #[test]
     fn a_chord_registers_its_virtual_key_with_no_repeat() {
         let system = Rc::new(RefCell::new(System::default()));
         let mut hk = app_on(&system);
@@ -719,9 +798,24 @@ mod tests {
                 ..
             })
         ));
+        for id in 0..=899 {
+            match native_event_for(id, now) {
+                Some(NativeEvent::Hotkey {
+                    id: actual,
+                    pressed,
+                }) => {
+                    assert_eq!(actual, HotkeyId(id as u32));
+                    assert_eq!(pressed, now);
+                }
+                other => panic!("shortcut {id}: {other:?}"),
+            }
+        }
         for g in grabs() {
             match native_event_for(g.id, now) {
-                Some(NativeEvent::OverlayKey { key, .. }) => assert_eq!(key, g.key, "{}", g.name),
+                Some(NativeEvent::OverlayKey { key, pressed }) => {
+                    assert_eq!(key, g.key, "{}", g.name);
+                    assert_eq!(pressed, now);
+                }
                 other => panic!("{}: {other:?}", g.name),
             }
         }
@@ -729,17 +823,20 @@ mod tests {
             native_event_for(903, now).is_none(),
             "macOS's keypad id has no Windows twin"
         );
-        assert!(native_event_for(0, now).is_none());
+        for id in [i32::MIN, -1, 900, 905, 906, 907, 908, 909, 918, i32::MAX] {
+            assert!(native_event_for(id, now).is_none(), "id {id}");
+        }
     }
 
     #[test]
-    fn the_summon_chord_is_ctrl_alt_shift_g() {
+    fn the_summon_chord_is_win_alt_shift_g() {
         let c = summon_chord();
         assert_eq!(
             orthant_core::chord::windows_virtual_key(c.windows_key()),
             Some(0x47)
         );
-        // MOD_ALT | MOD_CONTROL | MOD_SHIFT, no MOD_WIN.
-        assert_eq!(c.mods.windows_flags(), 0x1 | 0x2 | 0x4);
+        // MOD_ALT | MOD_SHIFT | MOD_WIN, no MOD_CONTROL (avoid AltGr).
+        assert_eq!(c.mods.windows_flags(), 0x1 | 0x4 | 0x8);
+        assert!(!c.mods.ctrl);
     }
 }

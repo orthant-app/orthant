@@ -11,6 +11,10 @@ mod displays;
 mod dpi;
 mod hotkeys;
 #[cfg(target_os = "windows")]
+mod keyboard_layout;
+#[cfg(target_os = "windows")]
+mod login_item;
+#[cfg(target_os = "windows")]
 mod panel;
 mod register;
 #[cfg(target_os = "windows")]
@@ -18,19 +22,36 @@ mod subclass;
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
-pub(crate) use host::{finish_open, handle, start};
+pub(crate) use host::{finish_open, handle, start, track_menu};
 
 #[cfg(target_os = "windows")]
 mod event_window {
     use crate::platform::NativeEvent;
     use async_channel::Sender;
-    use std::{cell::RefCell, collections::HashMap};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        rc::Rc,
+    };
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::DestroyWindow};
+
+    struct Route {
+        sender: Sender<NativeEvent>,
+        quit_msg: u32,
+        menu: Cell<MenuState>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MenuState {
+        Idle,
+        Tracking,
+        QuitPending,
+    }
 
     thread_local! {
         // Keep Rust addresses out of window data. Messages can arrive during
         // creation and destruction too, when the window has no receiver.
-        static SENDERS: RefCell<HashMap<usize,Sender<NativeEvent>>> = RefCell::default();
+        static ROUTES: RefCell<HashMap<usize, Rc<Route>>> = RefCell::default();
     }
 
     /// A hotkey or display watch window owned by this thread.
@@ -38,25 +59,60 @@ mod event_window {
         hwnd: HWND,
     }
     impl EventWindow {
-        pub(super) fn new(hwnd: HWND, events: Sender<NativeEvent>) -> Self {
-            SENDERS.with_borrow_mut(|senders| senders.insert(hwnd.0 as usize, events));
+        pub(super) fn new(hwnd: HWND, sender: Sender<NativeEvent>, quit_msg: u32) -> Self {
+            let route = Rc::new(Route {
+                sender,
+                quit_msg,
+                menu: Cell::new(MenuState::Idle),
+            });
+            ROUTES.with_borrow_mut(|routes| routes.insert(hwnd.0 as usize, route));
             Self { hwnd }
         }
         pub(super) fn handle(&self) -> HWND {
             self.hwnd
         }
+        pub(super) fn request_quit(hwnd: HWND, msg: u32, end_menu: impl FnOnce()) -> bool {
+            let Some(route) = Self::route(hwnd).filter(|r| msg != 0 && r.quit_msg == msg) else {
+                return false;
+            };
+            let _ = route.sender.try_send(NativeEvent::QuitRequested);
+            // The only receiver is inside the menu loop. Wake it and prevent
+            // an earlier buffered click from opening another menu before quit.
+            if route.menu.replace(MenuState::QuitPending) == MenuState::Tracking {
+                end_menu();
+            }
+            true
+        }
+        pub(super) fn track_menu(watch: Option<HWND>, show: impl FnOnce()) {
+            let Some(route) = watch.and_then(Self::route) else {
+                // A failed display watch does not disable the tray.
+                return show();
+            };
+            if route.menu.get() != MenuState::Idle {
+                return;
+            }
+            route.menu.set(MenuState::Tracking);
+            show();
+            if route.menu.get() == MenuState::Tracking {
+                route.menu.set(MenuState::Idle);
+            }
+        }
+        // A native callback can reenter while tracking. Never hold the
+        // thread-local map borrow across a call into Windows.
+        fn route(hwnd: HWND) -> Option<Rc<Route>> {
+            ROUTES
+                .try_with(|routes| routes.try_borrow().ok()?.get(&(hwnd.0 as usize)).cloned())
+                .ok()?
+        }
         pub(super) fn send(hwnd: HWND, event: NativeEvent) {
-            let sender = SENDERS
-                .try_with(|senders| senders.try_borrow().ok()?.get(&(hwnd.0 as usize)).cloned());
-            if let Ok(Some(sender)) = sender {
-                let _ = sender.try_send(event);
+            if let Some(route) = Self::route(hwnd) {
+                let _ = route.sender.try_send(event);
             }
         }
     }
     impl Drop for EventWindow {
         fn drop(&mut self) {
-            let _ =
-                SENDERS.try_with(|senders| senders.borrow_mut().remove(&(self.hwnd.0 as usize)));
+            let _ = ROUTES.try_with(|routes| routes.borrow_mut().remove(&(self.hwnd.0 as usize)));
             // SAFETY: created on this thread and owned until this single destruction.
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
@@ -66,7 +122,10 @@ mod event_window {
 #[cfg(target_os = "windows")]
 mod host {
     use super::displays::DisplayWatch;
-    use super::hotkeys::{self, HotkeyHost, Win32Registrar, WinHotkeys};
+    use super::event_window::EventWindow;
+    use super::hotkeys::{HotkeyHost, Win32Registrar, WinHotkeys};
+    use super::keyboard_layout;
+    use super::login_item::WinLoginItem;
     use super::place;
     use super::win32::{self, SysWin32};
     use super::{dpi, panel, subclass};
@@ -74,22 +133,29 @@ mod host {
     use crate::log::{self, Sink, Stdout};
     use crate::overlay::view::{Notifier, PanelView};
     use crate::overlay::{
-        self, Controller, ControllerConfig, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot,
-        SharedSession, fade_fields, placement_scale, summon_fields,
+        self, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot, SharedSession, fade_fields,
+        placement_scale, summon_fields,
     };
-    use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, Rect};
+    use crate::platform::{
+        DisplayInfo, NativeEvent, Rect, Shell, finish_update, log_login_status, tray::AppTray,
+    };
+    use crate::store::Store;
     use gpui::{
         AnyWindowHandle, App, AppContext, BackgroundExecutor, BorrowAppContext, Bounds,
         DisplayId as GpuiDisplayId, Entity, Global, WindowBackgroundAppearance, WindowBounds,
         WindowKind, WindowOptions, point, px, size,
     };
+    use orthant_core::engine::{AppEngine, AppState, EngineHost};
+    use orthant_core::identity::{AppIdentity, PlatformKind};
     use orthant_core::session::{DisplayId, SessionId};
     use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
+    use orthant_core::tray::TrayEntry;
     use orthant_core::win::capture::{self, WinTarget};
     use orthant_core::win::foreground::{self, ForegroundMove};
     use orthant_core::win::place::{PlacementClock, PlacementTiming, px_rect_for};
     use orthant_core::win::resident::{self, Pool};
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
     use std::{cell::OnceCell, rc::Rc};
     use windows::Win32::Foundation::HWND;
@@ -115,7 +181,11 @@ mod host {
 
     /// The overlay, for the life of the app.
     struct WinOverlay {
-        controller: WinController,
+        engine: WinEngine,
+        shell: Shell,
+        pending_menu: Option<AppTray>,
+        labels: HashMap<u64, String>,
+        _login_item: WinLoginItem,
         events: async_channel::Sender<NativeEvent>,
         flags: Flags,
         watch: Option<ForegroundWatch>,
@@ -125,17 +195,21 @@ mod host {
         pool: Pool<WinPanel>,
         /// The display broadcasts, for the life of the app (Orthant's main
         /// window's `WM_DISPLAYCHANGE` and `SPI_SETWORKAREA`).
-        _displays: Option<DisplayWatch>,
+        displays: Option<DisplayWatch>,
         /// Owns the window the hotkeys are registered on; dropped last.
         _host: HotkeyHost,
     }
 
     impl Global for WinOverlay {}
 
-    /// Logs the display lists, registers the summon chord on a message-only
-    /// window, and keeps the overlay as a global.
-    /// Returns whether the summon chord registered.
-    pub fn start(cx: &mut App, flags: &Flags, events: async_channel::Sender<NativeEvent>) -> bool {
+    pub(crate) fn start(
+        cx: &mut App,
+        flags: &Flags,
+        identity: AppIdentity,
+        store: Store,
+        state: AppState,
+        events: async_channel::Sender<NativeEvent>,
+    ) -> bool {
         match dpi::monitors() {
             Ok(list) => log::line(
                 "displays:",
@@ -153,9 +227,8 @@ mod host {
                 return false;
             }
         };
-        let mut keys = WinHotkeys::new(host.registrar(), Stdout);
-        let summon_registered = register_global(&mut keys);
-        let displays = match DisplayWatch::new(events.clone()) {
+        let keys = WinHotkeys::new(host.registrar(), Stdout);
+        let displays = match DisplayWatch::new(events.clone(), identity.win_quit_message) {
             Ok(watch) => Some(watch),
             Err(error) => {
                 log::line("displays: watch failed", &[("error", error)]);
@@ -164,103 +237,94 @@ mod host {
         };
         // A placed panel's own scale change ends the session too (subclass).
         subclass::set_events(Some(events.clone()));
+        let login_item = WinLoginItem::new(&identity);
+        log_login_status(login_item.status());
         cx.set_global(WinOverlay {
-            controller: Controller::with_config(
+            engine: AppEngine::new(
+                identity,
+                PlatformKind::Windows,
+                state,
                 keys,
-                ControllerConfig {
-                    rect_offset: flags.seed_rect_offset,
-                },
-            )
-            .with_announce(overlay::a11y::announce_path()),
+                flags.seed_rect_offset,
+                overlay::a11y::announce_path(),
+            ),
+            shell: Shell::new(identity, store),
+            pending_menu: None,
+            labels: HashMap::new(),
+            _login_item: login_item,
             events,
             flags: flags.clone(),
             watch: None,
             notifier: None,
             pool: Pool::default(),
-            _displays: displays,
+            displays,
             _host: host,
         });
-        summon_registered
-    }
-
-    type WinController =
-        Controller<WinHotkeys<Win32Registrar, Stdout>, PanelSlot<WinPanel>, WinTarget>;
-
-    /// Registers the summon chord, logging it, at start-up. True when it
-    /// registered.
-    fn register_global(keys: &mut WinHotkeys<Win32Registrar, Stdout>) -> bool {
-        let mut summon_registered = false;
-        let chords = [(HotkeyId::SUMMON, "summon", hotkeys::summon_chord())];
-        for (id, name, chord) in chords {
-            let vk =
-                orthant_core::chord::windows_virtual_key(chord.windows_key()).map_or(-1, i64::from);
-            match keys.register(id, &chord) {
-                Ok(()) => {
-                    summon_registered |= id == HotkeyId::SUMMON;
-                    log::line(
-                        "hotkey: registered",
-                        &[
-                            ("id", name.into()),
-                            ("vk", vk.to_string()),
-                            ("mods", chord.mods.windows_flags().to_string()),
-                        ],
-                    )
-                }
-                Err(error) => log::line(
-                    "hotkey: refused",
-                    &[("id", name.into()), ("error", error.describe())],
-                ),
-            }
-        }
-        summon_registered
-    }
-
-    /// Runs `f` on the controller with the real host, then hands what the
-    /// overlay said to its subscribers.
-    fn with_host(cx: &mut App, f: impl FnOnce(&mut WinController, &mut WinHost)) -> OpenBatch {
-        let mut opens = OpenBatch::default();
-        if !cx.has_global::<WinOverlay>() {
-            return opens;
-        }
-        let events = cx.update_global::<WinOverlay, _>(|overlay, cx| {
-            let WinOverlay {
-                controller,
-                events,
-                flags,
-                watch,
-                notifier,
-                pool,
-                ..
-            } = overlay;
-            let mut host = WinHost {
-                cx,
-                opens: &mut opens,
-                flags,
-                events,
-                watch,
-                notifier,
-                pool,
-            };
-            f(controller, &mut host);
-            controller.take_events()
+        with_host(cx, |engine, host| {
+            let summary = engine.start(host, &mut Stdout);
+            host.shell.ready(summary);
         });
-        overlay::publish(cx, events);
+        true
+    }
+
+    type WinEngine = AppEngine<WinHotkeys<Win32Registrar, Stdout>, PanelSlot<WinPanel>, WinTarget>;
+
+    fn with_host(cx: &mut App, f: impl FnOnce(&mut WinEngine, &mut WinAppHost)) -> OpenBatch {
+        let mut opens = OpenBatch::default();
+        let (events, quit) = cx.update_global::<WinOverlay, _>(|overlay, cx| {
+            let mut host = WinAppHost {
+                cx,
+                shell: &mut overlay.shell,
+                pending_menu: &mut overlay.pending_menu,
+                labels: &mut overlay.labels,
+                opens: &mut opens,
+                flags: &overlay.flags,
+                events: &overlay.events,
+                watch: &mut overlay.watch,
+                notifier: &mut overlay.notifier,
+                pool: &mut overlay.pool,
+            };
+            f(&mut overlay.engine, &mut host);
+            (
+                overlay.engine.take_overlay_events(),
+                overlay.shell.quit_reason,
+            )
+        });
+        finish_update::<WinOverlay>(cx, events, quit);
         opens
     }
 
     pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
-        with_host(cx, |controller, host| {
-            controller.on_event(event, host, &mut Stdout)
+        with_host(cx, |engine, host| {
+            engine.on_event(event, host, Instant::now, &mut Stdout)
         })
     }
 
-    pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) {
-        with_host(cx, |controller, host| {
-            controller.finish_open(id, result, host, &mut Stdout);
-        });
+    pub(crate) fn finish_open(id: SessionId, result: OpenResult, cx: &mut App) -> OpenBatch {
+        with_host(cx, |engine, host| {
+            engine.finish_open(id, result, host, Instant::now, &mut Stdout)
+        })
     }
 
-    struct WinHost<'a> {
+    /// TrackPopupMenu can dispatch native callbacks. Let them queue events
+    /// without holding a GPUI borrow, then restore the tray before dispatch.
+    pub(crate) fn track_menu(cx: &mut gpui::AsyncApp) {
+        let (menu, watch) = cx.update_global::<WinOverlay, _>(|overlay, _| {
+            (
+                overlay.pending_menu.take(),
+                overlay.displays.as_ref().map(DisplayWatch::hwnd),
+            )
+        });
+        if let Some(tray) = menu {
+            EventWindow::track_menu(watch, || tray.show_menu());
+            cx.update_global::<WinOverlay, _>(|overlay, _| overlay.shell.tray = Some(tray));
+        }
+    }
+
+    struct WinAppHost<'a> {
+        shell: &'a mut Shell,
+        pending_menu: &'a mut Option<AppTray>,
+        labels: &'a mut HashMap<u64, String>,
         cx: &'a mut App,
         opens: &'a mut OpenBatch,
         flags: &'a Flags,
@@ -270,7 +334,48 @@ mod host {
         pool: &'a mut Pool<WinPanel>,
     }
 
-    impl PanelHost for WinHost<'_> {
+    impl EngineHost for WinAppHost<'_> {
+        fn active_display(&mut self) -> Option<DisplayInfo> {
+            let mut cursor = POINT::default();
+            // SAFETY: the output pointer is valid. The point is passed by value.
+            let monitor = unsafe {
+                GetCursorPos(&mut cursor).ok()?;
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+            };
+            dpi::display_info(monitor)
+        }
+        fn is_accessibility_trusted(&mut self) -> bool {
+            true
+        }
+        fn sync_tray(&mut self, entries: &[TrayEntry]) {
+            self.shell.sync_tray(entries, self.events);
+        }
+        fn show_tray_menu(&mut self) {
+            *self.pending_menu = self.shell.tray.take();
+        }
+        fn set_ax_polling(&mut self, _: bool) {}
+        fn request_or_open_accessibility(&mut self, _: bool) -> bool {
+            false
+        }
+        fn read_keyboard_labels(&mut self) -> HashMap<u64, String> {
+            self.refresh_keyboard_labels();
+            self.labels.clone()
+        }
+        fn persist_state(&mut self, state: &AppState) {
+            self.shell.persist_state(state);
+        }
+        fn request_quit(&mut self, reason: &'static str) {
+            subclass::set_events(None);
+            for panel in self.pool.drain() {
+                let _ = panel
+                    .handle
+                    .update(self.cx, |_, window, _| window.remove_window());
+            }
+            self.shell.request_quit(reason, self.events);
+        }
+    }
+
+    impl PanelHost for WinAppHost<'_> {
         type Panel = PanelSlot<WinPanel>;
         fn opens_async(&self) -> bool {
             self.opens.session().is_some()
@@ -311,6 +416,7 @@ mod host {
         }
 
         fn end(&mut self) {
+            self.opens.cancel();
             *self.notifier = None;
         }
 
@@ -387,15 +493,15 @@ mod host {
     }
 
     /// Capture and placement over Win32 (`capture`, `place`, `win32`).
-    impl WindowControl for WinHost<'_> {
+    impl WindowControl for WinAppHost<'_> {
         type Target = WinTarget;
 
-        /// The window in front, on the summon's display its monitor names.
+        /// The foreground target or the app beneath a tray or agent window.
         fn capture(
             &mut self,
             displays: &[DisplayInfo],
         ) -> Result<Captured<WinTarget>, CaptureRefusal> {
-            capture::capture(&SysWin32, displays, win32::monitor_id)
+            capture::capture_with_beneath(&SysWin32, displays, win32::monitor_id, &mut Stdout)
         }
 
         /// One foreground task, detached (a dropped GPUI task is cancelled
@@ -448,7 +554,11 @@ mod host {
         }
     }
 
-    impl WinHost<'_> {
+    impl WinAppHost<'_> {
+        fn refresh_keyboard_labels(&mut self) {
+            *self.labels = keyboard_layout::current_labels();
+        }
+
         /// Open a panel if none was parked for this display or the user opted out of reuse.
         fn open_new(
             &mut self,

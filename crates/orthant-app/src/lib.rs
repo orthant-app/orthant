@@ -3,31 +3,117 @@ pub mod flags;
 pub mod log;
 pub mod overlay;
 mod platform;
+pub mod store;
 
 use flags::Flags;
 use gpui::App;
+use orthant_core::engine::AppState;
+use orthant_core::identity::{AppIdentity, PlatformKind};
 use orthant_core::platform::NativeEvent;
+use orthant_core::session::SessionId;
+use overlay::{OpenBatch, OpenResult};
+use platform::single_instance::{SingleInstanceError, SingleInstanceGuard};
+use store::{OsBaseDirs, Store, StorePaths};
 
 #[cfg(target_os = "macos")]
 pub use platform::mac::{accessibility_trusted, request_accessibility};
 
-/// Run one native event at a time, including all of its asynchronous opens.
-pub fn start(cx: &mut App, flags: &Flags) -> bool {
-    let (tx, rx) = async_channel::unbounded::<NativeEvent>();
-    if !platform::start(cx, flags, tx) {
-        return false;
+/// Keep this owner in the outer scope until the GPUI run loop exits.
+pub struct Instance {
+    _guard: SingleInstanceGuard,
+}
+
+pub fn acquire_instance(
+    identity: AppIdentity,
+    paths: &mut StorePaths,
+) -> Result<Option<Instance>, String> {
+    match SingleInstanceGuard::acquire(&identity, paths) {
+        Ok(guard) => Ok(Some(Instance { _guard: guard })),
+        Err(SingleInstanceError::AlreadyRunning) => Ok(None),
+        Err(SingleInstanceError::Io(error)) => Err(error),
     }
+}
+
+pub fn load_store(
+    identity: AppIdentity,
+    paths: StorePaths,
+    _dirs: &OsBaseDirs,
+) -> (Store, AppState) {
+    // Only the store can decide whether automatic migration applies.
+    #[cfg(target_os = "macos")]
+    let legacy = || {
+        Ok(platform::mac::read_persistent_domain(
+            identity.mac_bundle_id,
+        ))
+    };
+    #[cfg(target_os = "windows")]
+    let legacy = || store::legacy::read_windows_defaults(_dirs);
+    let (store, state, _) = Store::load(
+        &identity,
+        PlatformKind::current(),
+        paths,
+        legacy,
+        &mut log::Stdout,
+    );
+    (store, state)
+}
+
+/// Run one native event at a time, including all of its asynchronous opens.
+pub fn start(
+    cx: &mut App,
+    flags: &Flags,
+    identity: AppIdentity,
+    store: Store,
+    state: AppState,
+) -> bool {
+    let (tx, rx) = async_channel::unbounded::<NativeEvent>();
+    // Arm the receiver before the host announces readiness. No callback
+    // runs until this launch update returns to GPUI.
     cx.spawn(async move |cx| {
-        while let Ok(event) = rx.recv().await {
-            let batch = cx.update(|cx| platform::handle(event, cx));
-            if let Some(session) = batch.session() {
-                let result = batch.finish().await;
-                cx.update(|cx| platform::finish_open(session, result, cx));
+        event_pump(rx, |step| match step {
+            PumpStep::Native(event) => {
+                let batch = cx.update(|cx| platform::handle(event, cx));
+                if matches!(event, NativeEvent::TrayClicked) {
+                    platform::track_menu(cx);
+                }
+                batch
             }
-        }
+            PumpStep::Finished(session, result) => {
+                cx.update(|cx| platform::finish_open(session, result, cx))
+            }
+        })
+        .await;
     })
     .detach();
-    true
+    platform::start(cx, flags, identity, store, state, tx)
+}
+
+enum PumpStep {
+    Native(NativeEvent),
+    Finished(SessionId, OpenResult),
+}
+
+async fn event_pump(
+    rx: async_channel::Receiver<NativeEvent>,
+    mut dispatch: impl FnMut(PumpStep) -> OpenBatch,
+) {
+    while let Ok(event) = rx.recv().await {
+        let batch = dispatch(PumpStep::Native(event));
+        drain_open_batches(batch, |id, result| dispatch(PumpStep::Finished(id, result))).await;
+        if rx.is_closed() {
+            break;
+        }
+    }
+}
+
+async fn drain_open_batches(
+    mut batch: OpenBatch,
+    mut finish_open: impl FnMut(SessionId, OpenResult) -> OpenBatch,
+) {
+    while let Some(session) = batch.session() {
+        let result = batch.finish().await;
+        batch = finish_open(session, result);
+    }
 }
 
 /// The `machine=` field of the `started` line, from the target OS.
@@ -41,3 +127,45 @@ pub const MACHINE: &str = if cfg!(target_os = "windows") {
 
 /// The source commit `build.rs` embedded, when git was available at build time.
 pub const SOURCE: Option<&str> = option_env!("ORTHANT_SOURCE");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orthant_core::session::DisplayId;
+
+    #[gpui::test]
+    async fn event_pump_awaits_chained_open_batches(cx: &mut gpui::TestAppContext) {
+        let first = overlay::tests::panel_batch(cx, SessionId(1), Err("failed".into()));
+        let mut completed = Vec::new();
+        drain_open_batches(first, |id, result| {
+            completed.push((id, result));
+            if id == SessionId(1) {
+                overlay::tests::panel_batch(cx, SessionId(2), Ok(()))
+            } else {
+                OpenBatch::default()
+            }
+        })
+        .await;
+        assert_eq!(
+            completed,
+            [
+                (SessionId(1), Err((DisplayId(1), "failed".into()))),
+                (SessionId(2), Ok(())),
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_png_matches_original() {
+        let png: &[u8] = include_bytes!("../assets/tray_icon.png");
+        assert!(png == include_bytes!("../../../assets/tray_icon.png"));
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn tray_ico_matches_original() {
+        let ico: &[u8] = include_bytes!("../assets/tray_icon.ico");
+        assert!(ico == include_bytes!("../../../assets/tray_icon.ico"));
+        assert!(ico.starts_with(&[0, 0, 1, 0]));
+    }
+}

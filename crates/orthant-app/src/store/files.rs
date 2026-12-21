@@ -144,19 +144,23 @@ impl GuardedFile {
             if !same_file(&file, &candidate)? {
                 return Err(invalid("temporary state file changed"));
             }
-            dir.commit(temp, previous.is_some())
+            dir.commit(temp, previous.is_some())?;
+            // Keep the verified reader. Retaining the writer would block
+            // Windows readers that share only read access.
+            Ok(Snapshot {
+                file: candidate,
+                bytes,
+            })
         })();
-        if let Err(error) = result {
-            if dir
+        if result.is_err()
+            && dir
                 .read(temp)
                 .and_then(|current| same_file(&file, &current))
                 .unwrap_or(false)
-            {
-                dir.remove_temp(temp);
-            }
-            return Err(error);
+        {
+            dir.remove_temp(temp);
         }
-        Ok(Snapshot { file, bytes })
+        result
     }
 }
 

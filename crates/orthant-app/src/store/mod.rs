@@ -1386,8 +1386,80 @@ mod tests {
         assert_eq!(fixture.load(None, &mut vec![]).1, state);
         let future = br#"{"schemaVersion":99}"#;
         fs::write(store.state_file(), future).unwrap();
-        assert!(store.save(&state, &mut vec![]).is_err());
+        assert_eq!(
+            store.save(&state, &mut vec![]),
+            Err("state.json changed since load".into())
+        );
         assert_eq!(fs::read(store.state_file()).unwrap(), future);
+    }
+
+    #[test]
+    fn save_rejects_an_identical_replacement_of_the_last_written_state() {
+        let fixture = Fixture::new();
+        let (mut store, mut state, _) = fixture.load(None, &mut vec![]);
+        assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+        let original = fs::read(store.state_file()).unwrap();
+        let replacement = fixture.0.join("replacement");
+        fs::write(&replacement, &original).unwrap();
+        fs::rename(replacement, store.state_file()).unwrap();
+
+        state.settings.grid_rows = 8;
+        assert_eq!(
+            store.save(&state, &mut vec![]),
+            Err("state.json changed since load".into())
+        );
+        assert_eq!(fs::read(store.state_file()).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    fn open_with_read_sharing_only(store: &Store) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(store.state_file())
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_state_allows_read_sharing_only_after_each_save_and_load() {
+        fn check_rows(store: &Store, rows: u32) {
+            let text = io::read_to_string(open_with_read_sharing_only(store)).unwrap();
+            let raw: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(raw["settings"]["gridRows"], rows);
+        }
+
+        let fixture = Fixture::new();
+        let (mut store, mut state, _) = fixture.load(None, &mut vec![]);
+        for rows in [7, 8] {
+            state.settings.grid_rows = rows;
+            assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+            check_rows(&store, rows);
+        }
+        drop(store);
+        let (store, _, report) = fixture.load(None, &mut vec![]);
+        assert_eq!(report, LoadReport::Loaded);
+        check_rows(&store, 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_blocked_replace_preserves_state_cleans_up_and_allows_retry() {
+        let fixture = Fixture::new();
+        let (mut store, mut state, _) = fixture.load(None, &mut vec![]);
+        assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+        let original = fs::read(store.state_file()).unwrap();
+        let reader = open_with_read_sharing_only(&store);
+        state.settings.grid_rows = 8;
+        assert!(store.save(&state, &mut vec![]).is_err());
+        drop(reader);
+        assert_eq!(fs::read(store.state_file()).unwrap(), original);
+        assert_eq!(fs::read_dir(fixture.0.join("dev")).unwrap().count(), 1);
+        assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+        assert_eq!(fixture.load(None, &mut vec![]).1, state);
     }
 
     #[cfg(unix)]

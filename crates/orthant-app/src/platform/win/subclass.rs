@@ -3,7 +3,7 @@
 //!
 //! - `WM_MOUSEACTIVATE`: GPUI answers `MA_ACTIVATE` for every window, on
 //!   purpose, so a click handler never runs while another window is active
-//!   (gpui-pre-windows 0.3.16 `events.rs:91-97`). A panel must never activate,
+//!   (gpui_platform_windows 0.3.0 `events.rs:91-97`). A panel must never activate,
 //!   so the subclass answers `MA_NOACTIVATE` and GPUI never sees the message,
 //!   as Orthant's own panel class does (`windows_overlay_set.cpp:329`).
 //! - `WM_DPICHANGED`: GPUI handles it first (its scale factor, then a move to

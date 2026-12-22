@@ -9,7 +9,7 @@ pub const NO_ACTIVATE_STYLE: Workaround = Workaround {
     class: 'A',
     windows: PANELS,
     assumes: "On the public HWND add WS_EX_NOACTIVATE to WS_EX_TOOLWINDOW | WS_EX_TOPMOST \
-        (gpui-pre-windows 0.3.16 window.rs:501-524). GPUI never rewrites GWL_EXSTYLE. \
+        (gpui_platform_windows 0.3.0 window.rs:501-524). GPUI never rewrites GWL_EXSTYLE. \
         Only fullscreen rewrites GWL_STYLE (window.rs:313-359). The style survives parking.",
 };
 
@@ -17,14 +17,14 @@ pub const POPUP_STYLE: Workaround = Workaround {
     name: "popup-style",
     class: 'A',
     windows: PANELS,
-    assumes: "A PopUp has style zero (gpui-pre-windows 0.3.16 window.rs:501-502). \
+    assumes: "A PopUp has style zero (gpui_platform_windows 0.3.0 window.rs:501-502). \
         Windows supplies a caption and GPUI restores only the top after DefWindowProcW \
         (events.rs:779-800), insetting the client. Set WS_POPUP and clear WS_CAPTION | WS_SYSMENU \
         like windows_overlay_set.cpp, then SWP_FRAMECHANGED. GPUI caches that old frame \
         (window.rs:1420-1437) until events.rs:888 or 1233. No stale readers apply. Initial \
         placement (window.rs:589) precedes restyling and is never activated. We never resize \
         (window.rs:678) or call calculate_window_bounds (window.rs:230) for fullscreen \
-        or a cascade (explicit bounds, gpui-pre 0.3.16 window.rs:1901-1919). WM_GETMINMAXINFO \
+        or a cascade (explicit bounds, gpui 0.3.0 window.rs:1967-1985). WM_GETMINMAXINFO \
         returns early without window_min_size (events.rs:211-221).",
 };
 
@@ -33,7 +33,7 @@ pub const MOUSE_ACTIVATE_SUBCLASS: Workaround = Workaround {
     class: 'B',
     windows: PANELS,
     assumes: "The subclass pre-empts the intentional MA_ACTIVATE in \
-        gpui-pre-windows 0.3.16 events.rs:91-97 with MA_NOACTIVATE. GPUI keeps its own \
+        gpui_platform_windows 0.3.0 events.rs:91-97 with MA_NOACTIVATE. GPUI keeps its own \
         window procedure and GWLP_USERDATA (window.rs:1453-1512). Remove on WM_NCDESTROY.",
 };
 
@@ -41,7 +41,7 @@ pub const REFIT_AFTER_DPI_CHANGE: Workaround = Workaround {
     name: "refit-after-dpi-change",
     class: 'B',
     windows: PANELS,
-    assumes: "DefSubclassProc lets gpui-pre-windows 0.3.16 events.rs:877-949 set \
+    assumes: "DefSubclassProc lets gpui_platform_windows 0.3.0 events.rs:877-949 set \
         the scale and apply the non-maximized suggested rectangle first. Then refit the \
         work area. WM_SIZE updates renderer and logical size synchronously (events.rs:226-274). \
         The initial placement needs bounds_changed after show.",
@@ -51,11 +51,11 @@ pub const PLACE_ON_WORK_AREA: Workaround = Workaround {
     name: "place-on-work-area",
     class: 'B',
     windows: PANELS,
-    assumes: "gpui-pre-windows 0.3.16 window.rs:558-601 creates at CW_USEDEFAULT and \
+    assumes: "gpui_platform_windows 0.3.0 window.rs:558-601 creates at CW_USEDEFAULT and \
         saves show=false placement for activate, which calls SendInput and SetForegroundWindow \
         (window.rs:835-886). Use SetWindowPos with SWP_NOACTIVATE and HWND_TOPMOST. Resize and \
-        move callbacks can miss the borrowed app in open_window (gpui-pre 0.3.16 window.rs:2395-2416, \
-        app/async_context.rs:88-98). After show call bounds_changed (window.rs:3384-3405). \
+        move callbacks can miss the borrowed app in open_window (gpui 0.3.0 window.rs:2461-2482, \
+        app/async_context.rs:88-98). After show call bounds_changed (window.rs:3451-3472). \
         The backend now defers display changes (events.rs:962-976), but moved still runs \
         synchronously (events.rs:177-208). Replay only the final WM_MOVE from the message \
         loop after placement (held_move.rs).",
@@ -66,14 +66,14 @@ pub const SHOW_NO_ACTIVATE: Workaround = Workaround {
     class: 'A',
     windows: PANELS,
     assumes: "ShowWindow(SW_SHOWNOACTIVATE) after overrides and placement matches \
-        the focus=false command in gpui-pre-windows 0.3.16 window.rs:590-601. Never activate.",
+        the focus=false command in gpui_platform_windows 0.3.0 window.rs:590-601. Never activate.",
 };
 
 pub const DISMISS_ON_DPI_CHANGE: Workaround = Workaround {
     name: "dismiss-on-dpi-change",
     class: 'B',
     windows: PANELS,
-    assumes: "Observes only after gpui-pre-windows 0.3.16 events.rs:877-949 and refit. \
+    assumes: "Observes only after gpui_platform_windows 0.3.0 events.rs:877-949 and refit. \
         WM_DPICHANGED during initial placement precedes the placed mark. Later changes invalidate \
         the layout and end the session, including when the host must rebuild parked windows.",
 };
@@ -88,10 +88,10 @@ pub const HOVER_EDGE_ENTRY: Workaround = Workaround {
     class: 'A',
     windows: "each overlay panel: read in the panel view's paint and before its press handler \
         (overlay/view.rs, overlay/input.rs hover_entered); Windows only",
-    assumes: "gpui-pre-windows 0.3.16 suppresses identical moves without a button \
+    assumes: "gpui_platform_windows 0.3.0 suppresses identical moves without a button \
         (events.rs:376-383), yet the position survives a leave (events.rs:399-413). \
         Work around this upstream bug with the rising edge of is_window_hovered, set first \
-        (events.rs:355,1468-1488, gpui-pre 0.3.16 window.rs:2499-2515,3600-3613).",
+        (events.rs:355,1468-1488, gpui 0.3.0 window.rs:2565-2581,3667-3680).",
 };
 
 const RESIDENT_PANELS: &str = "each overlay panel by default, unless --per-summon-panels is set";
@@ -102,8 +102,8 @@ pub const RESIDENT_HIDE: Workaround = Workaround {
     class: 'A',
     windows: RESIDENT_PANELS,
     assumes: "DWMWA_CLOAK then ShowWindow(SW_HIDE) hides the last composition frame \
-        (gpui-pre-d3d11 0.3.16 directx_renderer.rs:1413). Close on cloak failure. \
-        gpui-pre-windows 0.3.16 hides on destruction (window.rs:634), shows only at creation \
+        (gpui_renderer_d3d11 0.3.0 directx_renderer.rs:1413). Close on cloak failure. \
+        gpui_platform_windows 0.3.0 hides on destruction (window.rs:634), shows only at creation \
         or activation (window.rs:590-601,835-886). It reads DWMWA_CLOAKED (window.rs:1733-1751). \
         Vsync still invalidates hidden windows (platform.rs:488-515) but drops frame signals.",
 };
@@ -115,12 +115,12 @@ pub const RESIDENT_SHOW: Workaround = Workaround {
     class: 'A',
     windows: RESIDENT_PANELS,
     assumes: "After matching monitor set, work area, HWND rect and DPI, replace_root \
-        (gpui-pre 0.3.16 window.rs:2933-2946) refreshes a new view. SetWindowPos with \
+        (gpui 0.3.0 window.rs:3000-3013) refreshes a new view. SetWindowPos with \
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE then ShowWindow(SW_SHOWNOACTIVATE). \
-        gpui-pre-windows 0.3.16 events.rs:1283-1293 asks for a draw on show. A borrowed app \
+        gpui_platform_windows 0.3.0 events.rs:1283-1293 asks for a draw on show. A borrowed app \
         cannot be updated (app/async_context.rs:93). Vsync still invalidates cloaked windows \
         (platform.rs:488-515), which can request a frame without a signal (events.rs:1409-1418). \
-        Signal after draw and present (window.rs:2306-2308,3201-3206). Lift DWMWA_CLOAK \
+        Signal after draw and present (window.rs:2372-2374,3268-3273). Lift DWMWA_CLOAK \
         only for the same root. Remove on failure or timeout before rollback \
         (app.rs:3562-3566).",
 };
@@ -176,7 +176,7 @@ mod tests {
             .into_iter()
             .chain([HOVER_EDGE_ENTRY, RESIDENT_HIDE, RESIDENT_SHOW]);
         for row in registered {
-            assert!(row.assumes.contains("0.3.16"), "{}", row.name);
+            assert!(row.assumes.contains("0.3.0"), "{}", row.name);
             assert!(!row.name.contains("settings"));
             assert!(row.windows.starts_with("each overlay panel"));
         }
@@ -274,7 +274,7 @@ mod tests {
             "SetWindowPos, then the show"
         );
         assert!(
-            show.contains("replace_root") && show.contains("window.rs:2306-2308"),
+            show.contains("replace_root") && show.contains("window.rs:2372-2374"),
             "a fresh view, uncloaked after its present"
         );
         assert!(

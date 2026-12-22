@@ -1,6 +1,6 @@
 //! The overlay panel's overrides. GPUI opens every `WindowKind::PopUp` as its
 //! private class `GPUIPanel`, which answers yes to `canBecomeKeyWindow` and
-//! `canBecomeMainWindow` (gpui-pre-macos 0.3.16 `window.rs:423-430`), titled,
+//! `canBecomeMainWindow` (gpui_platform_macos 0.3.0 `window.rs:423-430`), titled,
 //! at level 101. Orthant's panel refuses key and main status, is borderless,
 //! and floats (`macos/Runner/OverlayPanel.swift`).
 //!
@@ -54,7 +54,7 @@ pub const BORDERLESS: Workaround = Workaround {
         needsPanelToBecomeKey (configure checks the first with isKindOfClass: NSPanel and skips \
         this override, logged, when it fails: the non-activating bit is valid only on an NSPanel). \
         GPUI opens a PopUp titled, full-size-content and non-activating, and reads the \
-        style mask for fullscreen and content layout (window.rs:936, 957, 1353, 2144, 3859), \
+        style mask for fullscreen and content layout (window.rs:936, 957, 1353, 2144, 3874), \
         which do not require a titlebar. The traffic-light code finds no buttons and \
         returns. The non-activating bit is kept, never toggled after init.",
 };
@@ -101,9 +101,9 @@ pub const NO_FILE_DROPS: Workaround = Workaround {
     name: "no-file-drops",
     class: 'A',
     windows: OVERLAY_PANELS,
-    assumes: "gpui-pre-macos 0.3.16 registers file drops once on the window at creation \
-        (window.rs:1129-1133). A Finder drop sends Submit (window.rs:4077-4085), which calls \
-        cx.activate(true) even on nonactivating panels (gpui-pre 0.3.16 window.rs:6637-6639). \
+    assumes: "gpui_platform_macos 0.3.0 registers file drops once on the window at creation \
+        (window.rs:1129-1133). A Finder drop sends Submit (window.rs:4092-4100), which calls \
+        cx.activate(true) even on nonactivating panels (gpui 0.3.0 window.rs:6697-6699). \
         Unregister on this window before AppKit can deliver the drag.",
 };
 
@@ -115,8 +115,8 @@ pub const CLEAR_BACKGROUND: Workaround = Workaround {
     class: 'A',
     windows: OVERLAY_PANELS,
     assumes: "GPUI sets a transparent window's opacity and background once, in \
-        set_background_appearance from Window::new (gpui-pre 0.3.16 window.rs:1971; \
-        gpui-pre-macos 0.3.16 window.rs:1958-1974): setOpaque NO and a black background at \
+        set_background_appearance from Window::new (gpui 0.3.0 window.rs:2037; \
+        gpui_platform_macos 0.3.0 window.rs:1958-1974): setOpaque NO and a black background at \
         alpha 0.0001 rather than clearColor, \"to avoid broken shadow\". It sets them again only \
         through Window::set_background_appearance, which the app never calls, and these panels \
         have no shadow (no-shadow). This sets setOpaque NO and [NSColor clearColor], Orthant's \

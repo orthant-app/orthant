@@ -27,7 +27,7 @@ pub struct Step {
 /// `was` to `is` is the pointer entering the panel: on Windows only, and only
 /// from false to true. GPUI on Windows drops a move with no button held at
 /// the position the window last recorded, and keeps that record across a
-/// leave (gpui-pre-windows 0.3.16 events.rs:376-383, 399-413), so a pointer
+/// leave (gpui_platform_windows 0.3.0 events.rs:376-383, 399-413), so a pointer
 /// that leaves a panel and comes back to the same pixel dispatches no move;
 /// but GPUI sets the flag before that check (events.rs:355, 1468-1488) and
 /// redraws. Flutter's embedder re-adds the pointer there, and its

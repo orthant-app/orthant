@@ -366,7 +366,7 @@ struct MacAppHost<'a> {
 
 /// A panel off screen at once (`orderOut:`), sent only from inside the panel's
 /// window update, which runs only while the window lives: GPUI closes a removed window
-/// only on a later turn of its executor (gpui-pre-macos 0.3.16
+/// only on a later turn of its executor (gpui_platform_macos 0.3.0
 /// `window.rs:1491-1501`, `Drop` spawns the `close`), and a panel still
 /// ordered in until then can be made key if the app activates meanwhile.
 fn order_out(native: &panel::NativePanel) {

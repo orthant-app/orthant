@@ -1,7 +1,8 @@
 //! Window tests use GPUI's test platform, including its simulated clock.
 use gpui::{
-    App, AppContext, Context, HeadlessAppContext, Modifiers, MouseButton, PlatformTextSystem,
-    Render, TestAppContext, TestDispatcher, VisualTestContext, Window, point, px, size,
+    App, AppContext, Context, HeadlessAppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    PlatformTextSystem, Render, TestAppContext, TestDispatcher, VisualTestContext, Window, point,
+    px, size,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ impl TestWindow {
         let window = app.open_window(size(px(width), px(height)), build);
         let mut cx = VisualTestContext::from_window(window.into(), &app);
         cx.simulate_accessibility_activation();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         Self { cx, pressed: None }
     }
 
@@ -67,6 +70,7 @@ impl TestWindow {
         Node::read(&tree.root, &mut tree.nodes)
     }
 
+    /// If selectors repeat, GPUI keeps only the last match.
     pub fn bounds(&mut self, selector: &'static str) -> [f32; 4] {
         let bounds = self
             .cx
@@ -82,9 +86,15 @@ impl TestWindow {
     }
 
     pub fn press(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
+        let os = self.cx.read(|cx| cx.platform_info().os);
+        for key in keys.split(' ') {
+            self.cx.simulate_keystrokes(key);
+            let keystroke = Keystroke::parse_with_os(key, os).unwrap();
+            self.cx.simulate_event(KeyUpEvent { keystroke });
+        }
     }
 
+    /// GPUI sends an empty key-down at each end and types spaces as " ", not "space".
     pub fn type_text(&mut self, text: &str) {
         self.cx.simulate_input(text);
     }
@@ -117,13 +127,24 @@ impl TestWindow {
         self.mouse(Mouse::Up, at);
     }
 
+    /// GPUI resets the pointer to (0, 0), so move it again to test hover.
     pub fn resize(&mut self, (width, height): (f32, f32)) {
         self.cx.simulate_resize(size(px(width), px(height)));
         self.cx.run_until_parked();
     }
 
-    pub fn wait(&mut self, time: Duration) {
-        self.cx.executor().advance_clock(time);
+    pub fn wait(&mut self, mut time: Duration) {
+        while !time.is_zero() {
+            let step = time.min(Duration::from_millis(16));
+            self.cx.executor().advance_clock(step);
+            // Drain only queued callbacks. GPUI's test mode draws dirty windows on update.
+            self.update(|window, cx| {
+                if window.is_visible() {
+                    window.simulate_next_frame(cx);
+                }
+            });
+            time -= step;
+        }
     }
 }
 
@@ -235,18 +256,25 @@ pub(crate) fn picture<V: Render>(
         Arc::new(()),
         gpui_platform::current_headless_renderer,
     );
-    let window = cx
-        .open_window(size(px(width), px(height)), |window, cx| {
-            cx.new(|cx| build(window, cx))
-        })
-        .inspect_err(|err| eprintln!("Cannot open off-screen window: {err:#}"))
-        .ok()?;
+    let window = match cx.open_window(size(px(width), px(height)), |window, cx| {
+        cx.new(|cx| build(window, cx))
+    }) {
+        Ok(window) => window,
+        Err(err) => {
+            // GPUI 0.3 reports a missing Metal device as an untyped error.
+            if cfg!(target_os = "macos")
+                && err.root_cause().to_string() == "accessing a compatible Metal device"
+            {
+                return None;
+            }
+            panic!("Cannot open off-screen window: {err:#}");
+        }
+    };
     cx.simulate_window_scale_factor_change(window.into(), scale);
     cx.run_until_parked();
     let image = cx
         .capture_screenshot(window.into())
-        .inspect_err(|err| eprintln!("Cannot capture off-screen window: {err:#}"))
-        .ok()?;
+        .unwrap_or_else(|err| panic!("Cannot capture off-screen window: {err:#}"));
     Some(Picture {
         width: image.width(),
         height: image.height(),
@@ -284,7 +312,7 @@ mod tests {
         AccessibleAction, Empty, FocusHandle, FontRun, IntoElement, Role, div, font, prelude::*,
         px, rgb,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     #[test]
@@ -327,6 +355,7 @@ mod tests {
                         .aria_toggled(gpui::Toggled::Mixed)
                         .on_a11y_action(AccessibleAction::Click, |_, _, _| {}),
                 )
+                .child(div().id("other").role(Role::Button).aria_label("Other"))
         }
     }
 
@@ -341,6 +370,12 @@ mod tests {
         assert_eq!(button.toggled.as_deref(), Some("Mixed"));
         assert_eq!(button.number, Some(2.0));
         assert_eq!(button.texts(), ["Press", "Details", "Two"]);
+        let labels: Vec<_> = tree
+            .all("Button")
+            .into_iter()
+            .map(|node| node.label.as_str())
+            .collect();
+        assert_eq!(labels, ["Press", "Other"]);
     }
 
     #[test]
@@ -366,7 +401,7 @@ mod tests {
     impl Render for Target {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let keys = self.counts.clone();
-            let mouse = self.counts.clone();
+            let counts = self.counts.clone();
             div().size_full().child(
                 div()
                     .id("target")
@@ -379,9 +414,28 @@ mod tests {
                             keys.typed.set(keys.typed.get() + 1);
                         }
                     })
-                    .on_click(move |_, _, _| mouse.clicks.set(mouse.clicks.get() + 1)),
+                    .on_click(move |_, _, _| counts.clicks.set(counts.clicks.get() + 1)),
             )
         }
+    }
+
+    #[test]
+    fn opening_delivers_focus() {
+        let focused = Rc::new(Cell::new(0));
+        let observed = focused.clone();
+        let _window = TestWindow::open((100.0, 100.0), move |window, cx| {
+            let focus = cx.focus_handle();
+            cx.on_focus(&focus, window, move |_, _, _| {
+                observed.set(observed.get() + 1)
+            })
+            .detach();
+            focus.focus(window, cx);
+            Target {
+                focus,
+                counts: Rc::default(),
+            }
+        });
+        assert_eq!(focused.get(), 1);
     }
 
     #[test]
@@ -398,6 +452,9 @@ mod tests {
         });
         window.press("space");
         assert_eq!(counts.spaces.get(), 1);
+        assert_eq!(counts.clicks.replace(0), 1);
+        window.press("enter space");
+        assert_eq!(counts.clicks.replace(0), 2);
         window.type_text("字");
         assert_eq!(counts.typed.get(), 1);
         window.mouse(Mouse::Move, (20.0, 20.0));
@@ -408,6 +465,64 @@ mod tests {
         assert_eq!(counts.clicks.get(), 1);
         window.click((41.0, 20.0));
         assert_eq!(counts.clicks.get(), 1);
+    }
+
+    #[test]
+    fn wait_animates_then_leaves_a_hidden_window_idle() {
+        use gpui::{Animation, AnimationExt};
+        struct Frames(Rc<Cell<usize>>);
+        impl Render for Frames {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full().child(
+                    div()
+                        .debug_selector(|| "bar".into())
+                        .h(px(10.0))
+                        .with_animation(
+                            "grow",
+                            Animation::new(Duration::from_millis(300)),
+                            |bar, progress| bar.w(px(100.0 * progress)),
+                        ),
+                )
+            }
+        }
+
+        let draws = Rc::new(Cell::new(0));
+        let observed = draws.clone();
+        let mut window = TestWindow::open((100.0, 100.0), move |_, _| Frames(observed));
+        window.wait(Duration::from_millis(300));
+        assert_eq!(window.bounds("bar")[2], 100.0);
+        window
+            .cx
+            .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        let before = draws.get();
+        window.wait(Duration::from_secs(10));
+        assert_eq!(draws.get(), before);
+    }
+
+    #[test]
+    fn wait_delivers_requested_frames() {
+        let mut window = TestWindow::open((100.0, 100.0), |_, _| Empty);
+        let times = Rc::new(RefCell::new(Vec::new()));
+        let recorded = times.clone();
+        window.update(|window, cx| {
+            let start = cx.background_executor().now();
+            window.on_next_frame(move |window, cx| {
+                recorded
+                    .borrow_mut()
+                    .push(cx.background_executor().now() - start);
+                window.on_next_frame(move |_, cx| {
+                    recorded
+                        .borrow_mut()
+                        .push(cx.background_executor().now() - start);
+                });
+            });
+        });
+        window.wait(Duration::from_millis(17));
+        assert_eq!(
+            *times.borrow(),
+            [Duration::from_millis(16), Duration::from_millis(17)]
+        );
     }
 
     #[test]
@@ -451,5 +566,9 @@ mod tests {
         assert_eq!(image.pixel(10, 10), [255, 0, 0, 255]);
         assert_eq!(image.pixel(30, 30), [255; 4]);
         image.save("swatch");
+
+        let image = picture((30.0, 20.0), 1.0, |_, _| Swatch)
+            .expect("off-screen rendering should be available at 1x");
+        assert_eq!((image.width, image.height), (30, 20));
     }
 }

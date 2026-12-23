@@ -4,6 +4,7 @@ pub mod log;
 pub mod overlay;
 mod platform;
 pub mod store;
+mod ui;
 
 use flags::Flags;
 use gpui::App;

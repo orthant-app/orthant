@@ -19,6 +19,7 @@ pub(crate) mod languages;
 mod login_item;
 mod monitors;
 mod panel;
+pub(crate) mod window;
 
 use crate::flags::Flags;
 use crate::log::{self, Sink};

@@ -194,11 +194,15 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         summary
     }
 
-    fn sync_tray(&self, host: &mut impl EngineHost) {
-        let strings = Strings {
+    pub fn strings(&self) -> Strings {
+        Strings {
             lang: Lang::En,
             app: self.identity.display_name,
-        };
+        }
+    }
+
+    fn sync_tray(&self, host: &mut impl EngineHost) {
+        let strings = self.strings();
         let label = combo_label_for(
             &self.state.bindings,
             &SHOW_GRID,
@@ -212,7 +216,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             self.identity,
             self.platform,
             TrayCapabilities {
-                has_settings_ui: false,
+                has_settings_ui: true,
                 has_updater: false,
             },
             self.permission_granted,

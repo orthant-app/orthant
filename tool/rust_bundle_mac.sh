@@ -22,6 +22,16 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/OrthantDev.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/OrthantDev"
+
+icons=macos/Runner/Assets.xcassets/AppIcon.appiconset
+iconset="$stage/AppIcon.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+  cp "$icons/app_icon_${size}.png" "$iconset/icon_${size}x${size}.png"
+  cp "$icons/app_icon_$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
+done
+iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -29,6 +39,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleIdentifier</key><string>$bundle_id</string>
   <key>CFBundleName</key><string>OrthantDev</string>
+  <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>zh-HK</string>
+  </array>
   <key>CFBundleExecutable</key><string>OrthantDev</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.0.0</string>

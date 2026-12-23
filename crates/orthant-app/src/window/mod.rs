@@ -1,0 +1,602 @@
+//! One reusable window. Only the foreground receiver calls the native adapter.
+mod dev_page;
+
+use crate::log;
+use crate::ui::theme::{Theme, color};
+use gpui::{
+    App, AsyncApp, Context, FocusHandle, Global, IntoElement, Render, Task, Window, WindowHandle,
+    WindowOptions, canvas, div, prelude::*,
+};
+use orthant_core::identity::PlatformKind;
+use orthant_core::reveal::{Reveal, Wait};
+use std::rc::Rc;
+use std::time::Instant;
+
+pub(crate) enum Content {
+    Dev(u8),
+}
+
+pub(crate) struct Setup {
+    pub platform: PlatformKind,
+    pub options: fn(&App) -> WindowOptions,
+    pub adopt: fn(&mut Window, &mut App) -> Rc<dyn Native>,
+}
+
+pub(crate) trait Native {
+    fn show_concealed(&self);
+    fn reveal(&self);
+    fn bring_forward(&self);
+    fn hide(&self);
+    fn say(&self, text: &str) -> Result<(), String>;
+}
+
+// Keep the window off screen until the Windows adapter takes over.
+#[cfg(target_os = "windows")]
+pub(crate) const WINDOWS_SETUP: Setup = {
+    struct Hidden;
+
+    impl Native for Hidden {
+        fn show_concealed(&self) {}
+        fn reveal(&self) {}
+        fn bring_forward(&self) {}
+        fn hide(&self) {}
+        fn say(&self, _: &str) -> Result<(), String> {
+            Err("no-window".into())
+        }
+    }
+
+    Setup {
+        platform: PlatformKind::Windows,
+        options: |_| WindowOptions {
+            show: false,
+            focus: false,
+            ..WindowOptions::default()
+        },
+        adopt: |_, _| Rc::new(Hidden),
+    }
+};
+
+enum Request {
+    Show(Content, Instant),
+    Update(Content),
+    Hide(&'static str),
+    Say(String),
+    Painted(u64),
+    Submitted(u64),
+    Expired(Wait),
+}
+
+struct Queue(async_channel::Sender<Request>);
+impl Global for Queue {}
+
+fn enqueue(cx: &App, request: Request) {
+    let _ = cx.global::<Queue>().0.try_send(request);
+}
+
+pub(crate) fn install(cx: &mut App, setup: Setup) {
+    let (tx, rx) = async_channel::unbounded();
+    cx.set_global(Queue(tx));
+    cx.spawn(async move |cx| {
+        let mut window = None;
+        while let Ok(request) = rx.recv().await {
+            if window.is_none() && matches!(request, Request::Show(..)) {
+                window = Live::open(cx, &setup).await;
+            }
+            if let Some(window) = &mut window {
+                window.receive(request, cx);
+            }
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn show(cx: &mut App, content: Content) {
+    // Include the cost of creating the window on its first opening.
+    enqueue(cx, Request::Show(content, cx.background_executor().now()));
+}
+
+#[allow(dead_code)] // Used by the screens.
+pub(crate) fn update(cx: &mut App, content: Content) {
+    enqueue(cx, Request::Update(content));
+}
+
+#[allow(dead_code)] // Used by the engine.
+pub(crate) fn hide(cx: &mut App) {
+    enqueue(cx, Request::Hide("engine"));
+}
+
+#[allow(dead_code)] // Used by the screens.
+pub(crate) fn say(cx: &mut App, text: String) {
+    enqueue(cx, Request::Say(text));
+}
+
+struct Root {
+    focus: FocusHandle,
+    content: Option<Content>,
+    first_picture: Option<u64>,
+    submit_on_paint: bool,
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div().size_full().track_focus(&self.focus);
+        let Some(content) = &self.content else {
+            return root;
+        };
+        let page = match content {
+            Content::Dev(index) => dev_page::page(*index),
+        };
+        let mut root = root
+            .bg(color(Theme::get(cx).tokens.window_background))
+            .child(page);
+        if let Some(generation) = self.first_picture {
+            let submit = self.submit_on_paint;
+            if submit {
+                self.first_picture = None;
+            }
+            // Last in paint order. As in the grid, defer runs after this
+            // frame request's present, before GPUI releases its app borrow.
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, (), window, cx| {
+                        enqueue(cx, Request::Painted(generation));
+                        if submit {
+                            window.defer(cx, move |_, cx| {
+                                enqueue(cx, Request::Submitted(generation))
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+        }
+        root
+    }
+}
+
+struct Live {
+    handle: WindowHandle<Root>,
+    native: Rc<dyn Native>,
+    reveal: Reveal,
+    shown: Instant,
+    deadline: Option<Task<()>>,
+    sentences: Vec<String>,
+}
+
+impl Live {
+    async fn open(cx: &mut AsyncApp, setup: &Setup) -> Option<Self> {
+        let options = cx.update(|cx| (setup.options)(cx));
+        // GPUI draws once inside open_window without presenting. Keep that
+        // draw empty, and start watching for a picture only after placement.
+        let handle = match cx
+            .open_window(options, |window, cx| {
+                window.on_window_should_close(cx, |_, cx| {
+                    enqueue(cx, Request::Hide("close"));
+                    false
+                });
+                cx.new(|cx| Root {
+                    focus: cx.focus_handle(),
+                    content: None,
+                    first_picture: None,
+                    submit_on_paint: false,
+                })
+            })
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::line("window: open failed", &[("error", error.to_string())]);
+                return None;
+            }
+        };
+        let native = handle
+            .update(cx, |_, window, cx| (setup.adopt)(window, cx))
+            .ok()?;
+        Some(Self {
+            handle,
+            native,
+            reveal: Reveal::new(setup.platform),
+            shown: cx.background_executor().now(),
+            deadline: None,
+            sentences: Vec::new(),
+        })
+    }
+
+    fn receive(&mut self, request: Request, cx: &mut AsyncApp) {
+        match request {
+            Request::Show(content, requested) => {
+                if let Some(wait) = self.reveal.show() {
+                    self.shown = requested;
+                    log::line(
+                        "window: shown",
+                        &[
+                            ("screen", "dev".into()),
+                            ("tab", "-".into()),
+                            ("gen", wait.generation.to_string()),
+                        ],
+                    );
+                    self.native.show_concealed();
+                    self.wait(wait, cx);
+                    self.set_content(Some(content), Some(wait.generation), cx);
+                } else {
+                    log::line("window: forward", &[("screen", "dev".into())]);
+                    self.set_content(Some(content), None, cx);
+                    self.native.bring_forward();
+                }
+            }
+            Request::Update(content) => {
+                if self.reveal.is_up() {
+                    self.set_content(Some(content), None, cx);
+                }
+            }
+            Request::Hide(by) => {
+                if self.reveal.is_up() {
+                    self.reveal.hide();
+                    self.deadline = None;
+                    self.sentences.clear();
+                    self.native.hide();
+                    self.set_content(None, None, cx);
+                    log::line("window: hidden", &[("by", by.into())]);
+                }
+            }
+            Request::Say(text) => {
+                if self.reveal.is_revealed() {
+                    self.say(text);
+                } else if self.reveal.is_up() {
+                    self.sentences.push(text);
+                }
+            }
+            Request::Painted(generation) => {
+                if let Some(wait) = self.reveal.painted(generation) {
+                    self.wait(wait, cx);
+                }
+            }
+            Request::Submitted(generation) => {
+                if self.reveal.submitted(generation) {
+                    self.reveal("frame", cx);
+                }
+            }
+            Request::Expired(wait) => {
+                if self.reveal.expired(wait) {
+                    self.reveal("deadline", cx);
+                }
+            }
+        }
+    }
+
+    fn set_content(&self, content: Option<Content>, first: Option<u64>, cx: &mut AsyncApp) {
+        self.handle
+            .update(cx, |root, window, cx| {
+                if let Some(generation) = first {
+                    root.focus.focus(window, cx);
+                    root.first_picture = first;
+                    root.submit_on_paint = false;
+                    // A key event can draw a dirty view without presenting it.
+                    // Arm submission only inside a platform frame request.
+                    cx.on_next_frame(window, move |root, _, cx| {
+                        if root.first_picture == Some(generation) {
+                            root.submit_on_paint = true;
+                            cx.notify();
+                        }
+                    });
+                } else if content.is_none() {
+                    root.first_picture = None;
+                }
+                root.content = content;
+                cx.notify();
+            })
+            .expect("the app window stays open");
+    }
+
+    fn wait(&mut self, wait: Wait, cx: &AsyncApp) {
+        let tx = cx.read_global::<Queue, _>(|queue, _| queue.0.clone());
+        let timer = cx.background_executor().timer(wait.limit);
+        self.deadline = Some(cx.background_executor().spawn(async move {
+            timer.await;
+            let _ = tx.try_send(Request::Expired(wait));
+        }));
+    }
+
+    fn reveal(&mut self, by: &str, cx: &AsyncApp) {
+        self.deadline = None;
+        self.native.reveal();
+        let elapsed = cx.background_executor().now() - self.shown;
+        log::line(
+            "window: revealed",
+            &[
+                ("gen", self.reveal.generation().to_string()),
+                ("by", by.into()),
+                ("ms", elapsed.as_millis().to_string()),
+            ],
+        );
+        for text in std::mem::take(&mut self.sentences) {
+            self.say(text);
+        }
+    }
+
+    fn say(&self, text: String) {
+        match self.native.say(&text) {
+            Ok(()) => log::line("window: said", &[("text", text)]),
+            Err(error) => log::line("window: announcement failed", &[("error", error)]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::Theme;
+    use gpui::{AsyncWindowContext, Global, TestAppContext, VisualTestContext};
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    struct Call {
+        name: String,
+        tree: String,
+        corners: usize,
+        focused: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct Calls(Rc<RefCell<Vec<Call>>>);
+    impl Global for Calls {}
+
+    impl Calls {
+        fn names(&self) -> Vec<String> {
+            self.0
+                .borrow()
+                .iter()
+                .map(|call| call.name.clone())
+                .collect()
+        }
+    }
+
+    struct Recorder(AsyncWindowContext);
+
+    impl Recorder {
+        fn record(&self, name: &str) {
+            // Model a synchronous native callback into both the app and this window.
+            self.0
+                .clone()
+                .update(|window, cx| {
+                    let edge = 8. * window.scale_factor();
+                    let corners = window
+                        .painted_quads()
+                        .iter()
+                        .filter(|q| q.bounds.size.width.0 == edge && q.bounds.size.height.0 == edge)
+                        .count();
+                    cx.global::<Calls>().0.borrow_mut().push(Call {
+                        name: name.to_string(),
+                        tree: window.debug_a11y_tree_json().unwrap_or_default(),
+                        corners,
+                        focused: window.focused(cx).is_some(),
+                    });
+                })
+                .expect("native calls must find the app and window free");
+        }
+    }
+
+    impl Native for Recorder {
+        fn show_concealed(&self) {
+            self.record("conceal");
+        }
+        fn reveal(&self) {
+            self.record("reveal");
+        }
+        fn bring_forward(&self) {
+            self.record("forward");
+        }
+        fn hide(&self) {
+            self.record("hide");
+        }
+        fn say(&self, text: &str) -> Result<(), String> {
+            self.record(text);
+            Ok(())
+        }
+    }
+
+    fn setup(cx: &mut TestAppContext) -> Calls {
+        setup_for(cx, PlatformKind::Mac)
+    }
+
+    fn setup_for(cx: &mut TestAppContext, platform: PlatformKind) -> Calls {
+        let calls = Calls::default();
+        cx.set_global(calls.clone());
+        cx.set_global(Theme::default());
+        cx.update(|cx| {
+            install(
+                cx,
+                Setup {
+                    platform,
+                    options: |_| WindowOptions::default(),
+                    adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
+                },
+            )
+        });
+        calls
+    }
+
+    fn send(cx: &TestAppContext, f: impl FnOnce(&mut App)) {
+        cx.update(f);
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    fn frame(cx: &TestAppContext) {
+        for handle in cx.windows() {
+            let mut view = VisualTestContext::from_window(handle, cx);
+            view.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        cx.run_until_parked();
+    }
+
+    fn page_a(cx: &TestAppContext) -> VisualTestContext {
+        send(cx, |cx| show(cx, Content::Dev(0)));
+        assert_eq!(cx.windows().len(), 1, "show must open a single window");
+        let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+        view.simulate_accessibility_activation();
+        assert!(tree(&mut view).contains("Page A"));
+        view
+    }
+
+    fn tree(view: &mut VisualTestContext) -> String {
+        view.update(|window, _| window.debug_a11y_tree_json().unwrap())
+    }
+
+    #[gpui::test]
+    fn a_show_stays_concealed_until_its_own_picture(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        assert!(cx.windows().is_empty());
+        cx.update(|cx| show(cx, Content::Dev(0)));
+        cx.run_until_parked();
+        assert_eq!(calls.names(), ["conceal"]);
+        frame(cx);
+        assert_eq!(calls.names(), ["conceal", "reveal"]);
+        let calls = calls.0.borrow();
+        assert_eq!(calls[0].corners, 0);
+        assert_eq!(calls[1].corners, 4);
+        assert!(calls[1].focused);
+    }
+
+    #[test]
+    fn a_draw_outside_a_frame_waits_for_the_deadline() {
+        // Test mode draws dirty views immediately, like a key event arriving
+        // before the platform has requested a frame. Withhold that request.
+        for (platform, ms) in [(PlatformKind::Mac, 750), (PlatformKind::Windows, 250)] {
+            let mut cx = TestAppContext::single();
+            let calls = setup_for(&mut cx, platform);
+            cx.update(|cx| show(cx, Content::Dev(0)));
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(ms - 1));
+            cx.run_until_parked();
+            assert_eq!(calls.names(), ["conceal"], "{platform:?}");
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            assert_eq!(calls.names(), ["conceal", "reveal"], "{platform:?}");
+            frame(&cx);
+            assert_eq!(calls.names(), ["conceal", "reveal"]);
+            cx.quit();
+        }
+    }
+
+    #[gpui::test]
+    fn another_page_never_shows_the_old_picture(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        let _view = page_a(cx);
+        send(cx, hide);
+        send(cx, |cx| show(cx, Content::Dev(1)));
+        assert_eq!(
+            calls.names(),
+            ["conceal", "reveal", "hide", "conceal", "reveal"]
+        );
+        let calls = calls.0.borrow();
+        assert!(calls[4].tree.contains("Page B"));
+        assert!(!calls[4].tree.contains("Page A"));
+        assert_eq!(calls[4].corners, 4);
+        assert_eq!(cx.windows().len(), 1);
+    }
+
+    #[gpui::test]
+    fn closing_hides_and_never_destroys(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        let mut view = page_a(cx);
+        let before = cx.windows();
+        assert!(!view.simulate_close());
+        cx.run_until_parked();
+        assert_eq!(calls.names(), ["conceal", "reveal", "hide"]);
+        assert!(calls.0.borrow()[2].tree.contains("Page A"));
+        assert_eq!(cx.windows(), before);
+        assert!(!tree(&mut view).contains("Page A"));
+    }
+
+    #[gpui::test]
+    fn a_fast_close_and_open_ends_open(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        send(cx, |cx| {
+            show(cx, Content::Dev(0));
+            hide(cx);
+            show(cx, Content::Dev(1));
+        });
+        assert_eq!(calls.names(), ["conceal", "hide", "conceal", "reveal"]);
+        assert_eq!(cx.windows().len(), 1);
+        let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+        view.simulate_accessibility_activation();
+        assert!(tree(&mut view).contains("Page B"));
+    }
+
+    #[gpui::test]
+    fn an_open_window_only_comes_forward(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        let mut view = page_a(cx);
+        send(cx, |cx| show(cx, Content::Dev(1)));
+        assert_eq!(calls.names(), ["conceal", "reveal", "forward"]);
+        assert!(tree(&mut view).contains("Page B"));
+        send(cx, |cx| update(cx, Content::Dev(0)));
+        assert!(tree(&mut view).contains("Page A"));
+        assert_eq!(calls.names(), ["conceal", "reveal", "forward"]);
+    }
+
+    #[gpui::test]
+    fn native_calls_find_the_app_free(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        send(cx, |cx| show(cx, Content::Dev(0)));
+        send(cx, |cx| {
+            show(cx, Content::Dev(1));
+            say(cx, "Hello".into());
+            hide(cx);
+        });
+        assert_eq!(
+            calls.names(),
+            ["conceal", "reveal", "forward", "Hello", "hide"]
+        );
+    }
+
+    #[gpui::test]
+    fn a_sentence_waits_for_the_reveal(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        send(cx, |cx| {
+            say(cx, "Too early".into());
+            show(cx, Content::Dev(0));
+            say(cx, "First".into());
+            say(cx, "Second".into());
+        });
+        assert_eq!(calls.names(), ["conceal", "reveal", "First", "Second"]);
+        calls.0.borrow_mut().clear();
+        send(cx, |cx| {
+            hide(cx);
+            say(cx, "Hidden".into());
+            show(cx, Content::Dev(1));
+            say(cx, "Cancelled".into());
+            hide(cx);
+            show(cx, Content::Dev(0));
+        });
+        assert_eq!(
+            calls.names(),
+            ["hide", "conceal", "hide", "conceal", "reveal"]
+        );
+    }
+
+    #[gpui::test]
+    fn hidden_it_draws_nothing(cx: &mut TestAppContext) {
+        let calls = setup(cx);
+        send(cx, |cx| update(cx, Content::Dev(1)));
+        assert!(cx.windows().is_empty());
+        let mut view = page_a(cx);
+        send(cx, hide);
+        let frame = |view: &mut VisualTestContext| {
+            let json: serde_json::Value = serde_json::from_str(&tree(view)).unwrap();
+            json["frame"]["frame_number"].as_u64().unwrap()
+        };
+        let before = frame(&mut view);
+        send(cx, |cx| update(cx, Content::Dev(1)));
+        for _ in 0..625 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            view.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(frame(&mut view), before);
+        assert_eq!(calls.names(), ["conceal", "reveal", "hide"]);
+    }
+}

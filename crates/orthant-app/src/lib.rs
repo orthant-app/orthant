@@ -5,6 +5,7 @@ pub mod overlay;
 mod platform;
 pub mod store;
 mod ui;
+mod window;
 pub use ui::icons::Icons;
 
 use flags::Flags;
@@ -13,6 +14,7 @@ use orthant_core::engine::AppState;
 use orthant_core::identity::{AppIdentity, PlatformKind};
 use orthant_core::platform::NativeEvent;
 use orthant_core::session::SessionId;
+use orthant_core::tray::TrayAction;
 use overlay::{OpenBatch, OpenResult};
 use platform::single_instance::{SingleInstanceError, SingleInstanceGuard};
 use store::{OsBaseDirs, Store, StorePaths};
@@ -68,13 +70,27 @@ pub fn start(
     store: Store,
     state: AppState,
 ) -> bool {
+    #[cfg(target_os = "macos")]
+    window::install(cx, platform::mac::window::SETUP);
+    #[cfg(target_os = "windows")]
+    window::install(cx, window::WINDOWS_SETUP);
     let (tx, rx) = async_channel::unbounded::<NativeEvent>();
     // Arm the receiver before the host announces readiness. No callback
     // runs until this launch update returns to GPUI.
     cx.spawn(async move |cx| {
         event_pump(rx, |step| match step {
             PumpStep::Native(event) => {
-                let batch = cx.update(|cx| platform::handle(event, cx));
+                let batch = cx.update(|cx| {
+                    let page = match event {
+                        NativeEvent::TrayAction(TrayAction::Settings) => 0,
+                        NativeEvent::TrayAction(TrayAction::About) => 1,
+                        _ => return platform::handle(event, cx),
+                    };
+                    // Release the grid's keys even if the menu click was not observed.
+                    let batch = platform::handle(NativeEvent::ClickAway, cx);
+                    window::show(cx, window::Content::Dev(page));
+                    batch
+                });
                 if matches!(event, NativeEvent::TrayClicked) {
                     platform::track_menu(cx);
                 }
@@ -87,7 +103,11 @@ pub fn start(
         .await;
     })
     .detach();
-    platform::start(cx, flags, identity, store, state, tx)
+    let started = platform::start(cx, flags, identity, store, state, tx);
+    if started && flags.dev_page {
+        window::show(cx, window::Content::Dev(0));
+    }
+    started
 }
 
 enum PumpStep {

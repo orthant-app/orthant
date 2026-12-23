@@ -9,6 +9,7 @@ on:
       - rust-toolchain.toml
       - 'crates/**'
       - 'tool/rust_*.sh'
+      - 'macos/Runner/Assets.xcassets/AppIcon.appiconset/*.png'
       - .github/workflows/rust.yml
       # Inputs to the temporary 1.2.0 parity tests.
       - assets/tray_icon.png

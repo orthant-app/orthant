@@ -17,6 +17,7 @@ pub mod mac;
 pub mod mods;
 pub mod platform;
 pub mod queue;
+pub mod reveal;
 pub mod selection;
 pub mod session;
 pub mod settings;

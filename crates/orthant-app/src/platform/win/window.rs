@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos,
     GetWindowLongPtrW, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IsIconic, IsWindowVisible,
     IsZoomed, KillTimer, LR_DEFAULTCOLOR, MINMAXINFO, PostMessageW, SM_CXICON, SM_CXSMICON,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCDESTROY,
     WM_NCHITTEST, WM_SETICON, WM_TIMER, WM_WINDOWPOSCHANGED, WS_MAXIMIZEBOX,
@@ -144,6 +144,10 @@ fn set_icon(hwnd: HWND, kind: u32) -> Option<Owned<HICON>> {
 }
 
 fn read(key: &HSTRING) -> Option<SavedFrame> {
+    SavedFrame::parse(&read_text(key)?)
+}
+
+fn read_text(key: &HSTRING) -> Option<String> {
     let mut units = [0u16; 96];
     let mut bytes = std::mem::size_of_val(&units) as u32;
     // SAFETY: local UTF-16 buffer, size in bytes including the terminator.
@@ -162,7 +166,22 @@ fn read(key: &HSTRING) -> Option<SavedFrame> {
         return None;
     }
     let text = units.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
-    SavedFrame::parse(&String::from_utf16(text).ok()?)
+    String::from_utf16(text).ok()
+}
+
+fn write(key: &HSTRING, text: &str) {
+    let value = HSTRING::from(text);
+    // SAFETY: the byte count includes the terminating null.
+    let _ = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("SettingsWindow"),
+            REG_SZ.0,
+            Some(value.as_ptr().cast()),
+            ((value.len() + 1) * 2) as u32,
+        )
+    };
 }
 
 fn border(hwnd: HWND, dpi: u32) -> (i32, i32) {
@@ -187,7 +206,8 @@ fn edges(r: Rect) -> [i32; 4] {
 
 impl WinWindow {
     fn place(&self) -> Result<(), String> {
-        let screens: Vec<_> = dpi::monitors()?
+        self.hidden_dpi.set(None);
+        let screens: Vec<_> = dpi::monitors_without_ids()?
             .iter()
             .map(|m| Screen {
                 frame: edges(m.info.frame),
@@ -204,30 +224,35 @@ impl WinWindow {
         let p = settings_frame::place(read(&self.key), &screens, (cursor.x, cursor.y), |dpi| {
             border(self.hwnd, dpi)
         });
-        let [left, top, ..] = screens[p.screen].work;
+        let screen = screens[p.screen];
+        let [left, top, ..] = screen.work;
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: the receiver owns the live window and GPUI's App is free.
-        // Let GPUI apply WM_DPICHANGED's suggestion before we set the size.
-        unsafe {
-            SetWindowPos(self.hwnd, None, left, top, 0, 0, flags | SWP_NOSIZE)
-                .map_err(|e| e.to_string())?;
-            SetWindowPos(
-                self.hwnd,
-                None,
-                p.left,
-                p.top,
-                p.width,
-                p.height,
-                flags | SWP_FRAMECHANGED,
-            )
-            .map_err(|e| e.to_string())
+        let set = |x, y, height, flags| {
+            unsafe { SetWindowPos(self.hwnd, None, x, y, p.width, height, flags) }
+                .map_err(|e| e.to_string())
+        };
+        // Land on the target screen even from a very wide default frame.
+        // Let GPUI take the DPI suggestion before the final size.
+        set(left, top, p.height, flags)?;
+        if dpi::needs_nudge(dpi::window_dpi(self.hwnd), screen.dpi) {
+            set(p.left, p.top, p.height - 1, flags)?;
         }
+        set(p.left, p.top, p.height, flags | SWP_FRAMECHANGED)?;
+        let actual = dpi::window_dpi(self.hwnd);
+        if actual != screen.dpi {
+            return Err(format!("expected {} DPI, got {actual}", screen.dpi));
+        }
+        self.hidden_dpi.set(Some(actual));
+        Ok(())
     }
 
     fn normal(&self) -> bool {
         // SAFETY: queries on this window, on its thread.
-        (self.visible)(self.hwnd)
-            && unsafe { !IsIconic(self.hwnd).as_bool() && !IsZoomed(self.hwnd).as_bool() }
+        self.hidden_dpi.get().is_some()
+            && (self.visible)(self.hwnd)
+            && !minimized(self.hwnd)
+            && !unsafe { IsZoomed(self.hwnd) }.as_bool()
     }
 
     fn save(&self) {
@@ -256,18 +281,7 @@ impl WinWindow {
             bottom: frame.bottom,
             height_dip: ((i64::from(client.bottom - client.top) * 96 + dpi / 2) / dpi) as i32,
         };
-        let value = HSTRING::from(saved.text());
-        // SAFETY: the byte count includes the terminating null.
-        let _ = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                &self.key,
-                w!("SettingsWindow"),
-                REG_SZ.0,
-                Some(value.as_ptr().cast()),
-                ((value.len() + 1) * 2) as u32,
-            )
-        };
+        write(&self.key, &saved.text());
     }
 }
 
@@ -367,51 +381,82 @@ fn post_foreground(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), FOREGROUND, WPARAM(0), LPARAM(0)) };
 }
 
-fn show(hwnd: HWND) {
-    // SAFETY: show or restore our window without activating it.
+fn uncloak(hwnd: HWND) {
+    if let Err(error) = cloak(hwnd, false) {
+        log::line("window: uncloak failed", &[("error", error.to_string())]);
+    }
+}
+
+fn minimized(hwnd: HWND) -> bool {
+    // SAFETY: a query on our live window.
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+fn restore(hwnd: HWND) {
+    // SAFETY: restore our window without activating it.
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-    post_foreground(hwnd);
+}
+
+impl WinWindow {
+    fn show(&self, can_show: bool) {
+        let hwnd = self.hwnd;
+        // SAFETY: query the live window, which may have lost its screen.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        // Place a new window or one whose screen or scale changed. Otherwise keep its frame.
+        let place =
+            monitor.is_invalid() || self.hidden_dpi.get() != Some(dpi::monitor_dpi(monitor));
+        let iconic = minimized(hwnd);
+        if iconic {
+            // A second SIZE_MINIMIZED would lose GPUI's parked request_frame.
+            if !can_show {
+                return;
+            }
+            restore(hwnd);
+            if minimized(hwnd) {
+                return;
+            }
+        }
+        if place && let Err(error) = self.place() {
+            log::line("window: place failed", &[("error", error)]);
+        }
+        if can_show {
+            if !iconic {
+                // SAFETY: preserve our window's arranged size without activating it.
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+            }
+            post_foreground(hwnd);
+        }
+    }
 }
 
 impl Native for WinWindow {
     fn show_concealed(&self) {
-        let hwnd = self.hwnd;
-        let cloaked = cloak(hwnd, true).is_ok();
-        // SAFETY: query the live window, which may have lost its screen.
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
-        if (monitor.is_invalid() || self.hidden_dpi.get() != Some(dpi::monitor_dpi(monitor)))
-            && let Err(error) = self.place()
-        {
-            log::line("window: place failed", &[("error", error)]);
-        }
-        if cloaked {
-            show(hwnd);
-        }
+        self.show(cloak(self.hwnd, true).is_ok());
     }
 
     fn reveal(&self) {
         if !visible(self.hwnd) {
             // When DWM refused to cloak, the window stayed hidden until now.
-            show(self.hwnd);
+            self.show(true);
         }
-        let _ = cloak(self.hwnd, false);
+        uncloak(self.hwnd);
     }
 
     fn bring_forward(&self) {
-        // SAFETY: a query on our live window.
-        if unsafe { IsIconic(self.hwnd) }.as_bool() {
-            show(self.hwnd);
-        } else {
-            post_foreground(self.hwnd);
+        if minimized(self.hwnd) && visible(self.hwnd) {
+            restore(self.hwnd);
         }
+        post_foreground(self.hwnd);
     }
 
     fn hide(&self) {
         self.save();
-        self.hidden_dpi.set(Some(dpi::window_dpi(self.hwnd)));
+        if self.hidden_dpi.get().is_some() {
+            self.hidden_dpi.set(Some(dpi::window_dpi(self.hwnd)));
+        }
         // SAFETY: hide first, including when closed before reveal.
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        let _ = cloak(self.hwnd, false);
+        uncloak(self.hwnd);
     }
 
     fn say(&self, text: &str) -> Result<(), String> {
@@ -424,16 +469,25 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::RegDeleteKeyW;
     use windows::Win32::UI::Shell::GetWindowSubclass;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, WM_GETICON, WNDCLASSW, WS_MAXIMIZE, WS_MINIMIZE,
-        WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
+        PeekMessageW, RegisterClassW, SWP_NOSIZE, WINDOWPOS, WM_GETICON, WM_WINDOWPOSCHANGING,
+        WNDCLASSW, WS_MAXIMIZE, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
     };
 
+    thread_local! {
+        static FIRST_MOVE: Cell<Option<WINDOWPOS>> = const { Cell::new(None) };
+    }
+
     unsafe extern "system" fn plain(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGING && l.0 != 0 && FIRST_MOVE.get().is_none() {
+            // SAFETY: Windows lends us the proposed position for this call.
+            FIRST_MOVE.set(Some(unsafe { *(l.0 as *const WINDOWPOS) }));
+        }
         // SAFETY: forward the message Windows sent to our test window.
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
@@ -445,6 +499,10 @@ mod tests {
 
     impl Hidden {
         fn new(style: WINDOW_STYLE) -> Self {
+            Self::sized(style, 400, 300)
+        }
+
+        fn sized(style: WINDOW_STYLE, width: i32, height: i32) -> Self {
             let class = w!("OrthantSettingsTest");
             // SAFETY: a plain window on this test's thread, never shown.
             let hwnd = unsafe {
@@ -462,8 +520,8 @@ mod tests {
                     WS_OVERLAPPEDWINDOW | style,
                     40,
                     50,
-                    400,
-                    300,
+                    width,
+                    height,
                     None,
                     None,
                     Some(instance),
@@ -483,6 +541,11 @@ mod tests {
 
         fn install(&self) -> Rc<WinWindow> {
             install(self.hwnd, self.key.clone(), visible)
+        }
+
+        fn seed(&self) {
+            write(&self.key, SAVED);
+            assert_eq!(read_text(&self.key).as_deref(), Some(SAVED));
         }
 
         fn move_to(&self, x: i32) {
@@ -610,6 +673,78 @@ mod tests {
         assert!(!visible(window.hwnd));
     }
 
+    const SAVED: &str = "37,41,613,760,680";
+
+    #[test]
+    fn placement_sets_the_first_size_and_the_final_frame() {
+        for (width, height, saved) in [
+            (400, 300, None),
+            (1600, 1000, Some(SavedFrame::parse(SAVED).unwrap())),
+        ] {
+            let test = Hidden::sized(WINDOW_STYLE(0), width, height);
+            let mut point = POINT::default();
+            if saved.is_some() {
+                test.seed();
+                assert!(dpi::window_rect(test.hwnd).unwrap().w > 1000.0);
+            } else {
+                // SAFETY: a local out-pointer. Session 0 can lack a cursor.
+                let _ = unsafe { GetCursorPos(&mut point) };
+            }
+            let window = test.install();
+            // SAFETY: the saved frame is on the primary, otherwise use the cursor's screen.
+            let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY) };
+            let info = dpi::monitor_info(monitor).unwrap().0.monitorInfo;
+            let rect = |r: RECT| [r.left, r.top, r.right, r.bottom];
+            let screen = Screen {
+                frame: rect(info.rcMonitor),
+                work: rect(info.rcWork),
+                dpi: dpi::monitor_dpi(monitor),
+            };
+            let p = settings_frame::place(saved, &[screen], (point.x, point.y), |dpi| {
+                border(test.hwnd, dpi)
+            });
+            FIRST_MOVE.set(None);
+            window.place().unwrap();
+            let first = FIRST_MOVE.get().expect("first move");
+            assert!(!first.flags.contains(SWP_NOSIZE));
+            assert_eq!((first.x, first.y), (screen.work[0], screen.work[1]));
+            assert_eq!((first.cx, first.cy), (p.width, p.height));
+            assert_eq!(dpi::window_dpi(test.hwnd), screen.dpi);
+            assert_eq!(
+                edges(dpi::window_rect(test.hwnd).unwrap()),
+                [p.left, p.top, p.left + p.width, p.top + p.height]
+            );
+            assert!(!visible(test.hwnd));
+        }
+    }
+
+    #[test]
+    fn a_minimized_window_waits_for_reveal_if_cloaking_failed() {
+        let test = Hidden::new(WS_MINIMIZE);
+        let window = test.install();
+        FIRST_MOVE.set(None);
+        window.show(false);
+        assert!(FIRST_MOVE.get().is_none());
+        assert!(minimized(test.hwnd));
+        assert!(!visible(test.hwnd));
+    }
+
+    #[test]
+    fn an_unplaced_window_preserves_the_frame_and_retries() {
+        let test = Hidden::new(WINDOW_STYLE(0));
+        test.seed();
+        let window = install(test.hwnd, test.key.clone(), |_| true);
+        test.end_move();
+        assert_eq!(read_text(&test.key).as_deref(), Some(SAVED));
+        window.hide();
+        assert_eq!(read_text(&test.key).as_deref(), Some(SAVED));
+        let before = dpi::window_rect(test.hwnd).unwrap();
+        window.show(false);
+        assert_ne!(dpi::window_rect(test.hwnd).unwrap(), before);
+        assert_eq!(window.hidden_dpi.get(), Some(dpi::window_dpi(test.hwnd)));
+        assert!(!visible(test.hwnd));
+    }
+
     #[test]
     fn the_frame_is_saved_when_it_should_be() {
         for style in [WINDOW_STYLE(0), WS_MINIMIZE, WS_MAXIMIZE] {
@@ -626,13 +761,18 @@ mod tests {
             } else {
                 install(test.hwnd, test.key.clone(), |_| true)
             };
+            test.seed();
+            // Simulate an earlier placement before minimization or maximization.
+            window.hidden_dpi.set(Some(dpi::window_dpi(test.hwnd)));
             test.end_move();
+            assert_eq!(read_text(&test.key).as_deref(), Some(SAVED), "{style:?}");
             window.hide();
-            assert_eq!(read(&test.key), None, "{style:?}");
+            assert_eq!(read_text(&test.key).as_deref(), Some(SAVED), "{style:?}");
         }
 
         let test = Hidden::new(WINDOW_STYLE(0));
         let window = install(test.hwnd, test.key.clone(), |_| true);
+        window.place().unwrap();
         test.move_to(100);
         assert_eq!(read(&test.key), None);
         test.end_move();

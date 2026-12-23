@@ -164,7 +164,9 @@ const SETTINGS: &[Workaround] = &[
         class: 'B',
         windows: "the Settings window only",
         assumes: "gpui_platform_windows 0.3.0 window.rs:558-601 leaves show=false at \
-            CW_USEDEFAULT. Let WM_DPICHANGED take the suggested frame before final sizing \
+            CW_USEDEFAULT. Leave initial_placement unused (window.rs:597-600). Calling \
+            activate_window would apply it (window.rs:841,376-399) and move the window. \
+            Let WM_DPICHANGED take the suggested frame before final sizing \
             (events.rs:877-949). WM_MOVE and WM_SIZE call back synchronously \
             (events.rs:177-208,226-274). Place outside the App borrow so bounds_changed \
             reaches the window (gpui 0.3.0 window.rs:2461-2478, app/async_context.rs:88-98).",
@@ -184,8 +186,10 @@ const SETTINGS: &[Workaround] = &[
         name: "settings-show",
         class: 'A',
         windows: "the Settings window only",
-        assumes: "Show with SW_SHOWNOACTIVATE under DWMWA_CLOAK. gpui_platform_windows \
-            0.3.0 draws on show (events.rs:1283-1293). Vsync invalidates cloaked windows \
+        assumes: "Show under DWMWA_CLOAK with SW_SHOWNA to keep the arranged frame. Restore \
+            a minimized window with SW_SHOWNOACTIVATE before placing it. gpui_platform_windows \
+            0.3.0 parks request_frame on SIZE_MINIMIZED and a second one would erase it \
+            (events.rs:231-253). It draws on show (events.rs:1283-1293). Vsync invalidates cloaked windows \
             (platform.rs:488-515), which can request frames without a signal (events.rs:1409-1418). \
             Reveal after present (gpui 0.3.0 window.rs:2372-2374) or the shared deadline.",
     },
@@ -225,6 +229,17 @@ mod tests {
             "SendInput",
         ] {
             assert!(activation.contains(detail), "{detail}");
+        }
+        for detail in ["initial_placement", "activate_window"] {
+            assert!(SETTINGS[2].assumes.contains(detail), "{detail}");
+        }
+        for detail in [
+            "request_frame",
+            "SIZE_MINIMIZED",
+            "SW_SHOWNA",
+            "SW_SHOWNOACTIVATE",
+        ] {
+            assert!(SETTINGS[4].assumes.contains(detail), "{detail}");
         }
     }
 

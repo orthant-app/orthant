@@ -191,9 +191,13 @@ impl Live {
                 return None;
             }
         };
-        let native = handle
-            .update(cx, |_, window, cx| (setup.adopt)(window, cx))
-            .ok()?;
+        let native = match handle.update(cx, |_, window, cx| (setup.adopt)(window, cx)) {
+            Ok(native) => native,
+            Err(error) => {
+                log::line("window: adopt failed", &[("error", error.to_string())]);
+                return None;
+            }
+        };
         Some(Self {
             handle,
             native,

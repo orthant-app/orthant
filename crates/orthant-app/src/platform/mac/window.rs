@@ -79,7 +79,7 @@ fn first_frame(restored: bool, screen: CGRect) -> Option<CGRect> {
 }
 
 impl MacWindow {
-    fn place(&self) {
+    fn place(&self) -> bool {
         let window = self.native.raw();
         let name = ns_string("OrthantConfigWindow");
         // SAFETY: the retained window and the main screen belong to AppKit.
@@ -87,22 +87,25 @@ impl MacWindow {
         // resize GPUI's view. Do this only once its App borrow has ended.
         unsafe {
             let restored: bool = msg_send![window, setFrameUsingName: &*name];
+            // Name the window before setting its frame so the first frame is saved.
+            let _: bool = msg_send![window, setFrameAutosaveName: &*name];
             let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
             if !screen.is_null() {
                 let bounds: CGRect = msg_send![screen, frame];
                 if let Some(frame) = first_frame(restored, bounds) {
                     let _: () = msg_send![window, setFrame: frame, display: false];
+                    return true;
                 }
             }
-            let _: bool = msg_send![window, setFrameAutosaveName: &*name];
+            restored
         }
     }
 }
 
 impl Native for MacWindow {
     fn show_concealed(&self) {
-        if !self.placed.replace(true) {
-            self.place();
+        if !self.placed.get() {
+            self.placed.set(self.place());
         }
         // SAFETY: the foreground receiver owns this live NSWindow.
         unsafe {

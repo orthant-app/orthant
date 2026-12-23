@@ -218,7 +218,6 @@ pub fn color(argb: u32) -> Hsla {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)] // Used when the native appearance reader arrives.
 pub(crate) struct Appearance {
     pub dark: bool,
     pub accent: Option<AccentColors>,
@@ -253,7 +252,6 @@ impl Theme {
     pub fn get(cx: &App) -> &Theme {
         cx.global::<Theme>()
     }
-    #[allow(dead_code)] // Used by the native appearance reader.
     pub fn set_appearance(cx: &mut App, a: Appearance) {
         let previous = cx.try_global::<Theme>().copied().unwrap_or_default();
         let next = Self {

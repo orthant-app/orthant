@@ -108,6 +108,11 @@ pub struct PanelView {
 }
 
 impl PanelView {
+    #[cfg(test)]
+    pub(super) fn text_scale(&self) -> f64 {
+        self.shared.borrow().text_scale()
+    }
+
     pub fn new(
         open: &PanelOpen,
         notifier: Entity<Notifier>,

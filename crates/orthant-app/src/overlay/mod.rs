@@ -453,6 +453,67 @@ pub(crate) mod tests {
         }
 
         #[gpui::test]
+        fn a_change_reaches_the_theme_and_the_grid(cx: &mut gpui::TestAppContext) {
+            use crate::ui::theme::{AccentColors, Appearance, Theme};
+            let mut engine = engine(&Rc::new(Cell::new(false)));
+            let mut host = Host {
+                cx,
+                opens: OpenBatch::default(),
+                disconnect: false,
+                captures: 0,
+                placements: Vec::new(),
+            };
+            let mut lines = Vec::<String>::new();
+            engine.start(&mut host, &mut lines);
+            host.cx.update(|cx| {
+                cx.set_global(Theme::default());
+                let changed = Appearance {
+                    dark: true,
+                    accent: Some(AccentColors {
+                        light: 0xff123456,
+                        dark: 0xffabcdef,
+                        link_light: None,
+                        link_dark: None,
+                    }),
+                    text_scale: 1.75,
+                    reduce_motion: true,
+                };
+                assert!(crate::platform::handle_appearance(
+                    NativeEvent::AppearanceChanged,
+                    cx,
+                    &mut engine,
+                    |cx| crate::platform::apply_appearance(cx, changed)
+                ));
+                assert_eq!(Theme::get(cx).tokens.accent, 0xffabcdef);
+                assert_eq!(Theme::get(cx).text_scale, 1.75);
+                assert!(Theme::get(cx).reduce_motion);
+            });
+            engine.on_event(
+                NativeEvent::Hotkey {
+                    id: HotkeyId(0),
+                    pressed: Instant::now(),
+                },
+                &mut host,
+                Instant::now,
+                &mut lines,
+            );
+            assert_eq!(host.cx.windows().len(), 2);
+            for panel in host.cx.windows() {
+                let scale = panel
+                    .update(host.cx, |_, window, cx| {
+                        window
+                            .root::<PanelView>()
+                            .flatten()
+                            .unwrap()
+                            .read(cx)
+                            .text_scale()
+                    })
+                    .unwrap();
+                assert_eq!(scale, 1.75);
+            }
+        }
+
+        #[gpui::test]
         async fn direct_channel_presses_respect_the_shown_boundary(cx: &mut gpui::TestAppContext) {
             use crate::PumpStep;
             use std::time::Duration;

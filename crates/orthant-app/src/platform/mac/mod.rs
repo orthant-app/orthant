@@ -7,12 +7,15 @@
 
 mod activation;
 mod announce;
+pub(crate) mod appearance;
 mod ax_sys;
 mod defaults;
 pub(crate) use defaults::read_persistent_domain;
 mod fade;
 mod hotkeys;
 mod keyboard_layout;
+#[allow(dead_code)] // Used by the language picker.
+pub(crate) mod languages;
 mod login_item;
 mod monitors;
 mod panel;
@@ -61,6 +64,31 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+fn parse_version(value: &str) -> Option<u32> {
+    let rest = value.trim_start().strip_prefix("Version")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if rest[digits..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    rest[..digits].parse().ok()
+}
+
+#[allow(dead_code)] // Used by the Settings wording.
+pub(crate) fn major_version() -> Option<u32> {
+    // SAFETY: NSProcessInfo supplies a live NSString for the version.
+    unsafe {
+        let info: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
+        let version: objc2::rc::Retained<objc2::runtime::AnyObject> =
+            objc2::msg_send![info, operatingSystemVersionString];
+        parse_version(&rust_string(&*version)?)
+    }
+}
+
 /// NSString indexes count UTF-16 code units.
 #[repr(C)]
 struct NSRange {
@@ -88,11 +116,9 @@ unsafe fn rust_string(value: *const objc2::runtime::AnyObject) -> Option<String>
     unsafe {
         let length: usize = objc2::msg_send![value, length];
         let mut units = vec![0_u16; length];
-        let range = NSRange {
-            location: 0,
-            length,
-        };
-        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr(), range: range];
+        // Copy the whole string. Swift-backed NSStrings encode NSRange
+        // differently from Foundation in getCharacters:range:.
+        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr()];
         String::from_utf16(&units).ok()
     }
 }
@@ -163,6 +189,7 @@ struct MacOverlay {
     pending_menu: Option<AppTray>,
     ax_poll_task: Option<gpui::Task<()>>,
     _layout: Option<LayoutObserver>,
+    _appearance: appearance::Watch,
     _login_item: MacLoginItemWorker,
     /// Main-thread ownership outlives both the placement and its host.
     eui: EuiRetryState<ax_sys::Element>,
@@ -234,6 +261,7 @@ pub(crate) fn start(
         pending_menu: None,
         ax_poll_task: None,
         _layout: Some(LayoutObserver::install(events.clone())),
+        _appearance: appearance::Watch::install(events.clone()),
         _login_item: login_item,
         eui: EuiRetryState::default(),
         _screens: monitors::ScreenWatch::install(events.clone()),
@@ -245,6 +273,8 @@ pub(crate) fn start(
         fading: FadingPanels::default(),
     });
     with_host(cx, |engine, host| {
+        appearance::apply(host.cx);
+        engine.set_text_scale(f64::from(crate::ui::theme::Theme::get(host.cx).text_scale));
         let summary = engine.start(host, &mut log::Stdout);
         host.shell.ready(summary);
     });
@@ -281,6 +311,9 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
 
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
     with_host(cx, |engine, host| {
+        if crate::platform::handle_appearance(event, host.cx, engine, appearance::apply) {
+            return;
+        }
         engine.on_event(event, host, Instant::now, &mut log::Stdout)
     })
 }
@@ -1002,6 +1035,31 @@ mod tests {
         target::{PlaceFailure, PlaceOutcome},
     };
     use std::cell::Cell;
+
+    #[test]
+    fn the_major_version_reads_only_macos_versions() {
+        for (value, expected) in [
+            ("Version 15.1 (Build 24B83)", 15),
+            ("Version 13.6.9 (Build 22G830)", 13),
+            ("Version 14.0 (Build 23A344)", 14),
+            ("Version 26.0.1 (Build 25A362)", 26),
+            ("Version 15 (Build 24A335)", 15),
+            ("Version 27.2", 27),
+        ] {
+            assert_eq!(parse_version(value), Some(expected), "{value}");
+        }
+        for value in [
+            "",
+            "garbage",
+            "Version x.y (Build z)",
+            r#""Windows 10 Pro" 10.0 (Build 22631)"#,
+            "15.1",
+            "Version 15x",
+        ] {
+            assert_eq!(parse_version(value), None, "{value}");
+        }
+    }
+
     #[gpui::test]
     fn ax_polling_ticks_once_per_interval_only_until_cancelled(cx: &mut gpui::TestAppContext) {
         let (events, received) = async_channel::unbounded();

@@ -7,11 +7,14 @@
 //! panel between summons and reuses it only while the monitor details match.
 
 mod announce;
+pub(crate) mod appearance;
 mod displays;
 mod dpi;
 mod hotkeys;
 #[cfg(target_os = "windows")]
 mod keyboard_layout;
+#[allow(dead_code)] // Used by the language picker.
+pub(crate) mod languages;
 #[cfg(target_os = "windows")]
 mod login_item;
 #[cfg(target_os = "windows")]
@@ -128,7 +131,7 @@ mod host {
     use super::login_item::WinLoginItem;
     use super::place;
     use super::win32::{self, SysWin32};
-    use super::{dpi, panel, subclass};
+    use super::{appearance, dpi, panel, subclass};
     use crate::flags::Flags;
     use crate::log::{self, Sink, Stdout};
     use crate::overlay::view::{Notifier, PanelView};
@@ -185,6 +188,7 @@ mod host {
         shell: Shell,
         pending_menu: Option<AppTray>,
         labels: HashMap<u64, String>,
+        _appearance: appearance::Watch,
         _login_item: WinLoginItem,
         events: async_channel::Sender<NativeEvent>,
         flags: Flags,
@@ -251,6 +255,7 @@ mod host {
             shell: Shell::new(identity, store),
             pending_menu: None,
             labels: HashMap::new(),
+            _appearance: appearance::Watch::install(events.clone()),
             _login_item: login_item,
             events,
             flags: flags.clone(),
@@ -261,6 +266,8 @@ mod host {
             _host: host,
         });
         with_host(cx, |engine, host| {
+            appearance::apply(host.cx);
+            engine.set_text_scale(f64::from(crate::ui::theme::Theme::get(host.cx).text_scale));
             let summary = engine.start(host, &mut Stdout);
             host.shell.ready(summary);
         });
@@ -296,6 +303,9 @@ mod host {
 
     pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
         with_host(cx, |engine, host| {
+            if crate::platform::handle_appearance(event, host.cx, engine, appearance::apply) {
+                return;
+            }
             engine.on_event(event, host, Instant::now, &mut Stdout)
         })
     }

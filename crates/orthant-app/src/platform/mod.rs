@@ -1,4 +1,5 @@
 //! Native window adapters and workaround metadata.
+use crate::ui::theme::{Appearance, Theme};
 use crate::{log, overlay, store::Store};
 use gpui::{App, Global};
 use orthant_core::engine::{AppState, HotkeySummary};
@@ -20,7 +21,43 @@ pub(crate) mod single_instance;
 pub(crate) mod storage;
 pub(crate) mod tray;
 #[cfg(any(target_os = "windows", test))]
-mod win;
+pub(crate) mod win;
+
+fn dark(cx: &App) -> bool {
+    matches!(
+        cx.window_appearance(),
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    )
+}
+
+pub(crate) fn apply_appearance(cx: &mut App, appearance: Appearance) {
+    Theme::set_appearance(cx, appearance);
+    let theme = Theme::get(cx);
+    log::line(
+        "appearance:",
+        &[
+            ("dark", theme.dark.to_string()),
+            ("accent", format!("{:08X}", theme.tokens.accent)),
+            ("text", format!("{:.2}", theme.text_scale)),
+            ("motion", theme.reduce_motion.to_string()),
+        ],
+    );
+}
+
+/// Consume this event here so it never enters the shortcut queue.
+pub(crate) fn handle_appearance<H: Hotkeys, P, T>(
+    event: NativeEvent,
+    cx: &mut App,
+    engine: &mut orthant_core::engine::AppEngine<H, P, T>,
+    apply: impl FnOnce(&mut App),
+) -> bool {
+    if !matches!(event, NativeEvent::AppearanceChanged) {
+        return false;
+    }
+    apply(cx);
+    engine.set_text_scale(f64::from(Theme::get(cx).text_scale));
+    true
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{finish_open, handle, native_left_mouse, start, track_menu};

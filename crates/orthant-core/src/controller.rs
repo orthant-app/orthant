@@ -716,6 +716,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             NativeEvent::TrayClicked
             | NativeEvent::TrayAction(_)
             | NativeEvent::KeyboardLayoutChanged
+            | NativeEvent::AppearanceChanged
             | NativeEvent::AccessibilityPollTick
             | NativeEvent::QuitRequested => {}
             NativeEvent::Hotkey { id, pressed } if id == HotkeyId::SUMMON => {

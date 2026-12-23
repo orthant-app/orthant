@@ -66,10 +66,8 @@ impl Text {
     fn resolved_font(&self, theme: &Theme) -> Font {
         font(theme.platform, self.lang.unwrap_or(theme.lang), self.weight)
     }
-}
 
-impl RenderOnce for Text {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn label(self, window: &mut Window, cx: &mut App) -> (gpui::Div, StyledText) {
         let theme = Theme::get(cx);
         let font = self.resolved_font(theme);
         let color = super::theme::color(self.color.unwrap_or(theme.tokens.label_primary));
@@ -95,7 +93,14 @@ impl RenderOnce for Text {
         if self.centered {
             label = label.text_center();
         }
-        label.child(StyledText::new(content).with_runs(runs))
+        (label, StyledText::new(content).with_runs(runs))
+    }
+}
+
+impl RenderOnce for Text {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (label, content) = self.label(window, cx);
+        label.child(content)
     }
 }
 
@@ -113,6 +118,12 @@ pub(crate) fn font(platform: PlatformKind, lang: Lang, weight: FontWeight) -> Fo
         (PlatformKind::Windows, Lang::ZhHant | Lang::ZhHantHk) => Some("Microsoft JhengHei UI"),
     };
     Font {
+        // The Windows icon-title font can contain Han glyphs and bypass the fallback.
+        family: match platform {
+            PlatformKind::Mac => ".SystemUIFont",
+            PlatformKind::Windows => "Segoe UI",
+        }
+        .into(),
         weight,
         fallbacks: fallback.map(|family| FontFallbacks::from_fonts(vec![family.into()])),
         ..Font::default()
@@ -257,7 +268,11 @@ mod tests {
             ),
         ] {
             let f = font(platform, lang, FontWeight::SEMIBOLD);
-            assert_eq!(f.family.as_ref(), ".SystemUIFont");
+            let primary = match platform {
+                PlatformKind::Mac => ".SystemUIFont",
+                PlatformKind::Windows => "Segoe UI",
+            };
+            assert_eq!(f.family.as_ref(), primary, "{platform:?} {lang:?}");
             assert_eq!(f.weight, FontWeight::SEMIBOLD);
             let k = keycap_font(platform, lang);
             assert_eq!(k.family.as_ref(), keycap);
@@ -307,6 +322,227 @@ mod tests {
             let mut window = TestWindow::open((200., 100.), move |_, _| Label(lang, label));
             assert_eq!(window.bounds("label")[3], 18., "{lang:?}");
         }
+    }
+
+    fn label_bounds(scale: f32, make: fn() -> Text, width: f32) -> [f32; 4] {
+        struct Label(fn() -> Text, f32);
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().items_start().child(
+                    div()
+                        .max_w(px(self.1))
+                        .debug_selector(|| "label".into())
+                        .child((self.0)()),
+                )
+            }
+        }
+        let mut window = TestWindow::open((400., 200.), move |_, cx| {
+            cx.set_global(Theme {
+                text_scale: scale,
+                ..Theme::default()
+            });
+            Label(make, width)
+        });
+        window.bounds("label")
+    }
+
+    #[test]
+    fn drawn_text_uses_the_line_factor() {
+        assert_eq!(
+            label_bounds(1., || text("Orthant", 11.5).times(1.45), 400.)[3],
+            17.
+        );
+        assert_eq!(
+            label_bounds(1., || text("Orthant", 11.5).times(1.25), 400.)[3],
+            14.
+        );
+    }
+
+    #[test]
+    fn drawn_text_follows_the_scale() {
+        let normal = label_bounds(1., || text("Orthant", 12.5), 400.);
+        let enlarged = label_bounds(2.25, || text("Orthant", 12.5), 400.);
+        assert_eq!(normal[3], 18.);
+        assert_eq!(enlarged[3], 40.);
+        assert!(enlarged[2] > normal[2] * 2., "{normal:?} vs {enlarged:?}");
+    }
+
+    #[test]
+    fn one_line_does_not_wrap() {
+        let wrapping = label_bounds(1., || text("One two three four", 12.5), 45.);
+        let single = label_bounds(1., || text("One two three four", 12.5).one_line(), 45.);
+        assert!(wrapping[3] > 18., "{wrapping:?}");
+        assert_eq!(single[3], 18.);
+    }
+
+    #[test]
+    fn the_drawn_text_keeps_its_weight() {
+        use gpui::TextLayout;
+        use std::{cell::RefCell, rc::Rc};
+
+        const SAMPLE: &str = "Orthant has bold letters";
+        struct Label(Rc<RefCell<Option<TextLayout>>>);
+        impl Render for Label {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let text = text(SAMPLE, 12.5).weight(FontWeight::BOLD);
+                assert_eq!(text.resolved_font(Theme::get(cx)).weight, FontWeight::BOLD);
+                let (label, content) = text.label(window, cx);
+                *self.0.borrow_mut() = Some(content.layout().clone());
+                label.child(content)
+            }
+        }
+        let layout = Rc::new(RefCell::new(None));
+        let observed = layout.clone();
+        let mut window = TestWindow::open((200., 100.), move |_, _| Label(observed));
+        window.update(|window, cx| {
+            let theme = Theme::get(cx);
+            let shape_width = |weight| {
+                let run = TextRun {
+                    font: font(theme.platform, theme.lang, weight),
+                    ..TextStyle::default().to_run(SAMPLE.len())
+                };
+                f32::from(
+                    window
+                        .text_system()
+                        .layout_line(SAMPLE, px(12.5), &[run], None)
+                        .width,
+                )
+            };
+            let bold = shape_width(FontWeight::BOLD);
+            let regular = shape_width(FontWeight::NORMAL);
+            assert!((bold - regular).abs() > 0.1, "{bold} vs {regular}");
+            let layout = layout.borrow();
+            let lines = layout.as_ref().unwrap().line_layouts();
+            assert!(!lines[0].runs().is_empty());
+            assert!(lines[0].wrap_boundaries().is_empty());
+            // The same face can have several GPUI IDs when other languages load it.
+            let drawn = f32::from(lines[0].width());
+            assert!(
+                (drawn - bold).abs() < 0.1,
+                "drawn {drawn}, bold {bold}, regular {regular}"
+            );
+        });
+    }
+
+    #[test]
+    fn centered_text_requests_center_alignment() {
+        let mut window = TestWindow::open((100., 100.), |_, _| Empty);
+        window.update(|window, cx| {
+            let (mut left, _) = text("Orthant", 12.5).label(window, cx);
+            let (mut centered, _) = text("Orthant", 12.5).centered().label(window, cx);
+            assert_ne!(left.text_style().text_align, Some(gpui::TextAlign::Center));
+            assert_eq!(
+                centered.text_style().text_align,
+                Some(gpui::TextAlign::Center)
+            );
+        });
+    }
+
+    #[test]
+    fn text_requests_both_colours() {
+        let mut window = TestWindow::open((100., 100.), |_, _| Empty);
+        window.update(|window, cx| {
+            let default = super::super::theme::color(Theme::get(cx).tokens.label_primary);
+            let explicit = super::super::theme::color(0xFF008000);
+            let (mut label, _) = text("Orthant", 12.5).label(window, cx);
+            assert_eq!(label.text_style().color, Some(default));
+            let (mut label, _) = text("Orthant", 12.5).color(0xFF008000).label(window, cx);
+            assert_eq!(label.text_style().color, Some(explicit));
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn text_and_icon_draw_their_colours() {
+        use crate::ui::{
+            icons::{Icon, icon},
+            testing::picture,
+        };
+        struct Sample;
+        impl Render for Sample {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .bg(gpui::white())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(60.))
+                            .child(text("HH", 32.).color(0xFFFF0000).centered()),
+                    )
+                    .child(div().h(px(60.)).child(text("HH", 32.)))
+                    .child(
+                        div()
+                            .h(px(60.))
+                            .child(icon(Icon::CheckCircle, 40., 0xFF0000FF)),
+                    )
+            }
+        }
+        let image = picture((200., 180.), 1., |_, cx| {
+            let mut theme = Theme::default();
+            theme.tokens.label_primary = 0xFF008000;
+            cx.set_global(theme);
+            Sample
+        })
+        .expect("off-screen rendering should be available");
+        for (row, channel) in [(0, 0), (1, 1), (2, 2)] {
+            let mut xs = Vec::new();
+            for y in row * 60..(row + 1) * 60 {
+                for x in 0..200 {
+                    let p = image.pixel(x, y);
+                    if (0..3)
+                        .filter(|&c| c != channel)
+                        .all(|c| p[channel] > p[c].saturating_add(40))
+                    {
+                        xs.push(x);
+                    }
+                }
+            }
+            assert!(xs.len() > 10, "missing colour in row {row}");
+            let (left, right) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+            if row == 0 {
+                assert!(
+                    (left + right).abs_diff(199) <= 8,
+                    "centered: {left}..{right}"
+                );
+            } else if row == 1 {
+                assert!(right < 100, "left aligned: {left}..{right}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_keycap_font_draws_every_symbol() {
+        let mut window = TestWindow::open((100., 100.), |_, _| Empty);
+        window.update(|window, _| {
+            for lang in Lang::ALL {
+                let font = keycap_font(PlatformKind::current(), lang);
+                for symbol in "←→↑↓↩⎋⌤⌫⇥␣↖⇞⌦↘⇟⌧⌃⌥⇧⌘".chars()
+                {
+                    let content = symbol.to_string();
+                    let runs = [TextRun {
+                        font: font.clone(),
+                        ..TextStyle::default().to_run(content.len())
+                    }];
+                    let shape = window
+                        .text_system()
+                        .layout_line(content, px(12.5), &runs, None);
+                    assert!(
+                        shape.runs.iter().any(|run| !run.glyphs.is_empty()),
+                        "{symbol} {lang:?}"
+                    );
+                    assert!(
+                        shape
+                            .runs
+                            .iter()
+                            .flat_map(|run| run.glyphs.iter())
+                            .all(|glyph| !glyph.is_emoji && glyph.id.0 != 0),
+                        "{symbol} {lang:?} {font:?}"
+                    );
+                }
+            }
+        });
     }
 
     #[test]

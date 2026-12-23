@@ -23,6 +23,7 @@ use gpui::{
     accesskit, canvas, div, fill, img, point, px, quad, size,
 };
 use orthant_core::identity::PlatformKind;
+use orthant_core::languages::Lang;
 use orthant_core::session::{DisplayId, PanelState};
 use orthant_core::timing::{self, PanelStamps};
 use std::cell::RefCell;
@@ -481,8 +482,17 @@ fn app_name_strip(
     icon: Option<&Arc<RenderImage>>,
     text: StyledText,
     text_scale: f64,
+    lang: Lang,
 ) -> gpui::Div {
-    let mut strip = strip.flex().flex_row().items_center();
+    let mut strip = strip
+        .font(crate::ui::text::font(
+            PlatformKind::current(),
+            lang,
+            FontWeight::SEMIBOLD,
+        ))
+        .flex()
+        .flex_row()
+        .items_center();
     if let Some(icon) = icon {
         strip = strip
             .child(
@@ -586,14 +596,11 @@ impl Render for PanelView {
         // The chip: the app's icon at 16 by 16, contained, 7 from its name,
         // in white 12 point semibold, ellipsized (:521-545).
         stack = stack.child(app_name_strip(
-            at(l.chip).font(crate::ui::text::font(
-                PlatformKind::current(),
-                strings.lang,
-                FontWeight::SEMIBOLD,
-            )),
+            at(l.chip),
             self.icon.as_ref(),
             StyledText::new(self.app_name.clone()),
             text_scale,
+            strings.lang,
         ));
         let (cols, rows) = grid;
         stack = stack.child(
@@ -677,6 +684,7 @@ mod tests {
                     Some(icon),
                     text,
                     self.scale,
+                    Lang::En,
                 )
             }
         }
@@ -704,6 +712,21 @@ mod tests {
                 px(height / 2.)
             );
         }
+    }
+
+    #[test]
+    fn the_app_name_asks_for_the_language_font() {
+        let mut strip = app_name_strip(div(), None, StyledText::new("記事本"), 1., Lang::ZhHant);
+        let style = strip.text_style();
+        let (family, fallback) = match PlatformKind::current() {
+            PlatformKind::Mac => (".SystemUIFont", "PingFang TC"),
+            PlatformKind::Windows => ("Segoe UI", "Microsoft JhengHei UI"),
+        };
+        assert_eq!(style.font_family.as_deref(), Some(family));
+        assert_eq!(
+            style.font_fallbacks.as_ref().map(|f| f.fallback_list()),
+            Some([fallback.to_owned()].as_slice())
+        );
     }
 
     #[test]

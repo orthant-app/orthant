@@ -286,6 +286,16 @@ mod tests {
     use gpui::{Context, Empty, IntoElement, Render, Window};
     use std::{cell::Cell, rc::Rc};
 
+    #[test]
+    fn color_reads_argb() {
+        let c: Rgba = color(0x80FF0000).into();
+        assert!(
+            (c.r - 1.0).abs() < 1e-6 && c.g == 0.0 && c.b == 0.0,
+            "{c:?}"
+        );
+        assert!((c.a - 128.0 / 255.0).abs() < 1e-6, "{c:?}");
+    }
+
     fn accent_from_palette(palette: &str) -> AccentColors {
         let colors: Vec<_> = palette
             .split_whitespace()

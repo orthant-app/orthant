@@ -104,6 +104,20 @@ mod tests {
     ];
 
     #[test]
+    fn each_icon_points_to_its_file() {
+        for (glyph, name) in ALL {
+            assert_eq!(glyph.path(), format!("icons/{name}.svg"), "{glyph:?}");
+        }
+    }
+
+    #[test]
+    fn the_icon_requests_its_colour() {
+        let mut glyph = icon(Icon::Check, 24., 0xFF008000).into_any_element();
+        let style = glyph.downcast_mut::<gpui::Svg>().unwrap().text_style();
+        assert_eq!(style.color, Some(super::super::theme::color(0xFF008000)));
+    }
+
+    #[test]
     fn the_icons_load() {
         struct Glyph(Icon, f32);
         impl Render for Glyph {

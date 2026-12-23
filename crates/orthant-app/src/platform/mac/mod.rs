@@ -64,28 +64,26 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-fn parse_version(value: &str) -> Option<u32> {
-    let rest = value.trim_start().strip_prefix("Version")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim_start();
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if rest[digits..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
-    rest[..digits].parse().ok()
+#[repr(C)]
+struct NSOperatingSystemVersion {
+    major: isize,
+    minor: isize,
+    patch: isize,
+}
+
+// SAFETY: Foundation typedefs an anonymous struct of three NSInteger fields.
+unsafe impl Encode for NSOperatingSystemVersion {
+    const ENCODING: Encoding = Encoding::Struct("?", &[isize::ENCODING; 3]);
 }
 
 #[allow(dead_code)] // Used by the Settings wording.
 pub(crate) fn major_version() -> Option<u32> {
-    // SAFETY: NSProcessInfo supplies a live NSString for the version.
+    // SAFETY: NSProcessInfo returns the version by value, independent of language.
     unsafe {
         let info: *mut objc2::runtime::AnyObject =
             objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
-        let version: objc2::rc::Retained<objc2::runtime::AnyObject> =
-            objc2::msg_send![info, operatingSystemVersionString];
-        parse_version(&rust_string(&*version)?)
+        let version: NSOperatingSystemVersion = objc2::msg_send![info, operatingSystemVersion];
+        version.major.try_into().ok()
     }
 }
 
@@ -1037,27 +1035,23 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn the_major_version_reads_only_macos_versions() {
-        for (value, expected) in [
-            ("Version 15.1 (Build 24B83)", 15),
-            ("Version 13.6.9 (Build 22G830)", 13),
-            ("Version 14.0 (Build 23A344)", 14),
-            ("Version 26.0.1 (Build 25A362)", 26),
-            ("Version 15 (Build 24A335)", 15),
-            ("Version 27.2", 27),
-        ] {
-            assert_eq!(parse_version(value), Some(expected), "{value}");
-        }
-        for value in [
-            "",
-            "garbage",
-            "Version x.y (Build z)",
-            r#""Windows 10 Pro" 10.0 (Build 22631)"#,
-            "15.1",
-            "Version 15x",
-        ] {
-            assert_eq!(parse_version(value), None, "{value}");
-        }
+    fn the_major_version_matches_the_kernel() {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: the named sysctl writes at most len bytes into buf.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let version = std::ffi::CStr::from_bytes_with_nul(&buf[..len]).unwrap();
+        let major = version.to_str().unwrap().split('.').next().unwrap();
+        assert_eq!(major_version(), Some(major.parse().unwrap()));
     }
 
     #[gpui::test]

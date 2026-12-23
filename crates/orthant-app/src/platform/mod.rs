@@ -31,9 +31,23 @@ fn dark(cx: &App) -> bool {
 }
 
 pub(crate) fn apply_appearance(cx: &mut App, appearance: Appearance) {
+    apply_appearance_with(cx, appearance, &mut log::Stdout);
+}
+
+fn apply_appearance_with(cx: &mut App, appearance: Appearance, sink: &mut dyn Sink) {
+    // The language may have installed a theme before the first system read.
+    struct AppearanceLogged;
+    impl Global for AppearanceLogged {}
+
+    let previous = cx.try_global::<Theme>().copied();
     Theme::set_appearance(cx, appearance);
+    if !cx.has_global::<AppearanceLogged>() {
+        cx.set_global(AppearanceLogged);
+    } else if previous.as_ref() == Some(Theme::get(cx)) {
+        return;
+    }
     let theme = Theme::get(cx);
-    log::line(
+    sink.line(
         "appearance:",
         &[
             ("dark", theme.dark.to_string()),
@@ -196,4 +210,30 @@ fn log_login_status(status: LoginItemStatus) {
         LoginItemStatus::Unsupported => "unsupported",
     };
     log::line("login-item:", &[("status", label.into())]);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn appearance_is_logged_at_start_and_only_on_change(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Theme::default());
+        let mut lines = Vec::new();
+        let mut appearance = Appearance {
+            dark: false,
+            accent: None,
+            text_scale: 1.0,
+            reduce_motion: false,
+        };
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[orthant] appearance: dark=false accent="));
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 1);
+        appearance.reduce_motion = true;
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with(" text=1.00 motion=true"));
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 2);
+    });
 }

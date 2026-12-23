@@ -49,17 +49,29 @@ fn accent() -> Option<AccentColors> {
     accent_from_palette(&data[..(size as usize).min(data.len())])
 }
 
-fn scale(value: Option<f64>, sink: &mut dyn Sink) -> f32 {
-    match value.filter(|n| n.is_finite()) {
-        Some(n) => n.clamp(1.0, 2.25) as f32,
-        None => {
-            sink.line(
-                "UISettings: text scale unavailable",
-                &[("fallback", "1.00".into())],
-            );
-            1.0
-        }
-    }
+fn settings_unavailable(error: String, sink: &mut dyn Sink) -> (f32, bool) {
+    sink.line(
+        "UISettings: unavailable",
+        &[
+            ("error", error),
+            ("fallback_text", "1.00".into()),
+            ("fallback_reduce_motion", "false".into()),
+        ],
+    );
+    (1.0, false)
+}
+
+fn scale(value: Result<f64, String>, sink: &mut dyn Sink) -> f32 {
+    let error = match value {
+        Ok(n) if n.is_finite() => return n.clamp(1.0, 2.25) as f32,
+        Ok(n) => n.to_string(),
+        Err(error) => error,
+    };
+    sink.line(
+        "UISettings: text scale unavailable",
+        &[("error", error), ("fallback", "1.00".into())],
+    );
+    1.0
 }
 
 #[cfg(target_os = "windows")]
@@ -72,31 +84,40 @@ pub(crate) fn apply(cx: &mut gpui::App) {
 
 #[cfg(target_os = "windows")]
 mod native {
-    use super::{accent, scale};
+    use super::{accent, scale, settings_unavailable};
     use crate::{log, platform::NativeEvent, ui::theme::Appearance};
     use async_channel::Sender;
     use gpui::App;
     use windows::{
-        Foundation::TypedEventHandler, UI::ViewManagement::UISettings, core::IInspectable,
+        Foundation::TypedEventHandler,
+        UI::ViewManagement::{UISettings, UISettingsAnimationsEnabledChangedEventArgs},
+        core::IInspectable,
     };
 
     pub(crate) fn read(cx: &App) -> Appearance {
-        let settings = UISettings::new().ok();
-        let text = settings.as_ref().and_then(|s| s.TextScaleFactor().ok());
-        let reduce_motion = settings.is_some_and(|s| match s.AnimationsEnabled() {
-            Ok(enabled) => !enabled,
-            Err(error) => {
-                log::line(
-                    "UISettings: animations unavailable",
-                    &[("error", error.to_string())],
-                );
-                false
+        let (text_scale, reduce_motion) = match UISettings::new() {
+            Ok(settings) => {
+                let text = settings
+                    .TextScaleFactor()
+                    .map_err(|error| error.to_string());
+                let reduce_motion = match settings.AnimationsEnabled() {
+                    Ok(enabled) => !enabled,
+                    Err(error) => {
+                        log::line(
+                            "UISettings: animations unavailable",
+                            &[("error", error.to_string())],
+                        );
+                        false
+                    }
+                };
+                (scale(text, &mut log::Stdout), reduce_motion)
             }
-        });
+            Err(error) => settings_unavailable(error.to_string(), &mut log::Stdout),
+        };
         Appearance {
             dark: crate::platform::dark(cx),
             accent: accent(),
-            text_scale: scale(text, &mut log::Stdout),
+            text_scale,
             reduce_motion,
         }
     }
@@ -106,6 +127,7 @@ mod native {
         settings: Option<UISettings>,
         colors: Option<i64>,
         text: Option<i64>,
+        animations: Option<i64>,
     }
 
     impl Watch {
@@ -120,8 +142,16 @@ mod native {
                     return Self::default();
                 }
             };
-            // WinRT calls both handlers on worker threads. Only the sender
+            // WinRT calls the handlers on worker threads. Only the sender
             // leaves the UI thread. The foreground pump does the reads.
+            let motion_events = events.clone();
+            let motion_changed = TypedEventHandler::<
+                UISettings,
+                UISettingsAnimationsEnabledChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = motion_events.try_send(NativeEvent::AppearanceChanged);
+                Ok(())
+            });
             let changed = TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
                 let _ = events.try_send(NativeEvent::AppearanceChanged);
                 Ok(())
@@ -144,12 +174,33 @@ mod native {
                     )
                 })
                 .ok();
+            let animations = settings
+                .AnimationsEnabledChanged(&motion_changed)
+                .inspect_err(|error| {
+                    log::line(
+                        "UISettings: animations watch failed",
+                        &[("error", error.to_string())],
+                    )
+                })
+                .ok();
             Self {
                 settings: Some(settings),
                 colors,
                 text,
+                animations,
             }
         }
+    }
+
+    #[test]
+    fn the_watch_registers_every_change() {
+        let (tx, _rx) = async_channel::unbounded();
+        let watch = Watch::install(tx);
+        assert!(watch.settings.is_some());
+        assert!(watch.colors.is_some());
+        assert!(watch.text.is_some());
+        assert!(watch.animations.is_some());
+        drop(watch);
     }
 
     impl Drop for Watch {
@@ -160,6 +211,9 @@ mod native {
                 }
                 if let Some(token) = self.text {
                     let _ = settings.RemoveTextScaleFactorChanged(token);
+                }
+                if let Some(token) = self.animations {
+                    let _ = settings.RemoveAnimationsEnabledChanged(token);
                 }
             }
         }
@@ -230,12 +284,28 @@ mod tests {
     }
 
     #[test]
+    fn settings_failure_logs_both_fallbacks_and_the_cause() {
+        let mut lines = Vec::new();
+        assert_eq!(
+            settings_unavailable("creation failed".into(), &mut lines),
+            (1.0, false)
+        );
+        assert_eq!(
+            lines,
+            [
+                r#"[orthant] UISettings: unavailable error="creation failed" fallback_text=1.00 fallback_reduce_motion=false"#
+            ]
+        );
+    }
+
+    #[test]
     fn the_text_size_reads() {
         let mut lines = Vec::new();
-        assert_eq!(scale(None, &mut lines), 1.0);
+        assert_eq!(scale(Err("read failed".into()), &mut lines), 1.0);
         assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("read failed"), "{}", lines[0]);
         for (raw, expected) in [(0.5, 1.), (1.75, 1.75), (3., 2.25)] {
-            assert_eq!(scale(Some(raw), &mut lines), expected);
+            assert_eq!(scale(Ok(raw), &mut lines), expected);
         }
         #[cfg(target_os = "windows")]
         {

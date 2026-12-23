@@ -94,9 +94,13 @@ impl Choice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT_DOMAIN: AtomicU32 = AtomicU32::new(0);
 
     struct Domain {
         choice: Choice,
+        folder: std::path::PathBuf,
     }
 
     impl Domain {
@@ -105,12 +109,15 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            Self {
-                choice: Choice(format!(
-                    "app.orthant.test.languages.{}.{id}",
-                    std::process::id()
-                )),
-            }
+            let count = NEXT_DOMAIN.fetch_add(1, Ordering::Relaxed);
+            let name = format!(
+                "app.orthant.test.languages.{}.{id}.{count}",
+                std::process::id()
+            );
+            let folder = std::env::temp_dir().join(name);
+            let choice = Choice(folder.join("choice").to_str().unwrap().to_owned());
+            std::fs::create_dir(&folder).unwrap();
+            Self { choice, folder }
         }
         fn seed(&self, value: &AnyObject) {
             // SAFETY: local property list, in this test's unique domain.
@@ -144,12 +151,13 @@ mod tests {
 
     impl Drop for Domain {
         fn drop(&mut self) {
-            // SAFETY: this domain belongs only to this test, including on panic.
-            unsafe {
-                let defaults: *mut AnyObject =
-                    msg_send![class!(NSUserDefaults), standardUserDefaults];
-                let _: () =
-                    msg_send![defaults, removePersistentDomainForName: &*ns_string(&self.choice.0)];
+            let _ = std::fs::remove_dir_all(&self.folder);
+            if !std::thread::panicking() {
+                assert!(
+                    !self.folder.try_exists().unwrap(),
+                    "left {}",
+                    self.folder.display()
+                );
             }
         }
     }

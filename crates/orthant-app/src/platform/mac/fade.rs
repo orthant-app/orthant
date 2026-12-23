@@ -9,8 +9,8 @@
 //!
 //! The ramp is AppKit's, on the window: `alphaValue` through
 //! `NSAnimationContext` and the window's `animator`, as Orthant's is. GPUI
-//! never sets a window's alpha (no `alphaValue` anywhere in gpui-pre-macos
-//! 0.3.16), so nothing of GPUI's fights it, and what `build/probe` reads as a
+//! never sets a window's alpha (no `alphaValue` anywhere in gpui_platform_macos
+//! 0.3.0), so nothing of GPUI's fights it, and what `build/probe` reads as a
 //! window's alpha is this ramp.
 
 use crate::platform::Workaround;
@@ -139,11 +139,11 @@ pub const FADE_IN: Workaround = Workaround {
     assumes: "setAlphaValue: 0, then NSAnimationContext runAnimationGroup: animating the window's \
         animator to alpha 1 over 100 ms, both public AppKit on the NSWindow GPUI's HasWindowHandle \
         gives, sent inside open_window's build closure: GPUI has ordered the panel front (show: true, \
-        focus: false is orderFront:, gpui-pre-macos 0.3.16 window.rs:1379-1384) but drawn nothing, \
-        so the panel is never seen at full alpha first. GPUI never sets a window's alpha (no \
-        alphaValue in gpui-pre-macos 0.3.16), and each summon opens new panels, so nothing resets \
-        it. Under Reduce Motion, read at the summon, it sends nothing and the panel shows at once \
-        (Orthant's alphaValue = reduceMotion ? 1 : 0).",
+        focus: false is orderFront:, gpui_platform_macos 0.3.0 window.rs:1379-1384) but drawn \
+        nothing, so the panel is never seen at full alpha first. GPUI never sets a window's alpha \
+        (no alphaValue in gpui_platform_macos 0.3.0), and each summon opens new panels, so \
+        nothing resets it. Under Reduce Motion, read at the summon, it sends nothing and the panel \
+        shows at once (Orthant's alphaValue = reduceMotion ? 1 : 0).",
 };
 
 pub const FADE_OUT: Workaround = Workaround {

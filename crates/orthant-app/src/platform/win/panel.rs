@@ -3,7 +3,7 @@
 //! read-back of what they left.
 //!
 //! GPUI opens a PopUp with `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and no
-//! `WS_EX_NOACTIVATE` (gpui-pre-windows 0.3.16 `window.rs:501-524`), and
+//! `WS_EX_NOACTIVATE` (gpui_platform_windows 0.3.0 `window.rs:501-524`), and
 //! answers `WM_MOUSEACTIVATE` with `MA_ACTIVATE` (`events.rs:97`): a click
 //! would activate the panel and take the foreground from the app in front.
 //! Orthant's panels have neither (`windows_overlay_set.cpp:329, 382`).

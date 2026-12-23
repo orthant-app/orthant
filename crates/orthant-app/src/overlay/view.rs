@@ -173,7 +173,7 @@ impl Listener {
 
 /// The button a GPUI event really was. GPUI reports a Control-held left press
 /// on macOS, and its release while Control is still held, as the right
-/// button (gpui-pre-macos 0.3.16 `window.rs:3174-3220`); AppKit's own event
+/// button (gpui_platform_macos 0.3.0 `window.rs:3174-3220`); AppKit's own event
 /// says left.
 fn real_button(gpui: MouseButton) -> MouseButton {
     if gpui == MouseButton::Right && crate::platform::native_left_mouse() {
@@ -214,7 +214,7 @@ impl PanelView {
                 }
                 if step.arm_submitted {
                     // Runs when this draw's update finishes, after GPUI's
-                    // frame request has called `present` (window.rs:2306-2308,
+                    // frame request has called `present` (window.rs:2372-2374,
                     // then App::finish_update).
                     let stamps = stamps.clone();
                     window.defer(cx, move |_, _| {
@@ -389,7 +389,7 @@ impl PanelView {
     ///
     /// A disabled button keeps a listener, which reports the press as one on a
     /// disabled button (the controller ignores it): without one, GPUI's
-    /// fallback for an unmatched `Click` (gpui-pre 0.3.16 window.rs:8031-8049) would
+    /// fallback for an unmatched `Click` (gpui 0.3.0 window.rs:8091-8109) would
     /// send a synthetic mouse press to the node's centre, on the cells. Its
     /// `Click` is then taken off the node's advertised actions in the same
     /// closure that marks it disabled, which runs after GPUI writes them, so

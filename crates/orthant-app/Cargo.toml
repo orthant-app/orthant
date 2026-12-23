@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 orthant-core = { path = "../orthant-core" }
-gpui = { package = "gpui-pre", version = "=0.3.16" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = [
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = [
     "font-kit",
     "x11",
     "wayland",
@@ -31,7 +31,7 @@ muda = { version = "=0.21.2", default-features = false }
 [dev-dependencies]
 sha2 = "=0.10.9"
 orthant-core = { path = "../orthant-core", features = ["test-support"] }
-gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"

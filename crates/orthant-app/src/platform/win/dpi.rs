@@ -7,7 +7,7 @@
 //! a different monitor at its DPI. Moved to a monitor at another scale, Windows
 //! sends `WM_DPICHANGED`, and GPUI's handler moves the window to the rect
 //! Windows suggests, which keeps its logical size, not the work area
-//! (gpui-pre-windows 0.3.16 `events.rs:877-949`). The panel's subclass fits it
+//! (gpui_platform_windows 0.3.0 `events.rs:877-949`). The panel's subclass fits it
 //! back once GPUI has handled the message (`refit`), as Orthant's
 //! `OnPanelDpiChanged` does.
 
@@ -65,7 +65,7 @@ pub const STYLE_SET: u32 = 0x8000_0000;
 
 /// A panel's window style from the one GPUI gave it: `WS_POPUP`, with no
 /// caption and no system menu, every other bit kept. GPUI creates a PopUp
-/// with style 0 (gpui-pre-windows 0.3.16 `window.rs:501-502`), which Windows
+/// with style 0 (gpui_platform_windows 0.3.0 `window.rs:501-502`), which Windows
 /// makes captioned, and GPUI's no-titlebar `WM_NCCALCSIZE` then keeps that
 /// frame on the left, right and bottom (`events.rs:779-800`), so the client
 /// sat inside the work area `place` puts the window on. Frameless, the client
@@ -338,8 +338,8 @@ mod tests {
         );
     }
 
-    /// GPUI creates a PopUp with style 0 (gpui-pre-windows
-    /// 0.3.16 `window.rs:501-502`), which Windows makes captioned
+    /// GPUI creates a PopUp with style 0 (gpui_platform_windows
+    /// 0.3.0 `window.rs:501-502`), which Windows makes captioned
     /// (`WS_CAPTION | WS_CLIPSIBLINGS`); the panel becomes Orthant's frameless
     /// `WS_POPUP` (`windows_overlay_set.cpp:383`), every other bit kept.
     #[test]

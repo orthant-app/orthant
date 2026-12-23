@@ -76,7 +76,9 @@ fn main() {
     let (store, state) = orthant_app::load_store(identity, paths, &dirs);
 
     // An agent never quits because its last window closed.
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let app = gpui_platform::application()
+        .with_assets(orthant_app::Icons)
+        .with_quit_mode(QuitMode::Explicit);
     // Accessory from launch, so no Dock icon appears before `run` calls back.
     #[cfg(target_os = "macos")]
     let app = app.with_windowing(gpui::WindowingRequest::Headless);

@@ -48,6 +48,7 @@ impl TestWindow {
     ) -> Self {
         let mut app =
             TestAppContext::build_with_text_system(TestDispatcher::new(0), None, real_text());
+        app.set_global(super::theme::Theme::default());
         let window = app.open_window(size(px(width), px(height)), build);
         let mut cx = VisualTestContext::from_window(window.into(), &app);
         cx.simulate_accessibility_activation();
@@ -253,9 +254,10 @@ pub(crate) fn picture<V: Render>(
     }
     let mut cx = HeadlessAppContext::with_platform(
         real_text(),
-        Arc::new(()),
+        Arc::new(super::icons::Icons),
         gpui_platform::current_headless_renderer,
     );
+    cx.update(|cx| cx.set_global(super::theme::Theme::default()));
     let window = match cx.open_window(size(px(width), px(height)), |window, cx| {
         cx.new(|cx| build(window, cx))
     }) {

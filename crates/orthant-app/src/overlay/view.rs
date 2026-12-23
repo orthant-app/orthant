@@ -22,6 +22,7 @@ use gpui::{
     Role, StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Window,
     accesskit, canvas, div, fill, img, point, px, quad, size,
 };
+use orthant_core::identity::PlatformKind;
 use orthant_core::session::{DisplayId, PanelState};
 use orthant_core::timing::{self, PanelStamps};
 use std::cell::RefCell;
@@ -585,7 +586,11 @@ impl Render for PanelView {
         // The chip: the app's icon at 16 by 16, contained, 7 from its name,
         // in white 12 point semibold, ellipsized (:521-545).
         stack = stack.child(app_name_strip(
-            at(l.chip),
+            at(l.chip).font(crate::ui::text::font(
+                PlatformKind::current(),
+                strings.lang,
+                FontWeight::SEMIBOLD,
+            )),
             self.icon.as_ref(),
             StyledText::new(self.app_name.clone()),
             text_scale,

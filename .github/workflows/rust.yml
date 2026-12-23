@@ -17,6 +17,7 @@ on:
       - lib/core/windows_keys.dart
       - lib/core/windows_login_item.dart
       - 'lib/l10n/*.arb'
+      - lib/settings/platform_theme.dart
       - lib/shortcuts/bindings.dart
       - lib/shortcuts/region_commands.dart
       - macos/Runner/HotkeyManager.swift

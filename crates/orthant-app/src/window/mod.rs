@@ -2,10 +2,11 @@
 mod dev_page;
 
 use crate::log;
+use crate::ui::text_field::TextField;
 use crate::ui::theme::{Theme, color};
 use gpui::{
-    App, AsyncApp, Context, FocusHandle, Global, IntoElement, Render, Task, Window, WindowHandle,
-    WindowOptions, canvas, div, prelude::*,
+    App, AsyncApp, Context, Entity, FocusHandle, Focusable, Global, IntoElement, Render, Task,
+    Window, WindowHandle, WindowOptions, canvas, div, prelude::*,
 };
 use orthant_core::identity::PlatformKind;
 use orthant_core::reveal::{Reveal, Wait};
@@ -57,7 +58,7 @@ pub(crate) fn install(cx: &mut App, setup: Setup) {
                 window = Live::open(cx, &setup).await;
             }
             if let Some(window) = &mut window {
-                window.receive(request, cx);
+                window.receive(request, cx).await;
             }
         }
     })
@@ -85,6 +86,7 @@ pub(crate) fn say(cx: &mut App, text: String) {
 }
 
 struct Root {
+    field: Option<Entity<TextField>>,
     focus: FocusHandle,
     content: Option<Content>,
     first_picture: Option<u64>,
@@ -98,7 +100,7 @@ impl Render for Root {
             return root;
         };
         let page = match content {
-            Content::Dev(index) => dev_page::page(*index),
+            Content::Dev(index) => dev_page::page(*index, self.field.as_ref()),
         };
         let mut root = root
             .bg(color(Theme::get(cx).tokens.window_background))
@@ -151,6 +153,7 @@ impl Live {
                     false
                 });
                 cx.new(|cx| Root {
+                    field: None,
                     focus: cx.focus_handle(),
                     content: None,
                     first_picture: None,
@@ -182,7 +185,29 @@ impl Live {
         })
     }
 
-    fn receive(&mut self, request: Request, cx: &mut AsyncApp) {
+    async fn receive(&mut self, request: Request, cx: &mut AsyncApp) {
+        let leaving = matches!(
+            request,
+            Request::Hide(_)
+                | Request::Show(Content::Dev(1..), _)
+                | Request::Update(Content::Dev(1..))
+        );
+        if leaving && self.reveal.is_up() {
+            let pending = self
+                .handle
+                .update(cx, |root, window, cx| {
+                    if !matches!(root.content, Some(Content::Dev(0))) {
+                        return None;
+                    }
+                    root.field
+                        .as_ref()?
+                        .update(cx, |field, cx| field.leave(window, cx))
+                })
+                .expect("the app window stays open");
+            if let Some(done) = pending {
+                let _ = done.recv().await;
+            }
+        }
         match request {
             Request::Show(content, requested) => {
                 if let Some(wait) = self.reveal.show() {
@@ -261,6 +286,14 @@ impl Live {
                     });
                 } else if content.is_none() {
                     root.first_picture = None;
+                }
+                if matches!(content, Some(Content::Dev(0))) {
+                    let field = root.field.get_or_insert_with(|| dev_page::field(cx));
+                    if first.is_some() || !matches!(root.content, Some(Content::Dev(0))) {
+                        field.focus_handle(cx).focus(window, cx);
+                    }
+                } else if matches!(root.content, Some(Content::Dev(0))) {
+                    root.focus.focus(window, cx);
                 }
                 root.content = content;
                 cx.notify();
@@ -421,6 +454,106 @@ mod tests {
 
     fn tree(view: &mut VisualTestContext) -> String {
         view.update(|window, _| window.debug_a11y_tree_json().unwrap())
+    }
+
+    #[gpui::test]
+    fn page_a_waits_for_the_windows_commit_before_leaving(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        let calls = setup_for(cx, PlatformKind::Windows);
+        cx.set_global(Theme {
+            platform: PlatformKind::Windows,
+            ..Theme::default()
+        });
+        let mut expected = String::new();
+        for hide_window in [true, false] {
+            send(cx, |cx| show(cx, Content::Dev(0)));
+            let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+            view.simulate_input("a");
+            expected.push('a');
+            let field = view.update(|w, cx| {
+                w.root::<Root>()
+                    .unwrap()
+                    .unwrap()
+                    .read(cx)
+                    .field
+                    .clone()
+                    .unwrap()
+            });
+            view.update(|w, cx| {
+                field.update(cx, |f, cx| {
+                    assert_eq!(f.text(), expected, "first key after opening");
+                    f.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                })
+            });
+            let before = calls.names();
+            cx.update(|cx| {
+                if hide_window {
+                    hide(cx)
+                } else {
+                    show(cx, Content::Dev(1))
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(calls.names(), before, "premature hide or page switch");
+            view.update(|w, cx| {
+                field.update(cx, |f, cx| {
+                    assert!(!f.accepts_text_input(w, cx));
+                    assert!(f.marked_text_range(w, cx).is_some());
+                    f.replace_text_in_range(None, "你", w, cx);
+                })
+            });
+            frame(cx);
+            expected.push('你');
+            assert_eq!(
+                view.update(|_, cx| field.read(cx).text().to_owned()),
+                expected
+            );
+            assert_eq!(
+                calls.names().last().unwrap(),
+                if hide_window { "hide" } else { "forward" }
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn hiding_ends_a_composition(cx: &mut TestAppContext) {
+        use gpui::{EntityInputHandler, Focusable};
+        setup(cx);
+        let mut view = page_a(cx);
+        let field = view.update(|w, cx| w.root::<Root>().unwrap().unwrap().read(cx).field.clone());
+        assert!(field.is_some(), "page A must own a field");
+        let field = field.unwrap();
+        view.simulate_input("a");
+        assert_eq!(view.update(|_, cx| field.read(cx).text().to_owned()), "a");
+        let mut expected = "a".to_owned();
+        for hide_window in [true, false] {
+            view.update(|w, cx| {
+                field.update(cx, |f, cx| {
+                    f.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                    assert!(f.marked_text_range(w, cx).is_some());
+                })
+            });
+            if hide_window {
+                send(cx, hide);
+            } else {
+                send(cx, |cx| update(cx, Content::Dev(1)));
+            }
+            frame(cx);
+            view.update(|w, cx| {
+                field.update(cx, |f, cx| {
+                    assert!(f.marked_text_range(w, cx).is_none());
+                    assert!(!f.focus_handle(cx).is_focused(w));
+                })
+            });
+            expected.push_str("ni");
+            send(cx, |cx| show(cx, Content::Dev(0)));
+            view.simulate_input("a");
+            expected.push('a');
+            assert_eq!(
+                view.update(|_, cx| field.read(cx).text().to_owned()),
+                expected
+            );
+        }
     }
 
     #[gpui::test]

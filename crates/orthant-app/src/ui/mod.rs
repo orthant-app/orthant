@@ -1,5 +1,6 @@
 pub(crate) mod icons;
 pub(crate) mod text;
+pub(crate) mod text_field;
 pub(crate) mod theme;
 
 #[cfg(test)]

@@ -16,10 +16,12 @@
 //! Windows (`GridOverlay.scale`).
 
 use crate::geometry::{DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, WinRect, grid_cells_size_for};
+use crate::languages::Lang;
 use crate::selection::{
     Cell, CellBlock, GridDirection, block_from, move_selection_for, point_to_cell,
     preview_to_local, target_rect,
 };
+use crate::strings::Strings;
 
 /// A summon and its eventual placement share one identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,24 +136,29 @@ pub struct Layout {
 
 impl Layout {
     pub fn for_display(display: &DisplayInfo, rows: u32) -> Layout {
+        Self::with_text(display, rows, 1.0)
+    }
+
+    pub fn with_text(display: &DisplayInfo, rows: u32, text_scale: f64) -> Layout {
+        let chip_height = CHIP_ROW_HEIGHT * text_scale;
         let size = (
             display.frame.width / display.scale,
             display.frame.height / display.scale,
         );
         let (cw, ch) = grid_cells_size_for(size.0, size.1, rows);
         let w = cw + PANEL_PADDING * 2.0;
-        let h = ch + PANEL_PADDING * 2.0 + CHIP_ROW_HEIGHT + CHIP_GAP;
+        let h = ch + PANEL_PADDING * 2.0 + chip_height + CHIP_GAP;
         // Rect.fromCenter: centre minus half the size.
         let card = WinRect::new(size.0 / 2.0 - w / 2.0, size.1 / 2.0 - h / 2.0, w, h);
         let chip = WinRect::new(
             card.x + PANEL_PADDING,
             card.y + PANEL_PADDING,
             card.width - PANEL_PADDING * 2.0,
-            CHIP_ROW_HEIGHT,
+            chip_height,
         );
         // Rect.fromLTRB, as the Dart builds it.
         let left = card.x + PANEL_PADDING;
-        let top = card.y + PANEL_PADDING + CHIP_ROW_HEIGHT + CHIP_GAP;
+        let top = card.y + PANEL_PADDING + chip_height + CHIP_GAP;
         let right = card.x + card.width - PANEL_PADDING;
         let bottom = card.y + card.height - PANEL_PADDING;
         let cells = WinRect::new(left, top, right - left, bottom - top);
@@ -209,6 +216,8 @@ pub struct Session {
     cols: u32,
     rows: u32,
     gap: f64,
+    strings: Strings,
+    text_scale: f64,
     /// The session was dismissed: its panels may still be on screen (fading
     /// out on macOS) but take nothing (`end`).
     ended: bool,
@@ -266,10 +275,32 @@ impl Session {
             cols,
             rows,
             gap,
+            strings: Strings {
+                lang: Lang::En,
+                app: "Orthant",
+            },
+            text_scale: 1.0,
             ended: false,
             spoken: None,
             spoken_seq: 0,
         }
+    }
+
+    pub fn with_words(mut self, strings: Strings, text_scale: f64) -> Session {
+        self.strings = strings;
+        self.text_scale = text_scale;
+        for panel in &mut self.panels {
+            panel.layout = Layout::with_text(&panel.info, self.rows, text_scale);
+        }
+        self
+    }
+
+    pub fn strings(&self) -> Strings {
+        self.strings
+    }
+
+    pub fn text_scale(&self) -> f64 {
+        self.text_scale
     }
 
     /// The session is over (Orthant's `session = nil // invalidate
@@ -912,5 +943,21 @@ mod tests {
         for (r, s) in all {
             assert_eq!(r.label(), s);
         }
+    }
+
+    #[test]
+    fn the_strip_grows_with_the_text() {
+        let d = two()[0];
+        let normal = Layout::for_display(&d, 6);
+        assert_eq!(Layout::with_text(&d, 6, 1.0), normal);
+        let large = Layout::with_text(&d, 6, 2.25);
+        assert_eq!(large.chip.height, 36.0);
+        assert_eq!(large.card.height, normal.card.height + 20.0);
+        assert_eq!(large.card.width, normal.card.width);
+        assert_eq!(
+            (large.cells.width, large.cells.height),
+            (normal.cells.width, normal.cells.height)
+        );
+        assert_eq!(large.cells.y, large.chip.y + large.chip.height + CHIP_GAP);
     }
 }

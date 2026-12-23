@@ -19,8 +19,8 @@ use gpui::{
     AccessibleAction, App, Bounds, BoxShadow, Context, DispatchPhase, Entity, FontWeight, Global,
     Hsla, Image, ImageFormat, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, Rgba,
-    Role, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, accesskit, canvas,
-    div, fill, img, point, px, quad, size,
+    Role, StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, Window,
+    accesskit, canvas, div, fill, img, point, px, quad, size,
 };
 use orthant_core::session::{DisplayId, PanelState};
 use orthant_core::timing::{self, PanelStamps};
@@ -475,15 +475,50 @@ impl PanelView {
     }
 }
 
+fn app_name_strip(
+    strip: gpui::Div,
+    icon: Option<&Arc<RenderImage>>,
+    text: StyledText,
+    text_scale: f64,
+) -> gpui::Div {
+    let mut strip = strip.flex().flex_row().items_center();
+    if let Some(icon) = icon {
+        strip = strip
+            .child(
+                img(icon.clone())
+                    .w(px(16.))
+                    .h(px(16.))
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(div().w(px(7.)).flex_shrink_0());
+    }
+    let font_size = 12.0 * text_scale;
+    // The line can be taller than the strip. Let it overhang evenly.
+    strip.child(
+        div()
+            .min_w(px(0.))
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(font_size as f32))
+            .line_height(px((font_size * 1.43).round() as f32))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color(WHITE, 1.0))
+            .child(text),
+    )
+}
+
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let (state, grid, target, spoken) = {
+        let (state, grid, target, spoken, strings, text_scale) = {
             let s = self.shared.borrow();
             (
                 s.panel(self.display),
                 s.grid(),
                 s.target_of(self.display),
                 s.spoken(),
+                s.strings(),
+                s.text_scale(),
             )
         };
         // Whether an assistive client has this panel's tree: never logged for
@@ -549,29 +584,12 @@ impl Render for PanelView {
         );
         // The chip: the app's icon at 16 by 16, contained, 7 from its name,
         // in white 12 point semibold, ellipsized (:521-545).
-        let mut chip = at(l.chip).flex().flex_row().items_center();
-        if let Some(icon) = &self.icon {
-            chip = chip
-                .child(
-                    img(icon.clone())
-                        .w(px(16.))
-                        .h(px(16.))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(div().w(px(7.)));
-        }
-        chip = chip.child(
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(WHITE, 1.0))
-                .child(self.app_name.clone()),
-        );
-        stack = stack.child(chip);
+        stack = stack.child(app_name_strip(
+            at(l.chip),
+            self.icon.as_ref(),
+            StyledText::new(self.app_name.clone()),
+            text_scale,
+        ));
         let (cols, rows) = grid;
         stack = stack.child(
             at(l.cells).child(
@@ -587,6 +605,7 @@ impl Render for PanelView {
             app: &self.app_name,
             grid,
             words: Words::current(),
+            strings,
             a11y_active,
         };
         let tree = a11y::grid_node(&state, target.map(|c| c.rect), &facts, spoken);
@@ -606,6 +625,7 @@ impl Render for PanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext;
 
     #[test]
     fn colours_are_flutters() {
@@ -632,5 +652,108 @@ mod tests {
     #[test]
     fn the_chip_icon_is_a_png() {
         assert_eq!(&CHIP_PNG[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn the_app_name_follows_the_text_size() {
+        use crate::ui::testing::TestWindow;
+        struct Name {
+            layout: Rc<RefCell<Option<gpui::TextLayout>>>,
+            scale: f64,
+            height: f32,
+        }
+        impl Render for Name {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("An app name so long it cannot fit within the strip");
+                *self.layout.borrow_mut() = Some(text.layout().clone());
+                let icon = cx.global::<ChipIcon>().0.as_ref().expect("decoded icon");
+                app_name_strip(
+                    div().w(px(100.)).h(px(self.height)),
+                    Some(icon),
+                    text,
+                    self.scale,
+                )
+            }
+        }
+        for (scale, height, font_size, line_height) in [(2.25, 36., 27., 39.), (1.0, 16., 12., 17.)]
+        {
+            let layout = Rc::new(RefCell::new(None));
+            let observed = layout.clone();
+            let _window = TestWindow::open((100., 60.), move |_, cx| {
+                init(cx);
+                Name {
+                    layout: observed,
+                    scale,
+                    height,
+                }
+            });
+            let layout = layout.borrow();
+            let layout = layout.as_ref().unwrap();
+            assert_eq!(layout.line_layouts()[0].font_size(), px(font_size));
+            assert_eq!(layout.line_height(), px(line_height));
+            assert!(layout.text().ends_with('…'), "{}", layout.text());
+            assert_eq!(layout.bounds().origin.x, px(23.));
+            assert!(layout.bounds().size.width <= px(77.));
+            assert_eq!(
+                layout.bounds().origin.y + layout.bounds().size.height / 2.,
+                px(height / 2.)
+            );
+        }
+    }
+
+    #[test]
+    fn a_traditional_chinese_summon_describes_the_first_frame_in_chinese() {
+        use crate::platform::{DisplayInfo, Rect};
+        use crate::ui::testing::TestWindow;
+        use orthant_core::{
+            controller::session_display,
+            languages::Lang,
+            session::{Session, SessionId},
+            strings::{Strings, testing::english_left},
+        };
+        let strings = Strings {
+            lang: Lang::ZhHant,
+            app: "Orthant",
+        };
+        let bounds = Rect {
+            x: 0.,
+            y: 0.,
+            w: 1440.,
+            h: 900.,
+        };
+        let display = DisplayInfo {
+            id: DisplayId(1),
+            frame: bounds,
+            visible: bounds,
+            scale: 1.,
+        };
+        let shared = Rc::new(RefCell::new(
+            Session::new(SessionId(1), vec![session_display(&display)], display.id)
+                .with_words(strings, 1.0),
+        ));
+        let open = PanelOpen {
+            session: SessionId(1),
+            display,
+            shared,
+            press: timing::Press::now(),
+            active: true,
+            app_name: "記事本".into(),
+        };
+        let mut window = TestWindow::open((1440., 900.), move |_, cx| {
+            let notifier = cx.new(|_| Notifier);
+            let (events, _) = async_channel::unbounded();
+            PanelView::new(&open, notifier, events, cx)
+        });
+        let tree = window.tree();
+        let label = strings.overlay_grid_label(
+            "記事本",
+            &strings.overlay_columns(6),
+            &strings.overlay_rows(6),
+        );
+        assert!(tree.texts().contains(&label), "{:?}", tree.texts());
+        for text in tree.texts() {
+            assert!(english_left(&text, "記事本").is_empty(), "{text}");
+        }
+        assert!(tree.texts().contains(&"記事本".into()));
     }
 }

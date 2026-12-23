@@ -3,10 +3,12 @@ use crate::{log, overlay, store::Store};
 use gpui::{App, Global};
 use orthant_core::engine::{AppState, HotkeySummary};
 use orthant_core::identity::{AppIdentity, PlatformKind};
+use orthant_core::languages::Lang;
 use orthant_core::log::Sink;
 use orthant_core::login_item::LoginItemStatus;
 pub(crate) use orthant_core::platform::*;
 use orthant_core::session::DisplayId;
+use orthant_core::strings::Strings;
 use orthant_core::tray::{TrayEntry, tray_tooltip};
 use tray::AppTray;
 
@@ -87,7 +89,15 @@ impl Shell {
 
     fn sync_tray(&mut self, entries: &[TrayEntry], events: &async_channel::Sender<NativeEvent>) {
         if let Some(identity) = self.initial_identity.take() {
-            let tooltip = tray_tooltip(identity, PlatformKind::current(), None);
+            let tooltip = tray_tooltip(
+                identity,
+                PlatformKind::current(),
+                None,
+                Strings {
+                    lang: Lang::En,
+                    app: identity.display_name,
+                },
+            );
             match AppTray::new(&identity, entries, tooltip.as_deref(), events.clone()) {
                 Ok(tray) => self.tray = Some(tray),
                 Err(error) => log::line("tray: failed", &[("error", error)]),

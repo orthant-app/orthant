@@ -39,9 +39,6 @@ pub(crate) fn command(platform: PlatformKind, key: &Keystroke) -> Option<Edit> {
     use Unit::*;
 
     let m = key.modifiers;
-    if m.function {
-        return None;
-    }
     let mac = platform == Mac;
     let modifiers = (m.control, m.alt, m.platform);
     let plain = (false, false, false);
@@ -52,6 +49,9 @@ pub(crate) fn command(platform: PlatformKind, key: &Keystroke) -> Option<Edit> {
     let primary = if mac { cmd } else { ctrl };
 
     let name = key.key.as_str();
+    if m.function {
+        return (mac && name == "enter" && modifiers == plain && !m.shift).then_some(Submit);
+    }
     let forward = matches!(name, "right" | "down" | "end" | "f" | "e" | "n");
     let unit = match name {
         "left" | "right" if modifiers == plain => Some(Character),
@@ -97,7 +97,7 @@ pub(crate) fn command(platform: PlatformKind, key: &Keystroke) -> Option<Edit> {
         }
     }
 
-    if m.shift {
+    if m.shift && !matches!(name, "backspace" | "delete") {
         return None;
     }
     let forward = matches!(name, "delete" | "d" | "k");
@@ -264,10 +264,7 @@ impl FieldModel {
     // An explicit replacement (including a paste) is its own undo step.
     pub fn insert(&mut self, range: Option<Range<usize>>, text: &str) {
         let text = single_line(text);
-        let group = if range.is_none()
-            && self.selection().is_empty()
-            && text.graphemes(true).count() == 1
-        {
+        let group = if range.is_none() && text.graphemes(true).count() == 1 {
             Some(Group::Typing)
         } else {
             None
@@ -331,25 +328,47 @@ impl FieldModel {
 
     #[allow(clippy::wrong_self_convention)] // Offsets are relative to this field.
     pub fn from_utf16(&self, utf16: Range<usize>) -> Range<usize> {
-        let offset = |at| {
+        let offset = |at, round_up| {
             let mut units = 0;
             for (byte, grapheme) in self.text().grapheme_indices(true) {
+                if units == at {
+                    return byte;
+                }
                 units += grapheme.encode_utf16().count();
                 if units > at {
-                    return byte;
+                    return if round_up {
+                        byte + grapheme.len()
+                    } else {
+                        byte
+                    };
                 }
             }
             self.text().len()
         };
-        ordered(offset(utf16.start), offset(utf16.end))
+        let range = ordered(utf16.start, utf16.end);
+        offset(range.start, false)..offset(range.end, !range.is_empty())
     }
 
     fn replacement_range(&self, range: Option<Range<usize>>) -> Range<usize> {
         if let Some(range) = range {
-            ordered(
-                floor_boundary(self.text(), range.start),
-                floor_boundary(self.text(), range.end),
-            )
+            let range = ordered(range.start, range.end);
+            // An input method can return the visible mark or the exact bytes it supplied.
+            if let Some(composition) = &self.composition
+                && let Some(marked) = self.composing()
+                && marked.start <= range.start
+                && range.end <= marked.end
+                && range.start <= composition.range.start
+                && composition.range.end <= range.end
+            {
+                return composition.range.clone();
+            }
+            let start = floor_boundary(self.text(), range.start);
+            let end = if range.is_empty() {
+                start
+            } else {
+                ceil_boundary(self.text(), range.end)
+            };
+            start..end
         } else if let Some(composition) = &self.composition {
             composition.range.clone()
         } else {
@@ -490,6 +509,7 @@ mod tests {
             ("shift-up", movement(Line, false, true)),
             ("shift-down", movement(Line, true, true)),
             ("backspace", deletion(Character, false)),
+            ("shift-backspace", deletion(Character, false)),
             ("delete", deletion(Character, true)),
             ("enter", Submit),
             ("escape", Cancel),
@@ -524,6 +544,11 @@ mod tests {
             ("alt-delete", deletion(Word, true)),
             ("cmd-delete", deletion(Line, true)),
             ("ctrl-k", deletion(Line, true)),
+            ("shift-alt-backspace", deletion(Word, false)),
+            ("shift-cmd-backspace", deletion(Line, false)),
+            ("shift-delete", deletion(Character, true)),
+            ("shift-alt-delete", deletion(Word, true)),
+            ("shift-cmd-delete", deletion(Line, true)),
             ("cmd-x", Cut),
             ("cmd-c", Copy),
             ("cmd-v", Paste),
@@ -531,6 +556,7 @@ mod tests {
             ("cmd-z", Undo),
             ("shift-cmd-z", Redo),
             ("ctrl-t", Swap),
+            ("fn-enter", Submit),
         ];
         let windows = [
             ("ctrl-left", movement(Word, false, false)),
@@ -547,6 +573,8 @@ mod tests {
             ("shift-ctrl-end", movement(Line, true, true)),
             ("ctrl-backspace", deletion(Word, false)),
             ("ctrl-delete", deletion(Word, true)),
+            ("shift-ctrl-backspace", deletion(Word, false)),
+            ("shift-ctrl-delete", deletion(Word, true)),
             ("ctrl-x", Cut),
             ("ctrl-c", Copy),
             ("ctrl-v", Paste),
@@ -754,6 +782,19 @@ mod tests {
         field.insert(None, "x");
         field.apply(Mac, &Redo);
         assert_eq!(field.text(), "Left hax");
+
+        let mut field = FieldModel::new("Left half");
+        field.apply(Mac, &SelectAll);
+        for letter in ["R", "i", "g", "h", "t"] {
+            field.insert(None, letter);
+        }
+        assert_eq!(field.text(), "Right");
+        field.apply(Mac, &Undo);
+        assert_eq!(field.text(), "Left half");
+        assert_eq!(field.selection(), 0..9);
+        field.apply(Mac, &Redo);
+        assert_eq!(field.text(), "Right");
+        assert_eq!(field.selection(), 5..5);
     }
 
     #[test]
@@ -800,6 +841,90 @@ mod tests {
         field.compose(None, "", None);
         assert_eq!(field.text(), "e");
         assert_eq!(field.composing(), None);
+    }
+
+    #[test]
+    fn a_nonempty_replacement_covers_whole_characters() {
+        let mut field = FieldModel::new("a👍b");
+        field.insert(Some(2..4), "x");
+        assert_eq!(field.text(), "axb");
+
+        let mut field = FieldModel::new("ae\u{301}b");
+        field.compose(Some(2..3), "x", None);
+        assert_eq!(field.text(), "axb");
+        assert_eq!(field.composing(), Some(1..2));
+
+        let mut field = FieldModel::new("a👍b");
+        field.insert(Some(2..2), "x");
+        assert_eq!(field.text(), "ax👍b");
+
+        let mut field = FieldModel::new("a👍b");
+        let (start, end) = (4, 2);
+        field.insert(Some(start..end), "x");
+        assert_eq!(field.text(), "axb");
+    }
+
+    #[test]
+    fn utf16_replacements_cover_whole_characters() {
+        let mut field = FieldModel::new("a👍b");
+        assert_eq!(field.from_utf16(1..2), 1..5);
+        assert_eq!(field.from_utf16(2..2), 1..1);
+        let (start, end) = (2, 1);
+        assert_eq!(field.from_utf16(start..end), 1..5);
+        field.insert(Some(field.from_utf16(1..2)), "x");
+        assert_eq!(field.text(), "axb");
+
+        let mut field = FieldModel::new("ae\u{301}b");
+        assert_eq!(field.from_utf16(2..3), 1..4);
+        field.compose(Some(field.from_utf16(2..3)), "x", None);
+        assert_eq!(field.text(), "axb");
+    }
+
+    #[test]
+    fn explicit_composition_range_preserves_neighbouring_text() {
+        for range in [0..3, 1..3] {
+            let mut field = FieldModel::new("e");
+            field.compose(None, "\u{301}", None);
+            assert_eq!(field.composing(), Some(0..3));
+            field.compose(Some(range), "\u{300}", None);
+            assert_eq!(field.text(), "e\u{300}");
+            assert_eq!(field.composing(), Some(0..3));
+            field.insert(field.composing(), "\u{301}");
+            assert_eq!(field.text(), "e\u{301}");
+            assert_eq!(field.composing(), None);
+            field.apply(Mac, &Undo);
+            assert_eq!(field.text(), "e");
+        }
+    }
+
+    #[test]
+    fn explicit_utf16_composition_range_preserves_neighbouring_text() {
+        for units in [0..2, 1..2] {
+            let mut field = FieldModel::new("e");
+            field.compose(None, "\u{301}", None);
+            let range = field.from_utf16(units);
+            field.insert(Some(range), "\u{300}");
+            assert_eq!(field.text(), "e\u{300}");
+            assert_eq!(field.composing(), None);
+            field.apply(Mac, &Undo);
+            assert_eq!(field.text(), "e");
+        }
+    }
+
+    #[test]
+    fn cancelling_a_composition_over_a_selection_leaves_it_deleted() {
+        let mut field = FieldModel::new("Left half");
+        field.select(5, 9);
+        field.compose(None, "zuo", None);
+        assert_eq!(field.text(), "Left zuo");
+        assert_eq!(field.composing(), Some(5..8));
+        field.compose(field.composing(), "", None);
+        assert_eq!(field.text(), "Left ");
+        assert_eq!(field.composing(), None);
+        assert_eq!(field.selection(), 5..5);
+        field.apply(Mac, &Undo);
+        assert_eq!(field.text(), "Left half");
+        assert_eq!(field.selection(), 5..9);
     }
 
     #[test]

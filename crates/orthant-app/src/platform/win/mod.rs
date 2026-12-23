@@ -25,6 +25,8 @@ mod subclass;
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
+pub(crate) mod window;
+#[cfg(target_os = "windows")]
 pub(crate) use host::{finish_open, handle, start, track_menu};
 
 #[cfg(target_os = "windows")]
@@ -183,8 +185,9 @@ mod host {
     }
 
     /// The overlay, for the life of the app.
-    struct WinOverlay {
-        engine: WinEngine,
+    pub(super) struct WinOverlay {
+        pub(super) engine: WinEngine,
+        pub(super) win_app_dir: &'static str,
         shell: Shell,
         pending_menu: Option<AppTray>,
         labels: HashMap<u64, String>,
@@ -244,6 +247,7 @@ mod host {
         let login_item = WinLoginItem::new(&identity);
         log_login_status(login_item.status());
         cx.set_global(WinOverlay {
+            win_app_dir: identity.win_app_dir,
             engine: AppEngine::new(
                 identity,
                 PlatformKind::Windows,

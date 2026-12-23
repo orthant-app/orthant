@@ -1,4 +1,4 @@
-//! GPUI assumptions behind the Windows panel overrides.
+//! GPUI assumptions behind the Windows panels and the Settings window.
 
 use crate::platform::Workaround;
 
@@ -137,9 +137,96 @@ pub const ALL: [Workaround; 7] = [
     DISMISS_ON_DPI_CHANGE,
 ];
 
+// Separate from ALL: no panel applies or logs these.
+#[cfg(test)]
+const SETTINGS: &[Workaround] = &[
+    Workaround {
+        name: "settings-frame",
+        class: 'A',
+        windows: "the Settings window only",
+        assumes: "gpui_platform_windows 0.3.0 window.rs:487-520 gives a resizable normal \
+            window WS_THICKFRAME and WS_MAXIMIZEBOX together. Clear only WS_MAXIMIZEBOX. \
+            Set both icons with WM_SETICON on the public HWND (window.rs:607-615), leaving \
+            the shared class icon alone (window.rs:1453-1468).",
+    },
+    Workaround {
+        name: "settings-subclass",
+        class: 'B',
+        windows: "the Settings window only",
+        assumes: "Keep gpui_platform_windows 0.3.0 window.rs:1471-1514 and GWLP_USERDATA. \
+            Answer WM_GETMINMAXINFO without a GPUI minimum (events.rs:211-223). Map the \
+            system title bar's hit after GPUI (events.rs:978-1008). Pass WM_EXITSIZEMOVE \
+            and GPUI's timer 1 through (events.rs:34,295-312), and WM_CLOSE for the \
+            should_close callback (events.rs:318-325). Remove on WM_NCDESTROY.",
+    },
+    Workaround {
+        name: "settings-place",
+        class: 'B',
+        windows: "the Settings window only",
+        assumes: "gpui_platform_windows 0.3.0 window.rs:558-601 leaves show=false at \
+            CW_USEDEFAULT. Let WM_DPICHANGED take the suggested frame before final sizing \
+            (events.rs:877-949). WM_MOVE and WM_SIZE call back synchronously \
+            (events.rs:177-208,226-274). Place outside the App borrow so bounds_changed \
+            reaches the window (gpui 0.3.0 window.rs:2461-2478, app/async_context.rs:88-98).",
+    },
+    Workaround {
+        name: "settings-activate-after-a11y",
+        class: 'A',
+        windows: "the Settings window only",
+        assumes: "Upstream race in gpui_platform_windows 0.3.0: activation during creation \
+            (window.rs:590-601) loses WM_ACTIVATE before the adapter exists (events.rs:802-813). \
+            a11y_init seeds focus from one GetForegroundWindow snapshot (window.rs:1109-1127). \
+            Open without focus. Post SetForegroundWindow after adapter creation (gpui 0.3.0 \
+            window.rs:2045-2066), without waiting for a tree or using GPUI activation \
+            (SendInput for Alt, gpui_platform_windows window.rs:835-886).",
+    },
+    Workaround {
+        name: "settings-show",
+        class: 'A',
+        windows: "the Settings window only",
+        assumes: "Show with SW_SHOWNOACTIVATE under DWMWA_CLOAK. gpui_platform_windows \
+            0.3.0 draws on show (events.rs:1283-1293). Vsync invalidates cloaked windows \
+            (platform.rs:488-515), which can request frames without a signal (events.rs:1409-1418). \
+            Reveal after present (gpui 0.3.0 window.rs:2372-2374) or the shared deadline.",
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_settings_window_has_its_own_register() {
+        let classes: Vec<_> = SETTINGS.iter().map(|w| (w.name, w.class)).collect();
+        assert_eq!(
+            classes,
+            [
+                ("settings-frame", 'A'),
+                ("settings-subclass", 'B'),
+                ("settings-place", 'B'),
+                ("settings-activate-after-a11y", 'A'),
+                ("settings-show", 'A'),
+            ]
+        );
+        for w in SETTINGS {
+            assert_eq!(w.windows, "the Settings window only");
+            assert!(!ALL.iter().any(|panel| panel.name == w.name));
+            assert!(
+                w.assumes.contains("0.3.0") && w.assumes.contains(".rs:"),
+                "{}",
+                w.name
+            );
+        }
+        let activation = SETTINGS[3].assumes;
+        for detail in [
+            "WM_ACTIVATE",
+            "a11y_init",
+            "SetForegroundWindow",
+            "SendInput",
+        ] {
+            assert!(activation.contains(detail), "{detail}");
+        }
+    }
 
     #[test]
     fn every_workaround_says_what_it_rests_on() {

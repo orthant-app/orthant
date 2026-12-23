@@ -73,7 +73,7 @@ pub fn start(
     #[cfg(target_os = "macos")]
     window::install(cx, platform::mac::window::SETUP);
     #[cfg(target_os = "windows")]
-    window::install(cx, window::WINDOWS_SETUP);
+    window::install(cx, platform::win::window::SETUP);
     let (tx, rx) = async_channel::unbounded::<NativeEvent>();
     // Arm the receiver before the host announces readiness. No callback
     // runs until this launch update returns to GPUI.
@@ -188,6 +188,13 @@ mod tests {
     fn tray_ico_matches_original() {
         let ico: &[u8] = include_bytes!("../assets/tray_icon.ico");
         assert!(ico == include_bytes!("../../../assets/tray_icon.ico"));
+        assert!(ico.starts_with(&[0, 0, 1, 0]));
+    }
+
+    #[test]
+    fn app_ico_matches_original() {
+        let ico: &[u8] = include_bytes!("../assets/app_icon.ico");
+        assert!(ico == include_bytes!("../../../windows/runner/resources/app_icon.ico"));
         assert!(ico.starts_with(&[0, 0, 1, 0]));
     }
 }

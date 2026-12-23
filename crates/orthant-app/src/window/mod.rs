@@ -30,32 +30,6 @@ pub(crate) trait Native {
     fn say(&self, text: &str) -> Result<(), String>;
 }
 
-// Keep the window off screen until the Windows adapter takes over.
-#[cfg(target_os = "windows")]
-pub(crate) const WINDOWS_SETUP: Setup = {
-    struct Hidden;
-
-    impl Native for Hidden {
-        fn show_concealed(&self) {}
-        fn reveal(&self) {}
-        fn bring_forward(&self) {}
-        fn hide(&self) {}
-        fn say(&self, _: &str) -> Result<(), String> {
-            Err("no-window".into())
-        }
-    }
-
-    Setup {
-        platform: PlatformKind::Windows,
-        options: |_| WindowOptions {
-            show: false,
-            focus: false,
-            ..WindowOptions::default()
-        },
-        adopt: |_, _| Rc::new(Hidden),
-    }
-};
-
 enum Request {
     Show(Content, Instant),
     Update(Content),

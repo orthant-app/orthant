@@ -27,6 +27,7 @@ on:
       - windows/installer/orthant.iss
       - windows/runner/main.cpp
       - windows/runner/flutter_window.cpp
+      - windows/runner/resources/app_icon.ico
       - windows/runner/windows_overlay_set.cpp
   pull_request:
     paths: *rust-paths

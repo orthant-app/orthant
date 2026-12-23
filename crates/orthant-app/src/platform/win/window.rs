@@ -68,6 +68,7 @@ struct WinWindow {
     hwnd: HWND,
     key: HSTRING,
     visible: fn(HWND) -> bool,
+    // Some means placed and enables saving; the DPI is checked on show.
     hidden_dpi: Cell<Option<u32>>,
     _icons: [Option<Owned<HICON>>; 2],
 }
@@ -451,7 +452,9 @@ impl Native for WinWindow {
 
     fn hide(&self) {
         self.save();
-        if self.hidden_dpi.get().is_some() {
+        if minimized(self.hwnd) {
+            self.hidden_dpi.set(None);
+        } else if self.hidden_dpi.get().is_some() {
             self.hidden_dpi.set(Some(dpi::window_dpi(self.hwnd)));
         }
         // SAFETY: hide first, including when closed before reveal.
@@ -768,6 +771,15 @@ mod tests {
             assert_eq!(read_text(&test.key).as_deref(), Some(SAVED), "{style:?}");
             window.hide();
             assert_eq!(read_text(&test.key).as_deref(), Some(SAVED), "{style:?}");
+            assert_eq!(
+                window.hidden_dpi.get(),
+                if style == WS_MINIMIZE {
+                    None
+                } else {
+                    Some(dpi::window_dpi(test.hwnd))
+                },
+                "{style:?}"
+            );
         }
 
         let test = Hidden::new(WINDOW_STYLE(0));

@@ -7,15 +7,19 @@
 
 mod activation;
 mod announce;
+pub(crate) mod appearance;
 mod ax_sys;
 mod defaults;
 pub(crate) use defaults::read_persistent_domain;
 mod fade;
 mod hotkeys;
 mod keyboard_layout;
+#[allow(dead_code)] // Used by the language picker.
+pub(crate) mod languages;
 mod login_item;
 mod monitors;
 mod panel;
+pub(crate) mod window;
 
 use crate::flags::Flags;
 use crate::log::{self, Sink};
@@ -61,6 +65,29 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[repr(C)]
+struct NSOperatingSystemVersion {
+    major: isize,
+    minor: isize,
+    patch: isize,
+}
+
+// SAFETY: Foundation typedefs an anonymous struct of three NSInteger fields.
+unsafe impl Encode for NSOperatingSystemVersion {
+    const ENCODING: Encoding = Encoding::Struct("?", &[isize::ENCODING; 3]);
+}
+
+#[allow(dead_code)] // Used by the Settings wording.
+pub(crate) fn major_version() -> Option<u32> {
+    // SAFETY: NSProcessInfo returns the version by value, independent of language.
+    unsafe {
+        let info: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
+        let version: NSOperatingSystemVersion = objc2::msg_send![info, operatingSystemVersion];
+        version.major.try_into().ok()
+    }
+}
+
 /// NSString indexes count UTF-16 code units.
 #[repr(C)]
 struct NSRange {
@@ -88,11 +115,9 @@ unsafe fn rust_string(value: *const objc2::runtime::AnyObject) -> Option<String>
     unsafe {
         let length: usize = objc2::msg_send![value, length];
         let mut units = vec![0_u16; length];
-        let range = NSRange {
-            location: 0,
-            length,
-        };
-        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr(), range: range];
+        // Copy the whole string. Swift-backed NSStrings encode NSRange
+        // differently from Foundation in getCharacters:range:.
+        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr()];
         String::from_utf16(&units).ok()
     }
 }
@@ -163,6 +188,7 @@ struct MacOverlay {
     pending_menu: Option<AppTray>,
     ax_poll_task: Option<gpui::Task<()>>,
     _layout: Option<LayoutObserver>,
+    _appearance: appearance::Watch,
     _login_item: MacLoginItemWorker,
     /// Main-thread ownership outlives both the placement and its host.
     eui: EuiRetryState<ax_sys::Element>,
@@ -234,6 +260,7 @@ pub(crate) fn start(
         pending_menu: None,
         ax_poll_task: None,
         _layout: Some(LayoutObserver::install(events.clone())),
+        _appearance: appearance::Watch::install(events.clone()),
         _login_item: login_item,
         eui: EuiRetryState::default(),
         _screens: monitors::ScreenWatch::install(events.clone()),
@@ -245,6 +272,8 @@ pub(crate) fn start(
         fading: FadingPanels::default(),
     });
     with_host(cx, |engine, host| {
+        appearance::apply(host.cx);
+        engine.set_text_scale(f64::from(crate::ui::theme::Theme::get(host.cx).text_scale));
         let summary = engine.start(host, &mut log::Stdout);
         host.shell.ready(summary);
     });
@@ -281,6 +310,9 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
 
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
     with_host(cx, |engine, host| {
+        if crate::platform::handle_appearance(event, host.cx, engine, appearance::apply) {
+            return;
+        }
         engine.on_event(event, host, Instant::now, &mut log::Stdout)
     })
 }
@@ -1002,6 +1034,27 @@ mod tests {
         target::{PlaceFailure, PlaceOutcome},
     };
     use std::cell::Cell;
+
+    #[test]
+    fn the_major_version_matches_the_kernel() {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: the named sysctl writes at most len bytes into buf.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let version = std::ffi::CStr::from_bytes_with_nul(&buf[..len]).unwrap();
+        let major = version.to_str().unwrap().split('.').next().unwrap();
+        assert_eq!(major_version(), Some(major.parse().unwrap()));
+    }
+
     #[gpui::test]
     fn ax_polling_ticks_once_per_interval_only_until_cancelled(cx: &mut gpui::TestAppContext) {
         let (events, received) = async_channel::unbounded();

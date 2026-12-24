@@ -165,6 +165,7 @@ pub enum NativeEvent {
     TrayClicked,
     TrayAction(crate::tray::TrayAction),
     KeyboardLayoutChanged,
+    AppearanceChanged,
     AccessibilityPollTick,
     QuitRequested,
     /// A registered chord, by its id.

@@ -14,11 +14,13 @@ use crate::controller::{
 };
 use crate::geometry::WinRect;
 use crate::identity::{AppIdentity, PlatformKind};
+use crate::languages::Lang;
 use crate::log::Sink;
 use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, RegisterError};
 use crate::queue::{CommandQueue, QueuedCommand};
 use crate::session::{DisplayId, SessionId};
 use crate::settings::{OnboardingState, Settings};
+use crate::strings::Strings;
 use crate::target::{CaptureRefusal, PlaceOutcome, WindowControl};
 use crate::timing::Press;
 use crate::tray::{TrayAction, TrayCapabilities, TrayEntry, build_tray_menu};
@@ -87,11 +89,16 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             grid_rows: state.settings.grid_rows,
             gap: state.settings.effective_gap(),
         };
+        let mut controller = Controller::with_config(hotkeys, config).with_announce(announce);
+        controller.set_strings(Strings {
+            lang: Lang::En,
+            app: identity.display_name,
+        });
         Self {
             identity,
             platform,
             state,
-            controller: Controller::with_config(hotkeys, config).with_announce(announce),
+            controller,
             queue: CommandQueue::default(),
             pending_direct: None,
             async_shown: None,
@@ -117,6 +124,10 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         let summary = self.apply_bindings(sink);
         self.sync_tray(host);
         summary
+    }
+
+    pub fn set_text_scale(&mut self, scale: f64) {
+        self.controller.set_text_scale(scale);
     }
 
     pub fn take_overlay_events(&mut self) -> Vec<OverlayEvent> {
@@ -183,7 +194,15 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         summary
     }
 
+    pub fn strings(&self) -> Strings {
+        Strings {
+            lang: Lang::En,
+            app: self.identity.display_name,
+        }
+    }
+
     fn sync_tray(&self, host: &mut impl EngineHost) {
+        let strings = self.strings();
         let label = combo_label_for(
             &self.state.bindings,
             &SHOW_GRID,
@@ -191,17 +210,19 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             &self.labels,
             self.shortcuts_enabled(),
             self.platform,
+            strings,
         );
         let entries = build_tray_menu(
             self.identity,
             self.platform,
             TrayCapabilities {
-                has_settings_ui: false,
+                has_settings_ui: true,
                 has_updater: false,
             },
             self.permission_granted,
             label.as_deref(),
             None,
+            strings,
         );
         host.sync_tray(&entries);
     }

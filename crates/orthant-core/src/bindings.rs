@@ -1,11 +1,11 @@
 //! Shortcut defaults, rebinding, and the labels shown in menus.
 
-use std::collections::{BTreeSet, HashMap};
-
 use crate::chord::{KeyChord, hid, us_physical_for};
 use crate::commands::{CommandRef, CustomRegion, ShortcutCommand};
 use crate::identity::{HotkeyProfile, PlatformKind};
 use crate::mods::Mods;
+use crate::strings::Strings;
+use std::collections::{BTreeSet, HashMap};
 
 /// A command and its optional shortcut. A stored unbound entry overrides a default.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,19 +212,19 @@ impl KeyWords {
         format!("{label}{}{shortcut}", self.menu_gap)
     }
 
-    fn modifier_names(&self, mods: Mods) -> impl Iterator<Item = &'static str> {
+    fn modifier_names(&self, mods: Mods, strings: Strings) -> impl Iterator<Item = String> {
         let ordered = match self.platform {
             PlatformKind::Mac => [
-                (mods.ctrl, "⌃"),
-                (mods.alt, "⌥"),
-                (mods.shift, "⇧"),
-                (mods.meta, "⌘"),
+                (mods.ctrl, "⌃".into()),
+                (mods.alt, "⌥".into()),
+                (mods.shift, "⇧".into()),
+                (mods.meta, "⌘".into()),
             ],
             PlatformKind::Windows => [
-                (mods.meta, "Win"),
-                (mods.ctrl, "Ctrl"),
-                (mods.alt, "Alt"),
-                (mods.shift, "Shift"),
+                (mods.meta, strings.key_win()),
+                (mods.ctrl, strings.key_ctrl()),
+                (mods.alt, strings.key_alt()),
+                (mods.shift, strings.key_shift()),
             ],
         };
         ordered
@@ -238,6 +238,7 @@ pub fn combo_symbols(
     chord: Option<&KeyChord>,
     labels: &HashMap<u64, String>,
     platform: PlatformKind,
+    strings: Strings,
 ) -> Vec<String> {
     let Some(chord) = chord else {
         return Vec::new();
@@ -249,12 +250,11 @@ pub fn combo_symbols(
             PlatformKind::Windows => us_physical_for(chord.logical),
         };
         physical
-            .and_then(|key| key_symbol(key, platform))
+            .and_then(|key| key_symbol(key, platform, strings))
             .unwrap_or_else(|| format!("key:0x{label_key:x}"))
     });
     KeyWords::of(platform)
-        .modifier_names(chord.mods)
-        .map(str::to_owned)
+        .modifier_names(chord.mods, strings)
         .chain(std::iter::once(label))
         .collect()
 }
@@ -263,8 +263,9 @@ pub fn format_combo(
     chord: &KeyChord,
     labels: &HashMap<u64, String>,
     platform: PlatformKind,
+    strings: Strings,
 ) -> String {
-    combo_symbols(Some(chord), labels, platform).join(KeyWords::of(platform).joiner)
+    combo_symbols(Some(chord), labels, platform, strings).join(KeyWords::of(platform).joiner)
 }
 
 /// The combo alone, if it can fire. Menus apply their own spacing.
@@ -275,45 +276,43 @@ pub fn combo_label_for(
     labels: &HashMap<u64, String>,
     trusted: bool,
     platform: PlatformKind,
+    strings: Strings,
 ) -> Option<String> {
     if !trusted || unavailable.contains(command) {
         return None;
     }
     let chord = bindings.iter().find(|b| &b.command == command)?.chord?;
-    Some(format_combo(&chord, labels, platform))
+    Some(format_combo(&chord, labels, platform, strings))
 }
 
-fn key_symbol(physical: u32, platform: PlatformKind) -> Option<String> {
-    let (mac, win) = match physical {
-        hid::ARROW_LEFT => ("←", "←"),
-        hid::ARROW_RIGHT => ("→", "→"),
-        hid::ARROW_UP => ("↑", "↑"),
-        hid::ARROW_DOWN => ("↓", "↓"),
-        hid::ENTER => ("↩", "Enter"),
-        hid::ESCAPE => ("⎋", "Esc"),
-        hid::NUMPAD_ENTER => ("⌤", "Num Enter"),
-        0x0007_002A => ("⌫", "Backspace"),
-        0x0007_002B => ("⇥", "Tab"),
-        0x0007_002C => ("␣", "Space"),
-        0x0007_004A => ("↖", "Home"),
-        0x0007_004B => ("⇞", "PgUp"),
-        0x0007_004C => ("⌦", "Del"),
-        0x0007_004D => ("↘", "End"),
-        0x0007_004E => ("⇟", "PgDn"),
-        0x0007_0053 => ("⌧", "Num Lock"),
-        _ => return common_key_symbol(physical),
+fn key_symbol(physical: u32, platform: PlatformKind, strings: Strings) -> Option<String> {
+    let (mac, win): (&str, fn(Strings) -> String) = match physical {
+        hid::ENTER => ("↩", Strings::key_enter),
+        hid::ESCAPE => ("⎋", Strings::key_esc),
+        hid::NUMPAD_ENTER => ("⌤", Strings::key_num_enter),
+        0x0007_002A => ("⌫", Strings::key_backspace),
+        0x0007_002B => ("⇥", Strings::key_tab),
+        0x0007_002C => ("␣", Strings::key_space),
+        0x0007_004A => ("↖", Strings::key_home),
+        0x0007_004B => ("⇞", Strings::key_page_up),
+        0x0007_004C => ("⌦", Strings::key_delete),
+        0x0007_004D => ("↘", Strings::key_end),
+        0x0007_004E => ("⇟", Strings::key_page_down),
+        0x0007_0053 => ("⌧", Strings::key_num_lock),
+        _ => return common_key_symbol(physical, strings),
     };
-    Some(
-        match platform {
-            PlatformKind::Mac => mac,
-            PlatformKind::Windows => win,
-        }
-        .to_owned(),
-    )
+    Some(match platform {
+        PlatformKind::Mac => mac.to_owned(),
+        PlatformKind::Windows => win(strings),
+    })
 }
 
-fn common_key_symbol(physical: u32) -> Option<String> {
+fn common_key_symbol(physical: u32, strings: Strings) -> Option<String> {
     let label = match physical {
+        hid::ARROW_LEFT => "←",
+        hid::ARROW_RIGHT => "→",
+        hid::ARROW_UP => "↑",
+        hid::ARROW_DOWN => "↓",
         0x0007_0004..=0x0007_0027 | 0x0007_002D..=0x0007_0033 | 0x0007_0035..=0x0007_0038 => {
             let logical = KeyChord::us(physical, Mods::NONE)?.logical;
             return Some(
@@ -328,15 +327,17 @@ fn common_key_symbol(physical: u32) -> Option<String> {
         0x0007_0089 => "¥",
         0x0007_003A..=0x0007_0045 => return Some(format!("F{}", physical - 0x0007_003A + 1)),
         0x0007_0068..=0x0007_006F => return Some(format!("F{}", physical - 0x0007_0068 + 13)),
-        0x0007_0054 => "Num /",
-        0x0007_0055 => "Num *",
-        0x0007_0056 => "Num -",
-        0x0007_0057 => "Num +",
-        0x0007_0059..=0x0007_0061 => return Some(format!("Num {}", physical - 0x0007_0059 + 1)),
-        0x0007_0062 => "Num 0",
-        0x0007_0063 => "Num .",
-        0x0007_0067 => "Num =",
-        0x0007_0085 => "Num ,",
+        0x0007_0054 => return Some(strings.key_numpad("/")),
+        0x0007_0055 => return Some(strings.key_numpad("*")),
+        0x0007_0056 => return Some(strings.key_numpad("-")),
+        0x0007_0057 => return Some(strings.key_numpad("+")),
+        0x0007_0059..=0x0007_0061 => {
+            return Some(strings.key_numpad(&(physical - 0x0007_0059 + 1).to_string()));
+        }
+        0x0007_0062 => return Some(strings.key_numpad("0")),
+        0x0007_0063 => return Some(strings.key_numpad(".")),
+        0x0007_0067 => return Some(strings.key_numpad("=")),
+        0x0007_0085 => return Some(strings.key_numpad(",")),
         _ => return None,
     };
     Some(label.to_owned())
@@ -349,7 +350,13 @@ mod tests {
     use crate::commands::ShortcutCommand::{self, Center, LeftHalf, RightHalf, ShowGrid};
     use crate::identity::HotkeyProfile::{Dev, Prod};
     use crate::identity::PlatformKind::{Mac, Windows};
+    use crate::languages::Lang;
     use crate::mods::Mods;
+
+    const ENGLISH: Strings = Strings {
+        lang: Lang::En,
+        app: "Orthant",
+    };
 
     const CTRL: Mods = Mods {
         ctrl: true,
@@ -589,20 +596,23 @@ mod tests {
             (u64::from(b'o'), "Ö".into()),
         ]);
         assert_eq!(
-            combo_symbols(Some(&chord), &labels, Mac),
+            combo_symbols(Some(&chord), &labels, Mac, ENGLISH),
             ["⌃", "⌥", "⇧", "⌘", "Ä"]
         );
         assert_eq!(
-            combo_symbols(Some(&chord), &labels, Windows),
+            combo_symbols(Some(&chord), &labels, Windows, ENGLISH),
             ["Win", "Ctrl", "Alt", "Shift", "Ö"]
         );
-        assert!(combo_symbols(None, &labels, Mac).is_empty());
+        assert!(combo_symbols(None, &labels, Mac, ENGLISH).is_empty());
         assert_eq!(
-            KeyWords::of(Mac).menu_item("Open Grid", &format_combo(&chord, &labels, Mac)),
+            KeyWords::of(Mac).menu_item("Open Grid", &format_combo(&chord, &labels, Mac, ENGLISH)),
             "Open Grid   ⌃⌥⇧⌘Ä"
         );
         assert_eq!(
-            KeyWords::of(Windows).menu_item("Open Grid", &format_combo(&chord, &labels, Windows)),
+            KeyWords::of(Windows).menu_item(
+                "Open Grid",
+                &format_combo(&chord, &labels, Windows, ENGLISH)
+            ),
             "Open Grid\tWin+Ctrl+Alt+Shift+Ö"
         );
     }
@@ -622,12 +632,21 @@ mod tests {
             logical: 0x1234,
             ..translated
         };
-        assert_eq!(format_combo(&enter, &labels, Mac), "⌃↩");
-        assert_eq!(format_combo(&enter, &labels, Windows), "Ctrl+Enter");
-        assert_eq!(format_combo(&numpad, &labels, Mac), "⌃Num 1");
-        assert_eq!(format_combo(&translated, &labels, Windows), "Ctrl+;");
-        assert_eq!(format_combo(&quote, &labels, Windows), "Ctrl+'");
-        assert_eq!(format_combo(&unknown, &labels, Windows), "Ctrl+key:0x1234");
+        assert_eq!(format_combo(&enter, &labels, Mac, ENGLISH), "⌃↩");
+        assert_eq!(
+            format_combo(&enter, &labels, Windows, ENGLISH),
+            "Ctrl+Enter"
+        );
+        assert_eq!(format_combo(&numpad, &labels, Mac, ENGLISH), "⌃Num 1");
+        assert_eq!(
+            format_combo(&translated, &labels, Windows, ENGLISH),
+            "Ctrl+;"
+        );
+        assert_eq!(format_combo(&quote, &labels, Windows, ENGLISH), "Ctrl+'");
+        assert_eq!(
+            format_combo(&unknown, &labels, Windows, ENGLISH),
+            "Ctrl+key:0x1234"
+        );
     }
 
     #[test]
@@ -637,7 +656,8 @@ mod tests {
         let labels = HashMap::new();
         let available = BTreeSet::new();
         assert_eq!(
-            combo_label_for(&bindings, &command, &available, &labels, true, Mac).as_deref(),
+            combo_label_for(&bindings, &command, &available, &labels, true, Mac, ENGLISH)
+                .as_deref(),
             Some("⌃O")
         );
         assert_eq!(
@@ -647,12 +667,15 @@ mod tests {
                 &BTreeSet::from([command.clone()]),
                 &labels,
                 true,
-                Mac
+                Mac,
+                ENGLISH
             ),
             None
         );
         assert_eq!(
-            combo_label_for(&bindings, &command, &available, &labels, false, Mac),
+            combo_label_for(
+                &bindings, &command, &available, &labels, false, Mac, ENGLISH
+            ),
             None
         );
         assert_eq!(
@@ -662,13 +685,45 @@ mod tests {
                 &available,
                 &labels,
                 true,
-                Mac
+                Mac,
+                ENGLISH
             ),
             None
         );
         assert_eq!(
-            combo_label_for(&bindings, &built_in(Center), &available, &labels, true, Mac),
+            combo_label_for(
+                &bindings,
+                &built_in(Center),
+                &available,
+                &labels,
+                true,
+                Mac,
+                ENGLISH
+            ),
             None
         );
+    }
+
+    #[test]
+    fn windows_names_its_keys_in_the_language() {
+        for lang in Lang::ALL {
+            let strings = Strings {
+                lang,
+                app: "Orthant",
+            };
+            for (physical, label) in [
+                (0x0007_002C, strings.key_space()),
+                (0x0007_002A, strings.key_backspace()),
+                (0x0007_004C, strings.key_delete()),
+                (0x0007_0059, strings.key_numpad("1")),
+            ] {
+                let chord = KeyChord::us(physical, CTRL).unwrap();
+                assert_eq!(
+                    format_combo(&chord, &HashMap::new(), Windows, strings),
+                    format!("{}+{label}", strings.key_ctrl()),
+                    "{lang:?}"
+                );
+            }
+        }
     }
 }

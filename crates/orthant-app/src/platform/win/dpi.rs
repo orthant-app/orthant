@@ -200,16 +200,14 @@ mod win32 {
         _: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        // SAFETY: `data` is the Vec `monitors` passes, alive for the call.
+        // SAFETY: `data` is the Vec `monitors_without_ids` passes, alive for the call.
         let list = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
         list.push(handle);
         BOOL(1)
     }
 
-    /// Every attached monitor, in the shell's order, each with its display
-    /// id. Err, never a partial list, when a monitor cannot be read or its id
-    /// is unreadable or repeated (`display_ids`).
-    pub fn monitors() -> Result<Vec<Monitor>, String> {
+    /// Settings can be placed on any monitor, even one without a display number.
+    pub fn monitors_without_ids() -> Result<Vec<Monitor>, String> {
         let mut handles: Vec<HMONITOR> = Vec::new();
         // SAFETY: the callback only pushes onto `handles`, which outlives it.
         if !unsafe {
@@ -225,13 +223,21 @@ mod win32 {
             return Err("EnumDisplayMonitors failed".into());
         }
         let n = handles.len();
-        let mut list: Vec<Monitor> = handles.into_iter().filter_map(info_of).collect();
+        let list: Vec<Monitor> = handles.into_iter().filter_map(info_of).collect();
         if list.len() != n {
             return Err(format!(
                 "{} of {n} monitors could not be read",
                 n - list.len()
             ));
         }
+        Ok(list)
+    }
+
+    /// Every attached monitor, in the shell's order, each with its display
+    /// id. Err, never a partial list, when a monitor cannot be read or its id
+    /// is unreadable or repeated (`display_ids`).
+    pub fn monitors() -> Result<Vec<Monitor>, String> {
+        let mut list = monitors_without_ids()?;
         let ids = display_ids(&list.iter().map(|m| m.device.clone()).collect::<Vec<_>>())?;
         for (m, id) in list.iter_mut().zip(ids) {
             m.info.id = DisplayId(id);

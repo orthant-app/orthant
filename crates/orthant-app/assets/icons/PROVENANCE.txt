@@ -1,0 +1,21 @@
+Google Material Icons, exported as SVG outlines from the icon font distributed
+with Flutter 3.47.4. The outlines were converted to 512 x 512 SVG paths.
+
+Upstream: https://github.com/google/material-design-icons
+Upstream icon licence: Apache License 2.0 (LICENSE-APACHE-2.0.txt).
+The Flutter font distribution includes a Creative Commons Attribution 4.0
+International licence (LICENSE-CC-BY-4.0.txt).
+
+Font: <Flutter SDK>/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf
+SHA-256: d9865b671a09d683d13a863089d8825e0f61a37696ce5d7d448bc8023aa62453
+
+name	codepoint	glyph	file
+arrow_drop_down	U+E098	675	arrow_drop_down.svg
+arrow_drop_up	U+E09A	683	arrow_drop_up.svg
+check	U+E156	1543	check.svg
+check_circle	U+E159	1552	check_circle.svg
+info_outline	U+E33D	3937	info_outline.svg
+more_horiz	U+E402	4888	more_horiz.svg
+tune	U+E683	7940	tune.svg
+unfold_more	U+E68E	8024	unfold_more.svg
+warning_amber_rounded	U+F02A0	8339	warning_amber_rounded.svg

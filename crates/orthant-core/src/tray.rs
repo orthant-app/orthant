@@ -2,6 +2,7 @@
 
 use crate::bindings::KeyWords;
 use crate::identity::{AppIdentity, HotkeyProfile, PlatformKind};
+use crate::strings::Strings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
@@ -46,32 +47,43 @@ pub fn build_tray_menu(
     permission_granted: bool,
     summon_label: Option<&str>,
     _update_version: Option<&str>,
+    strings: Strings,
 ) -> Vec<TrayEntry> {
     use TrayAction::*;
+    let strings = Strings {
+        app: identity.display_name,
+        ..strings
+    };
 
     let mut menu = Vec::new();
     if platform == PlatformKind::Mac && !permission_granted {
-        menu.push(item(EnableAccessibility, "Enable Accessibility…", true));
+        menu.push(item(
+            EnableAccessibility,
+            strings.tray_enable_accessibility(),
+            true,
+        ));
         menu.push(TrayEntry::Separator);
     }
     let grid = match summon_label {
-        Some(chord) if permission_granted => KeyWords::of(platform).menu_item("Open Grid", chord),
-        _ => "Open Grid".into(),
+        Some(chord) if permission_granted => {
+            KeyWords::of(platform).menu_item(&strings.tray_open_grid(), chord)
+        }
+        _ => strings.tray_open_grid(),
     };
     menu.push(item(OpenGrid, grid, permission_granted));
     if caps.has_settings_ui {
-        menu.push(item(Settings, "Settings…", true));
+        menu.push(item(Settings, strings.tray_settings(), true));
+        menu.push(item(About, strings.tray_about(), true));
+    }
+    if caps.has_updater {
         menu.push(item(
-            About,
-            format!("About {}", identity.display_name),
+            CheckForUpdates,
+            strings.tray_check_for_updates(),
             true,
         ));
     }
-    if caps.has_updater {
-        menu.push(item(CheckForUpdates, "Check for Updates…", true));
-    }
     menu.push(TrayEntry::Separator);
-    menu.push(item(Quit, format!("Quit {}", identity.display_name), true));
+    menu.push(item(Quit, strings.tray_quit(), true));
     menu
 }
 
@@ -79,14 +91,17 @@ pub fn tray_tooltip(
     identity: AppIdentity,
     platform: PlatformKind,
     update_version: Option<&str>,
+    strings: Strings,
 ) -> Option<String> {
     let name = identity.display_name;
+    let strings = Strings {
+        app: name,
+        ..strings
+    };
     match (identity.hotkey_profile, platform, update_version) {
         (HotkeyProfile::Dev, _, _) => Some(name.into()),
         (_, PlatformKind::Mac, _) => None,
-        (_, PlatformKind::Windows, Some(version)) => {
-            Some(format!("{name}: update {version} available"))
-        }
+        (_, PlatformKind::Windows, Some(version)) => Some(strings.tray_tooltip_update(version)),
         (_, PlatformKind::Windows, None) => Some(name.into()),
     }
 }
@@ -95,7 +110,16 @@ pub fn tray_tooltip(
 mod tests {
     use super::{TrayAction::*, TrayEntry::Separator, *};
     use crate::identity::PlatformKind::{Mac, Windows};
+    use crate::languages::Lang;
 
+    const ENGLISH: Strings = Strings {
+        lang: Lang::En,
+        app: "Orthant",
+    };
+    const DEV_ENGLISH: Strings = Strings {
+        lang: Lang::En,
+        app: "OrthantDev",
+    };
     const HEADLESS: TrayCapabilities = TrayCapabilities {
         has_settings_ui: false,
         has_updater: false,
@@ -111,7 +135,15 @@ mod tests {
     #[test]
     fn untrusted_mac_explains_disabled_grid_and_does_not_advertise_a_shortcut() {
         assert_eq!(
-            build_tray_menu(AppIdentity::dev(), Mac, HEADLESS, false, Some("⌃⌥⇧G"), None),
+            build_tray_menu(
+                AppIdentity::dev(),
+                Mac,
+                HEADLESS,
+                false,
+                Some("⌃⌥⇧G"),
+                None,
+                DEV_ENGLISH
+            ),
             [
                 expected_item(EnableAccessibility, "Enable Accessibility…", true),
                 Separator,
@@ -141,7 +173,8 @@ mod tests {
                     HEADLESS,
                     true,
                     chord,
-                    Some("2.1")
+                    Some("2.1"),
+                    DEV_ENGLISH
                 ),
                 [
                     expected_item(OpenGrid, label, true),
@@ -167,7 +200,15 @@ mod tests {
             ..settings
         };
         let menu = |caps, version| {
-            build_tray_menu(AppIdentity::prod(), Windows, caps, true, None, version)
+            build_tray_menu(
+                AppIdentity::prod(),
+                Windows,
+                caps,
+                true,
+                None,
+                version,
+                ENGLISH,
+            )
         };
         let grid = expected_item(OpenGrid, "Open Grid", true);
         let quit = expected_item(Quit, "Quit Orthant", true);
@@ -208,19 +249,67 @@ mod tests {
         for version in [None, Some("2.1")] {
             for platform in [Mac, Windows] {
                 assert_eq!(
-                    tray_tooltip(AppIdentity::dev(), platform, version).as_deref(),
+                    tray_tooltip(AppIdentity::dev(), platform, version, DEV_ENGLISH).as_deref(),
                     Some("OrthantDev")
                 );
             }
-            assert_eq!(tray_tooltip(AppIdentity::prod(), Mac, version), None);
+            assert_eq!(
+                tray_tooltip(AppIdentity::prod(), Mac, version, ENGLISH),
+                None
+            );
         }
         assert_eq!(
-            tray_tooltip(AppIdentity::prod(), Windows, None).as_deref(),
+            tray_tooltip(AppIdentity::prod(), Windows, None, ENGLISH).as_deref(),
             Some("Orthant")
         );
         assert_eq!(
-            tray_tooltip(AppIdentity::prod(), Windows, Some("2.1")).as_deref(),
+            tray_tooltip(AppIdentity::prod(), Windows, Some("2.1"), ENGLISH).as_deref(),
             Some("Orthant: update 2.1 available")
         );
+    }
+
+    #[test]
+    fn a_chinese_tray_has_no_english() {
+        use crate::strings::testing::english_left;
+        for lang in [Lang::ZhHans, Lang::ZhHant, Lang::ZhHantHk] {
+            for identity in [AppIdentity::prod(), AppIdentity::dev()] {
+                let strings = Strings {
+                    lang,
+                    app: identity.display_name,
+                };
+                for platform in [Mac, Windows] {
+                    for granted in [false, true] {
+                        let menu = build_tray_menu(
+                            identity,
+                            platform,
+                            TrayCapabilities {
+                                has_settings_ui: true,
+                                has_updater: true,
+                            },
+                            granted,
+                            Some("Ctrl+O"),
+                            Some("2.1"),
+                            strings,
+                        );
+                        for entry in menu {
+                            if let TrayEntry::Item { label, .. } = entry {
+                                assert!(
+                                    english_left(&label, strings.app).is_empty(),
+                                    "{lang:?} {label}"
+                                );
+                            }
+                        }
+                        if let Some(tooltip) =
+                            tray_tooltip(identity, platform, Some("2.1"), strings)
+                        {
+                            assert!(
+                                english_left(&tooltip, strings.app).is_empty(),
+                                "{lang:?} {tooltip}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

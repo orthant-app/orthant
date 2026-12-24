@@ -1,12 +1,15 @@
 //! Native window adapters and workaround metadata.
+use crate::ui::theme::{Appearance, Theme};
 use crate::{log, overlay, store::Store};
 use gpui::{App, Global};
 use orthant_core::engine::{AppState, HotkeySummary};
 use orthant_core::identity::{AppIdentity, PlatformKind};
+use orthant_core::languages::Lang;
 use orthant_core::log::Sink;
 use orthant_core::login_item::LoginItemStatus;
 pub(crate) use orthant_core::platform::*;
 use orthant_core::session::DisplayId;
+use orthant_core::strings::Strings;
 use orthant_core::tray::{TrayEntry, tray_tooltip};
 use tray::AppTray;
 
@@ -18,7 +21,57 @@ pub(crate) mod single_instance;
 pub(crate) mod storage;
 pub(crate) mod tray;
 #[cfg(any(target_os = "windows", test))]
-mod win;
+pub(crate) mod win;
+
+fn dark(cx: &App) -> bool {
+    matches!(
+        cx.window_appearance(),
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    )
+}
+
+pub(crate) fn apply_appearance(cx: &mut App, appearance: Appearance) {
+    apply_appearance_with(cx, appearance, &mut log::Stdout);
+}
+
+fn apply_appearance_with(cx: &mut App, appearance: Appearance, sink: &mut dyn Sink) {
+    // The language may have installed a theme before the first system read.
+    struct AppearanceLogged;
+    impl Global for AppearanceLogged {}
+
+    let previous = cx.try_global::<Theme>().copied();
+    Theme::set_appearance(cx, appearance);
+    if !cx.has_global::<AppearanceLogged>() {
+        cx.set_global(AppearanceLogged);
+    } else if previous.as_ref() == Some(Theme::get(cx)) {
+        return;
+    }
+    let theme = Theme::get(cx);
+    sink.line(
+        "appearance:",
+        &[
+            ("dark", theme.dark.to_string()),
+            ("accent", format!("{:08X}", theme.tokens.accent)),
+            ("text", format!("{:.2}", theme.text_scale)),
+            ("motion", theme.reduce_motion.to_string()),
+        ],
+    );
+}
+
+/// Consume this event here so it never enters the shortcut queue.
+pub(crate) fn handle_appearance<H: Hotkeys, P, T>(
+    event: NativeEvent,
+    cx: &mut App,
+    engine: &mut orthant_core::engine::AppEngine<H, P, T>,
+    apply: impl FnOnce(&mut App),
+) -> bool {
+    if !matches!(event, NativeEvent::AppearanceChanged) {
+        return false;
+    }
+    apply(cx);
+    engine.set_text_scale(f64::from(Theme::get(cx).text_scale));
+    true
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{finish_open, handle, native_left_mouse, start, track_menu};
@@ -87,7 +140,15 @@ impl Shell {
 
     fn sync_tray(&mut self, entries: &[TrayEntry], events: &async_channel::Sender<NativeEvent>) {
         if let Some(identity) = self.initial_identity.take() {
-            let tooltip = tray_tooltip(identity, PlatformKind::current(), None);
+            let tooltip = tray_tooltip(
+                identity,
+                PlatformKind::current(),
+                None,
+                Strings {
+                    lang: Lang::En,
+                    app: identity.display_name,
+                },
+            );
             match AppTray::new(&identity, entries, tooltip.as_deref(), events.clone()) {
                 Ok(tray) => self.tray = Some(tray),
                 Err(error) => log::line("tray: failed", &[("error", error)]),
@@ -149,4 +210,30 @@ fn log_login_status(status: LoginItemStatus) {
         LoginItemStatus::Unsupported => "unsupported",
     };
     log::line("login-item:", &[("status", label.into())]);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn appearance_is_logged_at_start_and_only_on_change(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Theme::default());
+        let mut lines = Vec::new();
+        let mut appearance = Appearance {
+            dark: false,
+            accent: None,
+            text_scale: 1.0,
+            reduce_motion: false,
+        };
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[orthant] appearance: dark=false accent="));
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 1);
+        appearance.reduce_motion = true;
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with(" text=1.00 motion=true"));
+        apply_appearance_with(cx, appearance, &mut lines);
+        assert_eq!(lines.len(), 2);
+    });
 }

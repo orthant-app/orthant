@@ -1,12 +1,13 @@
 //! Accessibility tree and announcements for the active grid panel.
 //!
-//! The words are Orthant's English ARB strings (`lib/l10n/app_en.arb`), and
+//! The words come from the localized string table, and
 //! the keys and unit are `OverlayCopy`'s: Return and points on macOS, Enter
 //! and physical pixels on Windows.
 
 use crate::geometry::WinRect;
 use crate::selection::{CellBlock, GridDirection};
 use crate::session::PanelState;
+use crate::strings::Strings;
 use std::sync::OnceLock;
 
 /// What one of the grid's buttons does when an assistive client presses it.
@@ -38,19 +39,19 @@ impl A11yAction {
 
     /// The button's label: `overlayMove`, `overlayExtend`,
     /// `overlayPlaceWindow`, `overlayCancelGrid`.
-    pub fn label(self) -> &'static str {
+    pub fn label(self, strings: Strings) -> String {
         use GridDirection::*;
+        let direction = |d| match d {
+            Left => "left",
+            Right => "right",
+            Up => "up",
+            Down => "down",
+        };
         match self {
-            A11yAction::Move(Left) => "Move left",
-            A11yAction::Move(Right) => "Move right",
-            A11yAction::Move(Up) => "Move up",
-            A11yAction::Move(Down) => "Move down",
-            A11yAction::Extend(Left) => "Extend left",
-            A11yAction::Extend(Right) => "Extend right",
-            A11yAction::Extend(Up) => "Extend up",
-            A11yAction::Extend(Down) => "Extend down",
-            A11yAction::Place => "Place window",
-            A11yAction::Cancel => "Cancel grid",
+            A11yAction::Move(d) => strings.overlay_move(direction(d)),
+            A11yAction::Extend(d) => strings.overlay_extend(direction(d)),
+            A11yAction::Place => strings.overlay_place_window(),
+            A11yAction::Cancel => strings.overlay_cancel_grid(),
         }
     }
 
@@ -89,18 +90,18 @@ impl Words {
     }
 
     /// The key that places (`keyMacReturn`; Windows' Enter legend).
-    fn place(self) -> &'static str {
+    fn place(self, strings: Strings) -> String {
         match self {
-            Words::Mac => "Return",
-            Words::Windows => "Enter",
+            Words::Mac => strings.key_mac_return(),
+            Words::Windows => strings.key_enter(),
         }
     }
 
     /// What a target's numbers count (`overlayUnitPoints`, `overlayUnitPixels`).
-    fn unit(self) -> &'static str {
+    fn unit(self, strings: Strings) -> String {
         match self {
-            Words::Mac => "points",
-            Words::Windows => "pixels",
+            Words::Mac => strings.overlay_unit_points(),
+            Words::Windows => strings.overlay_unit_pixels(),
         }
     }
 }
@@ -109,7 +110,7 @@ impl Words {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button {
     pub action: A11yAction,
-    pub label: &'static str,
+    pub label: String,
     /// Flutter's `enabled: action != null`: a disabled button has no action
     /// at all, only the disabled state.
     pub enabled: bool,
@@ -140,33 +141,30 @@ impl AnnounceKind {
 }
 
 /// `overlayPlacingWindow`.
-pub const PLACING: &str = "Placing window.";
+pub fn placing_text(strings: Strings) -> String {
+    strings.overlay_placing_window()
+}
 /// `overlayGridClosed`.
-pub const CLOSED: &str = "Grid closed.";
+pub fn closed_text(strings: Strings) -> String {
+    strings.overlay_grid_closed()
+}
 
 /// `OverlayCopy.opened` (`overlayOpened`): spoken by the active panel when a
 /// grid opens; an empty app name is `overlayCapturedWindow`.
-pub fn opened_text(app: &str, (cols, rows): (u32, u32), words: Words) -> String {
+pub fn opened_text(app: &str, (cols, rows): (u32, u32), words: Words, strings: Strings) -> String {
+    let captured;
     let target = if app.is_empty() {
-        "the captured window"
+        captured = strings.overlay_captured_window();
+        &captured
     } else {
         app
     };
-    format!(
-        "Grid open for {target}. {}, {}. Arrow keys move, Shift and arrows extend, {} places, Escape cancels.",
-        count(cols, "column"),
-        count(rows, "row"),
-        words.place()
+    strings.overlay_opened(
+        target,
+        &strings.overlay_columns(cols),
+        &strings.overlay_rows(rows),
+        &words.place(strings),
     )
-}
-
-/// `overlayColumns` and `overlayRows`: "1 column", "6 columns".
-fn count(n: u32, what: &str) -> String {
-    if n == 1 {
-        format!("1 {what}")
-    } else {
-        format!("{n} {what}s")
-    }
 }
 
 /// The last selection change to speak, as a live region: a new `seq` is a new
@@ -198,6 +196,7 @@ pub struct GridFacts<'a> {
     pub app: &'a str,
     pub grid: (u32, u32),
     pub words: Words,
+    pub strings: Strings,
     /// Whether an assistive client has this panel's tree (GPUI's
     /// `is_a11y_active`): the tree is built only then, as Flutter builds
     /// semantics only once they are enabled.
@@ -225,7 +224,7 @@ pub fn grid_node(
         .iter()
         .map(|&action| Button {
             action,
-            label: action.label(),
+            label: action.label(facts.strings),
             enabled: match action {
                 A11yAction::Place => selected,
                 _ => true,
@@ -233,10 +232,10 @@ pub fn grid_node(
         })
         .collect();
     Some(GridNode {
-        label: grid_label(app, grid),
-        value: selection_description(state.block, target, words),
+        label: grid_label(app, grid, facts.strings),
+        value: selection_description(state.block, target, words, facts.strings),
         selected,
-        description: grid_hint(words),
+        description: grid_hint(words, facts.strings),
         buttons,
         live: spoken,
         chip: app.to_string(),
@@ -244,20 +243,17 @@ pub fn grid_node(
 }
 
 /// `overlayGridLabel(app, overlayColumns(cols), overlayRows(rows))`.
-pub fn grid_label(app: &str, (cols, rows): (u32, u32)) -> String {
-    format!(
-        "Window grid for {app}, {}, {}",
-        count(cols, "column"),
-        count(rows, "row")
+pub fn grid_label(app: &str, (cols, rows): (u32, u32), strings: Strings) -> String {
+    strings.overlay_grid_label(
+        app,
+        &strings.overlay_columns(cols),
+        &strings.overlay_rows(rows),
     )
 }
 
 /// `overlayGridHint(place)`, the grid's accessibility hint.
-pub fn grid_hint(words: Words) -> String {
-    format!(
-        "Arrow keys move. Shift and arrow keys extend. {} places the window. Escape cancels.",
-        words.place()
-    )
+pub fn grid_hint(words: Words, strings: Strings) -> String {
+    strings.overlay_grid_hint(&words.place(strings))
 }
 
 /// `_selectionDescription` (:360): the rows and columns, then where the
@@ -266,27 +262,29 @@ pub fn selection_description(
     block: Option<CellBlock>,
     target: Option<WinRect>,
     words: Words,
+    strings: Strings,
 ) -> String {
     let (Some(b), Some(t)) = (block, target) else {
-        return "No cells selected.".into();
+        return strings.overlay_no_cells_selected();
     };
     let row = if b.r0 == b.r1 {
-        format!("Row {}", b.r0 + 1)
+        strings.overlay_row_one(b.r0 + 1)
     } else {
-        format!("Rows {} to {}", b.r0 + 1, b.r1 + 1)
+        strings.overlay_row_range(b.r0 + 1, b.r1 + 1)
     };
     let col = if b.c0 == b.c1 {
-        format!("column {}", b.c0 + 1)
+        strings.overlay_column_one(b.c0 + 1)
     } else {
-        format!("columns {} to {}", b.c0 + 1, b.c1 + 1)
+        strings.overlay_column_range(b.c0 + 1, b.c1 + 1)
     };
-    format!(
-        "{row}, {col}. Target: x {}, y {}, width {}, height {} {}.",
-        number(t.x),
-        number(t.y),
-        number(t.width),
-        number(t.height),
-        words.unit()
+    strings.overlay_selection(
+        &row,
+        &col,
+        &number(t.x),
+        &number(t.y),
+        &number(t.width),
+        &number(t.height),
+        &words.unit(strings),
     )
 }
 
@@ -369,7 +367,13 @@ pub fn announce_path() -> AnnouncePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::languages::Lang;
     use crate::session::{DisplayId, DisplayInfo, Session, SessionId};
+
+    const ENGLISH: Strings = Strings {
+        lang: Lang::En,
+        app: "Orthant",
+    };
 
     /// A 1440x900 display at the origin, Orthant's default 6 by 6 grid.
     fn session() -> Session {
@@ -391,6 +395,7 @@ mod tests {
             app: "fixture-app",
             grid: s.grid(),
             words,
+            strings: ENGLISH,
             a11y_active,
         }
     }
@@ -417,7 +422,7 @@ mod tests {
     #[test]
     fn ten_resident_buttons_in_orthants_order() {
         let n = node(&session(), 1, Words::Mac).unwrap();
-        let labels: Vec<&str> = n.buttons.iter().map(|b| b.label).collect();
+        let labels: Vec<&str> = n.buttons.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(
             labels,
             [
@@ -497,7 +502,7 @@ mod tests {
         };
         let t = WinRect::new(0.0, 170.8333, 480.0, 145.8333);
         assert_eq!(
-            selection_description(Some(b), Some(t), Words::Mac),
+            selection_description(Some(b), Some(t), Words::Mac, ENGLISH),
             "Row 2, columns 1 to 2. Target: x 0, y 170.8, width 480, height 145.8 points."
         );
         assert_eq!(
@@ -509,12 +514,13 @@ mod tests {
                     r1: 3
                 }),
                 Some(t),
-                Words::Windows
+                Words::Windows,
+                ENGLISH
             ),
             "Rows 1 to 4, column 3. Target: x 0, y 170.8, width 480, height 145.8 pixels."
         );
         assert_eq!(
-            selection_description(Some(b), None, Words::Mac),
+            selection_description(Some(b), None, Words::Mac, ENGLISH),
             "No cells selected."
         );
     }
@@ -595,15 +601,15 @@ mod tests {
     #[test]
     fn singular_columns_and_rows() {
         assert_eq!(
-            grid_label("a", (1, 1)),
+            grid_label("a", (1, 1), ENGLISH),
             "Window grid for a, 1 column, 1 row"
         );
         assert_eq!(
-            grid_label("a", (6, 1)),
+            grid_label("a", (6, 1), ENGLISH),
             "Window grid for a, 6 columns, 1 row"
         );
         assert_eq!(
-            grid_label("a", (1, 4)),
+            grid_label("a", (1, 4), ENGLISH),
             "Window grid for a, 1 column, 4 rows"
         );
     }
@@ -611,14 +617,20 @@ mod tests {
     #[test]
     fn orthants_other_sentences() {
         assert_eq!(
-            opened_text("fixture-app", (6, 6), Words::Mac),
+            opened_text("fixture-app", (6, 6), Words::Mac, ENGLISH),
             "Grid open for fixture-app. 6 columns, 6 rows. Arrow keys move, Shift and arrows extend, Return places, Escape cancels."
         );
         assert_eq!(
-            opened_text("", (1, 1), Words::Windows),
+            opened_text("", (1, 1), Words::Windows, ENGLISH),
             "Grid open for the captured window. 1 column, 1 row. Arrow keys move, Shift and arrows extend, Enter places, Escape cancels."
         );
-        assert_eq!((PLACING, CLOSED), ("Placing window.", "Grid closed."));
+        assert_eq!(
+            (
+                placing_text(ENGLISH).as_str(),
+                closed_text(ENGLISH).as_str()
+            ),
+            ("Placing window.", "Grid closed.")
+        );
         assert_eq!(
             [
                 AnnounceKind::Open,
@@ -677,15 +689,19 @@ mod tests {
 
     #[test]
     fn labels_and_names_are_distinct_and_have_no_em_dash() {
-        let labels: std::collections::BTreeSet<&str> =
-            A11yAction::ALL.iter().map(|a| a.label()).collect();
+        let labels: std::collections::BTreeSet<String> =
+            A11yAction::ALL.iter().map(|a| a.label(ENGLISH)).collect();
         let names: std::collections::BTreeSet<&str> =
             A11yAction::ALL.iter().map(|a| a.name()).collect();
         assert_eq!((labels.len(), names.len()), (10, 10));
-        for s in labels.iter().chain(names.iter()) {
+        for s in labels
+            .iter()
+            .map(String::as_str)
+            .chain(names.iter().copied())
+        {
             assert!(!s.contains('\u{2014}'), "{s}");
         }
-        assert!(!grid_hint(Words::Mac).contains('\u{2014}'));
+        assert!(!grid_hint(Words::Mac, ENGLISH).contains('\u{2014}'));
     }
 
     #[test]
@@ -706,6 +722,96 @@ mod tests {
         assert_eq!(
             [AnnouncePath::Live, AnnouncePath::Native, AnnouncePath::Off].map(AnnouncePath::name),
             ["live", "native", "none"]
+        );
+    }
+
+    #[test]
+    fn a_chinese_grid_has_no_english() {
+        use crate::strings::testing::english_left;
+        for lang in [Lang::ZhHans, Lang::ZhHant, Lang::ZhHantHk] {
+            let strings = Strings {
+                lang,
+                app: "Orthant",
+            };
+            for words in [Words::Mac, Words::Windows] {
+                let mut s = session();
+                let facts = GridFacts {
+                    strings,
+                    ..facts(&s, words, true)
+                };
+                let mut texts = vec![
+                    opened_text("fixture-app", s.grid(), words, strings),
+                    opened_text("", s.grid(), words, strings),
+                    placing_text(strings),
+                    closed_text(strings),
+                ];
+                for (dir, extend) in [
+                    (GridDirection::Right, false),
+                    (GridDirection::Down, true),
+                    (GridDirection::Right, true),
+                ] {
+                    let state = s.panel(DisplayId(1)).unwrap();
+                    let n = grid_node(
+                        &state,
+                        s.target_of(DisplayId(1)).map(|c| c.rect),
+                        &facts,
+                        None,
+                    )
+                    .unwrap();
+                    texts.extend([n.label, n.value, n.description, n.chip]);
+                    texts.extend(n.buttons.into_iter().map(|b| b.label));
+                    s.move_selection(dir, extend);
+                }
+                let state = s.panel(DisplayId(1)).unwrap();
+                let n = grid_node(
+                    &state,
+                    s.target_of(DisplayId(1)).map(|c| c.rect),
+                    &facts,
+                    None,
+                )
+                .unwrap();
+                texts.push(n.value);
+                for text in texts {
+                    assert!(
+                        english_left(&text, "fixture-app").is_empty(),
+                        "{lang:?} {words:?}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_commands_are_the_tables_one_per_direction() {
+        let strings = Strings {
+            lang: Lang::ZhHant,
+            app: "Orthant",
+        };
+        let s = session();
+        let state = s.panel(DisplayId(1)).unwrap();
+        let n = grid_node(
+            &state,
+            None,
+            &GridFacts {
+                strings,
+                ..facts(&s, Words::Mac, true)
+            },
+            None,
+        )
+        .unwrap();
+        let directions = ["left", "right", "up", "down"];
+        let expected: Vec<_> = directions
+            .iter()
+            .map(|d| strings.overlay_move(d))
+            .chain(directions.iter().map(|d| strings.overlay_extend(d)))
+            .chain([
+                strings.overlay_place_window(),
+                strings.overlay_cancel_grid(),
+            ])
+            .collect();
+        assert_eq!(
+            n.buttons.into_iter().map(|b| b.label).collect::<Vec<_>>(),
+            expected
         );
     }
 }

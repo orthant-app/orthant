@@ -1,0 +1,119 @@
+{
+  "@@locale": "en",
+  "menuHide": "Hide Orthant",
+  "@menuHide": {
+    "description": "The macOS app menu item that hides the app."
+  },
+  "menuHideOthers": "Hide Others",
+  "@menuHideOthers": {
+    "description": "The macOS app menu item that hides other apps."
+  },
+  "menuShowAll": "Show All",
+  "@menuShowAll": {
+    "description": "The macOS app menu item that shows all apps."
+  },
+  "menuEdit": "Edit",
+  "@menuEdit": {
+    "description": "The Edit menu title."
+  },
+  "menuUndo": "Undo",
+  "@menuUndo": {
+    "description": "The Edit menu item to undo."
+  },
+  "menuRedo": "Redo",
+  "@menuRedo": {
+    "description": "The Edit menu item to redo."
+  },
+  "menuCut": "Cut",
+  "@menuCut": {
+    "description": "The Edit menu item to cut text."
+  },
+  "menuCopy": "Copy",
+  "@menuCopy": {
+    "description": "The macOS Edit menu item to copy text."
+  },
+  "menuCopyWindows": "Copy",
+  "@menuCopyWindows": {
+    "description": "The Windows text menu item to copy text."
+  },
+  "menuPaste": "Paste",
+  "@menuPaste": {
+    "description": "The Edit menu item to paste text."
+  },
+  "menuSelectAll": "Select All",
+  "@menuSelectAll": {
+    "description": "The Edit menu item to select all text."
+  },
+  "menuWindow": "Window",
+  "@menuWindow": {
+    "description": "The Window menu title."
+  },
+  "menuClose": "Close",
+  "@menuClose": {
+    "description": "The Window menu item that closes the window."
+  },
+  "noticeCannotOpen": "Orthant can't open its settings file, so it is using the defaults.",
+  "@noticeCannotOpen": {
+    "description": "The settings notice when the file cannot be opened."
+  },
+  "noticeCannotSave": "Orthant can't save your settings.",
+  "@noticeCannotSave": {
+    "description": "The settings notice when a save fails."
+  },
+  "noticeDamaged": "The settings file is damaged, so Orthant is using the defaults.",
+  "@noticeDamaged": {
+    "description": "The settings notice when the file is damaged."
+  },
+  "noticeNewer": "The settings file is from a newer version of Orthant, so this version is using the defaults.",
+  "@noticeNewer": {
+    "description": "The settings notice when the file requires a newer app version."
+  },
+  "noticeChanged": "Another app changed the settings file. To use that file, quit Orthant and open it again.",
+  "@noticeChanged": {
+    "description": "The settings notice when another app changes the file."
+  },
+  "noticeImportFailed": "Orthant can't import the settings from your earlier version, so it is using the defaults.",
+  "@noticeImportFailed": {
+    "description": "The settings notice when importing earlier settings fails."
+  },
+  "noticeLastsUntilQuit": "Changes last only until you quit.",
+  "@noticeLastsUntilQuit": {
+    "description": "The settings notice explaining how long changes last."
+  },
+  "noticeTryAgain": "Try Again",
+  "@noticeTryAgain": {
+    "description": "The button to retry opening or saving settings."
+  },
+  "noticeImportAgain": "Import Again",
+  "@noticeImportAgain": {
+    "description": "The button to retry importing earlier settings."
+  },
+  "noticeKeepAsk": "Keep These Settings…",
+  "@noticeKeepAsk": {
+    "description": "The button that opens the question about keeping current settings."
+  },
+  "noticeKeepQuestion": "Start a new settings file with what you see now? The old file is kept beside it.",
+  "@noticeKeepQuestion": {
+    "description": "The question before starting a new settings file."
+  },
+  "noticeStopImportQuestion": "Stop importing and keep what you see now? Your earlier settings stay where they are.",
+  "@noticeStopImportQuestion": {
+    "description": "The question before stopping the import of earlier settings."
+  },
+  "noticeKeep": "Keep These Settings",
+  "@noticeKeep": {
+    "description": "The button confirming that current settings should be kept."
+  },
+  "noticeReadableQuestion": "Orthant can read your saved settings now. Use them, and lose the changes you made since it opened? If you keep these settings instead, the saved ones are not deleted.",
+  "@noticeReadableQuestion": {
+    "description": "The question when saved settings become readable."
+  },
+  "noticeUseSaved": "Use Saved Settings",
+  "@noticeUseSaved": {
+    "description": "The button to use the saved settings."
+  },
+  "noticeFailed": "That didn't work. Nothing was changed.",
+  "@noticeFailed": {
+    "description": "The notice when the requested recovery fails."
+  }
+}

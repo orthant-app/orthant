@@ -9,6 +9,7 @@ on:
       - rust-toolchain.toml
       - 'crates/**'
       - 'tool/rust_*.sh'
+      - 'macos/Runner/Assets.xcassets/AppIcon.appiconset/*.png'
       - .github/workflows/rust.yml
       # Inputs to the temporary 1.2.0 parity tests.
       - assets/tray_icon.png
@@ -16,6 +17,8 @@ on:
       - lib/core/windows_capture.dart
       - lib/core/windows_keys.dart
       - lib/core/windows_login_item.dart
+      - 'lib/l10n/*.arb'
+      - lib/settings/platform_theme.dart
       - lib/shortcuts/bindings.dart
       - lib/shortcuts/region_commands.dart
       - macos/Runner/HotkeyManager.swift
@@ -24,6 +27,7 @@ on:
       - windows/installer/orthant.iss
       - windows/runner/main.cpp
       - windows/runner/flutter_window.cpp
+      - windows/runner/resources/app_icon.ico
       - windows/runner/windows_overlay_set.cpp
   pull_request:
     paths: *rust-paths

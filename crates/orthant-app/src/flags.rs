@@ -10,6 +10,7 @@ pub struct Flags {
     pub seed_rect_offset: f64,
     pub state_dir: Option<PathBuf>,
     pub migrate_from: Option<PathBuf>,
+    pub dev_page: bool,
 }
 
 impl Flags {
@@ -29,6 +30,7 @@ impl Flags {
             match name.as_str() {
                 "--per-summon-panels" => flags.per_summon_panels = switch(&arg)?,
                 "--no-overrides" => flags.no_overrides = switch(&arg)?,
+                "--dev-page" => flags.dev_page = switch(&arg)?,
                 "--seed-delay-ms" => {
                     flags.seed_delay_ms = Some(
                         arg.split_once('=')
@@ -69,6 +71,9 @@ impl Flags {
         }
         if let Some(path) = &self.migrate_from {
             out.push(format!("--migrate-from={}", path.display()));
+        }
+        if self.dev_page {
+            out.push("--dev-page".into());
         }
         if out.is_empty() {
             "none".into()
@@ -113,6 +118,25 @@ mod tests {
     }
 
     #[test]
+    fn dev_page_is_a_switch_described_last() {
+        let flags = Flags::parse(args(&[
+            "--dev-page",
+            "--migrate-from=file",
+            "--no-overrides",
+        ]));
+        assert!(
+            flags.as_ref().is_ok_and(|flags| flags.dev_page),
+            "{flags:?}"
+        );
+        assert_eq!(
+            flags.unwrap().describe(),
+            "--no-overrides,--migrate-from=file,--dev-page"
+        );
+        assert!(Flags::parse(args(&["--dev-page", "--dev-page"])).is_err());
+        assert!(Flags::parse(args(&["--dev-page=1"])).is_err());
+    }
+
+    #[test]
     fn paths_are_required_once_and_follow_seed_flags_in_description() {
         let flags = Flags::parse(args(&[
             "--migrate-from=/tmp/b.plist",
@@ -151,6 +175,7 @@ mod tests {
                 seed_rect_offset: 20.0,
                 state_dir: None,
                 migrate_from: None,
+                dev_page: false,
             }
         );
     }
@@ -167,6 +192,7 @@ mod tests {
                 seed_rect_offset: 0.0,
                 state_dir: None,
                 migrate_from: None,
+                dev_page: false,
             }
         );
     }

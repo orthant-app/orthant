@@ -3,10 +3,12 @@
 
 use crate::a11y::{self, A11yAction, AnnounceKind, AnnouncePath, Words};
 use crate::geometry::{DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, WinRect};
+use crate::languages::Lang;
 use crate::log::{Sink, format_rect};
 use crate::platform::{self, Direction, HotkeyId, Hotkeys, NativeEvent, OverlayKey};
 use crate::selection::GridDirection;
 pub use crate::session::{Commit, DismissReason, DisplayId, PressOutcome, Session, SessionId};
+use crate::strings::Strings;
 use crate::target::{CaptureRefusal, Captured, PlaceOutcome, PlaceRefusal, WindowControl};
 use crate::timing::Press;
 use std::cell::RefCell;
@@ -302,6 +304,8 @@ pub struct Controller<H, P, T> {
     outbox: Vec<OverlayEvent>,
     /// How a selection change is spoken (`ORTHANT_ANNOUNCE`).
     announce: AnnouncePath,
+    strings: Strings,
+    text_scale: f64,
 }
 
 impl<H: Hotkeys, P, T> Controller<H, P, T> {
@@ -319,6 +323,11 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             last_id: SessionId(0),
             outbox: Vec::new(),
             announce: AnnouncePath::default(),
+            strings: Strings {
+                lang: Lang::En,
+                app: "Orthant",
+            },
+            text_scale: 1.0,
         }
     }
 
@@ -347,6 +356,14 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         self.config.grid_cols = cols;
         self.config.grid_rows = rows;
         self.config.gap = gap;
+    }
+
+    pub fn set_strings(&mut self, strings: Strings) {
+        self.strings = strings;
+    }
+
+    pub fn set_text_scale(&mut self, scale: f64) {
+        self.text_scale = scale;
     }
 
     pub fn is_placing(&self) -> bool {
@@ -474,7 +491,8 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             config.grid_cols,
             config.grid_rows,
             config.gap,
-        );
+        )
+        .with_words(self.strings, self.text_scale);
         let shared = Rc::new(RefCell::new(session));
         // How the active panel was chosen; hover changes it later
         // (`overlay active: ... via=hover`, from the panel).
@@ -562,7 +580,11 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             "summon: outcome=shown",
             &[("id", id.to_string()), ("panels", count.to_string())],
         );
-        let opened = a11y::opened_text(&app_name, shared_grid(self), Words::current());
+        let (grid, strings) = {
+            let s = live.shared.borrow();
+            (s.grid(), s.strings())
+        };
+        let opened = a11y::opened_text(&app_name, grid, Words::current(), strings);
         self.speak(AnnounceKind::Open, opened, host, sink);
         Some(Summon::Shown { id, panels: count })
     }
@@ -576,13 +598,11 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
     {
         // Every way out but a placement says so (`hidden`, overlay_main.dart
         // :184), from the active panel before it closes.
-        if self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.opening.is_none())
+        if let Some(live) = self.live.as_ref().filter(|live| live.opening.is_none())
             && !matches!(reason, DismissReason::Committed)
         {
-            self.speak(AnnounceKind::Closed, a11y::CLOSED.into(), host, sink);
+            let strings = live.shared.borrow().strings();
+            self.speak(AnnounceKind::Closed, a11y::closed_text(strings), host, sink);
         }
         let Some(live) = self.live.take() else {
             return false;
@@ -622,7 +642,13 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
         let want = offset_rect(commit.rect, rect_offset);
         // "Placing", as `_notePlacing` says it before the commit is sent, on
         // every commit whatever made it.
-        self.speak(AnnounceKind::Placing, a11y::PLACING.into(), host, sink);
+        let strings = live.shared.borrow().strings();
+        self.speak(
+            AnnounceKind::Placing,
+            a11y::placing_text(strings),
+            host,
+            sink,
+        );
         let target = self.live.as_mut().and_then(|live| live.target.take());
         sink.line(
             "overlay commit:",
@@ -690,6 +716,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             NativeEvent::TrayClicked
             | NativeEvent::TrayAction(_)
             | NativeEvent::KeyboardLayoutChanged
+            | NativeEvent::AppearanceChanged
             | NativeEvent::AccessibilityPollTick
             | NativeEvent::QuitRequested => {}
             NativeEvent::Hotkey { id, pressed } if id == HotkeyId::SUMMON => {
@@ -867,7 +894,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             let d = s.active();
             let block = s.panel(d).and_then(|p| p.block);
             let target = s.target_of(d).map(|c| c.rect);
-            a11y::selection_description(block, target, Words::current())
+            a11y::selection_description(block, target, Words::current(), s.strings())
         };
         self.speak(AnnounceKind::Selection, text, host, sink);
     }
@@ -933,20 +960,14 @@ fn clear<T>(id: SessionId, by: &str, target: T, sink: &mut dyn Sink) {
     );
 }
 
-/// The live session's grid (Orthant's default when none is up).
-fn shared_grid<H, P, T>(c: &Controller<H, P, T>) -> (u32, u32) {
-    c.live.as_ref().map_or(
-        (
-            crate::geometry::DEFAULT_GRID_COLS,
-            crate::geometry::DEFAULT_GRID_ROWS,
-        ),
-        |l| l.shared.borrow().grid(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ENGLISH: Strings = Strings {
+        lang: Lang::En,
+        app: "Orthant",
+    };
     use crate::chord::KeyChord;
     use crate::log;
     use crate::platform::{DisplayInfo, Rect, RegisterError};
@@ -2591,6 +2612,7 @@ mod tests {
             app: FAKE_APP,
             grid: s.grid(),
             words: Words::current(),
+            strings: ENGLISH,
             a11y_active: true,
         };
         let node = a11y::grid_node(
@@ -2732,6 +2754,7 @@ mod tests {
                 app: FAKE_APP,
                 grid: session.grid(),
                 words: Words::current(),
+                strings: ENGLISH,
                 a11y_active: true,
             };
             let node = a11y::grid_node(&panel, None, &facts, None).unwrap();
@@ -2880,7 +2903,7 @@ mod tests {
         let (_, _, lines) = summoned(AnnouncePath::Live);
         let want = format!(
             "[orthant] overlay announce: id=1 display=1 what=open path=native result=posted text=\"{}\"",
-            a11y::opened_text(FAKE_APP, (6, 6), Words::current())
+            a11y::opened_text(FAKE_APP, (6, 6), Words::current(), ENGLISH)
         );
         assert!(has(&lines, &want), "{lines:?}");
         let shown = lines
@@ -3804,7 +3827,7 @@ mod tests {
         // Every panel is opened with the captured name.
         assert_eq!(host.open_apps, ["Text Editor", "Text Editor"]);
         // The announcement says it.
-        let opened = a11y::opened_text("Text Editor", (6, 6), Words::current());
+        let opened = a11y::opened_text("Text Editor", (6, 6), Words::current(), ENGLISH);
         assert!(
             opened.starts_with("Grid open for Text Editor. "),
             "{opened}"
@@ -3822,6 +3845,7 @@ mod tests {
             app: &host.open_apps[0],
             grid: s.grid(),
             words: Words::current(),
+            strings: ENGLISH,
             a11y_active: true,
         };
         let node = a11y::grid_node(&state, None, &facts, None).unwrap();
@@ -3874,6 +3898,132 @@ mod tests {
                 .filter(|op| matches!(op, Op::Watch(_)))
                 .collect();
             assert_eq!(watches, [Op::Watch(Some(777)), Op::Watch(None)], "{reason}");
+        }
+    }
+
+    #[test]
+    fn an_open_grid_keeps_its_text_size() {
+        let (mut ctl, mut host, mut lines) = summoned(AnnouncePath::Live);
+        let session = ctl.session().unwrap();
+        ctl.set_text_scale(2.25);
+        assert_eq!(session.borrow().text_scale(), 1.0);
+        assert_eq!(
+            session
+                .borrow()
+                .panel(DisplayId(1))
+                .unwrap()
+                .layout
+                .chip
+                .height,
+            16.0
+        );
+        ctl.dismiss(&mut host, DismissReason::Esc, &mut lines);
+        ctl.summon_now(&mut host, P0, &mut lines);
+        let next = ctl.session().unwrap();
+        assert_eq!(next.borrow().text_scale(), 2.25);
+        assert_eq!(
+            next.borrow()
+                .panel(DisplayId(1))
+                .unwrap()
+                .layout
+                .chip
+                .height,
+            36.0
+        );
+    }
+
+    #[test]
+    fn the_announcements_opening_first_are_spoken_in_the_summons_language() {
+        for lang in [Lang::ZhHans, Lang::ZhHant, Lang::ZhHantHk] {
+            let strings = Strings {
+                lang,
+                app: "Orthant",
+            };
+            let (mut ctl, mut host) = recorded(2, ControllerConfig::default());
+            ctl = ctl.with_announce(AnnouncePath::Native);
+            ctl.set_strings(strings);
+            host.app = "記事本";
+            host.pointer = Some(1);
+            let mut lines = Vec::new();
+            ctl.summon_now(&mut host, P0, &mut lines);
+            assert_eq!(
+                host.announced
+                    .iter()
+                    .map(|a| a.2.as_str())
+                    .collect::<Vec<_>>(),
+                [strings.overlay_opened(
+                    "記事本",
+                    &strings.overlay_columns(6),
+                    &strings.overlay_rows(6),
+                    if cfg!(target_os = "windows") {
+                        "Enter"
+                    } else {
+                        "Return"
+                    }
+                )]
+            );
+            // A language change is for the next summon; this one's tree and speech agree.
+            ctl.set_strings(ENGLISH);
+            let session = ctl.session().unwrap();
+            assert_eq!(session.borrow().strings(), strings);
+            for (direction, extend, row_range, col_range) in [
+                (Direction::Right, false, false, false),
+                (Direction::Down, true, true, false),
+                (Direction::Right, true, true, true),
+            ] {
+                ctl.on_event(arrow(direction, extend), &mut host, &mut lines);
+                let s = session.borrow();
+                let state = s.panel(DisplayId(1)).unwrap();
+                let b = state.block.unwrap();
+                let t = s.target_of(DisplayId(1)).unwrap().rect;
+                assert_eq!(b.r0 != b.r1, row_range);
+                assert_eq!(b.c0 != b.c1, col_range);
+                let row = if row_range {
+                    strings.overlay_row_range(b.r0 + 1, b.r1 + 1)
+                } else {
+                    strings.overlay_row_one(b.r0 + 1)
+                };
+                let col = if col_range {
+                    strings.overlay_column_range(b.c0 + 1, b.c1 + 1)
+                } else {
+                    strings.overlay_column_one(b.c0 + 1)
+                };
+                let unit = if cfg!(target_os = "windows") {
+                    strings.overlay_unit_pixels()
+                } else {
+                    strings.overlay_unit_points()
+                };
+                let expected = strings.overlay_selection(
+                    &row,
+                    &col,
+                    &a11y::number(t.x),
+                    &a11y::number(t.y),
+                    &a11y::number(t.width),
+                    &a11y::number(t.height),
+                    &unit,
+                );
+                assert_eq!(host.announced.last().unwrap().2, expected);
+            }
+            ctl.on_event(key(OverlayKey::Commit), &mut host, &mut lines);
+            assert_eq!(
+                host.announced.last().unwrap().2,
+                strings.overlay_placing_window()
+            );
+            assert!(
+                !host
+                    .announced
+                    .iter()
+                    .any(|a| a.2 == strings.overlay_grid_closed())
+            );
+            // A separate summon can be dismissed instead.
+            let (mut ctl, mut host) = recorded(1, ControllerConfig::default());
+            ctl.set_strings(strings);
+            ctl.summon_now(&mut host, P0, &mut lines);
+            ctl.dismiss(&mut host, DismissReason::Esc, &mut lines);
+            assert_eq!(
+                host.announced.last().unwrap().2,
+                strings.overlay_grid_closed()
+            );
         }
     }
 }

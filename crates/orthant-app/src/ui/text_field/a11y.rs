@@ -180,6 +180,10 @@ impl TextField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.menu.take().is_some() {
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
         match (action, data) {
             (Action::Focus, _) => self.focus.focus(window, cx),
             (Action::SetValue | Action::ReplaceSelectedText, Some(ActionData::Value(text))) => {
@@ -386,5 +390,41 @@ mod tests {
             );
             assert_eq!(f.text(), format!("{}A B!", "x".repeat(254)));
         });
+    }
+
+    #[test]
+    fn reader_edits_dismiss_the_menu_first() {
+        for (action, data, text, selection) in [
+            (Action::SetValue, ActionData::Value("x".into()), "x", 1..1),
+            (
+                Action::ReplaceSelectedText,
+                ActionData::Value("y".into()),
+                "y",
+                1..1,
+            ),
+            (
+                Action::SetTextSelection,
+                ActionData::SetTextSelection(TextSelection {
+                    anchor: pos(0, 1),
+                    focus: pos(0, 2),
+                }),
+                "abc",
+                1..2,
+            ),
+        ] {
+            let (mut view, _) = open("abc");
+            update(&mut view, |f, w, cx| {
+                f.set_selected_text_range(0..3, w, cx);
+                f.open_menu(gpui::point(px(20.), px(16.)), w, cx);
+            });
+            update(&mut view, |f, w, cx| {
+                f.reader_action(action, Some(&data), &[id(0)], w, cx);
+                assert!(f.menu.is_none());
+                assert!(f.focus.is_focused(w));
+                assert_eq!(f.text(), text);
+                assert_eq!(f.model.selection(), selection);
+            });
+            assert!(view.tree().all("MenuItem").is_empty());
+        }
     }
 }

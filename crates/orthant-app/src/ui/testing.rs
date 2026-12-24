@@ -134,6 +134,21 @@ impl TestWindow {
         self.cx.run_until_parked();
     }
 
+    pub fn elapse_without_frame(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.cx.run_until_parked();
+    }
+
+    pub fn visibility(&mut self, visibility: gpui::WindowVisibility) {
+        self.cx.simulate_visibility_change(visibility);
+        self.cx.run_until_parked();
+    }
+
+    pub fn deactivate(&mut self) {
+        self.cx.deactivate_window();
+        self.cx.run_until_parked();
+    }
+
     pub fn wait(&mut self, mut time: Duration) {
         while !time.is_zero() {
             let step = time.min(Duration::from_millis(16));

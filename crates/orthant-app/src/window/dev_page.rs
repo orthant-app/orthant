@@ -29,9 +29,7 @@ pub(super) fn page(index: u8, field: Option<&Entity<TextField>>) -> impl IntoEle
         .flex()
         .items_center()
         .justify_center()
-        .when(index == 0, |page| {
-            page.child(field.expect("page A owns the field").clone())
-        })
+        .when_some(field, |page, field| page.child(field.clone()))
         .child(corner().top(inset).left(inset))
         .child(corner().top(inset).right(inset))
         .child(corner().bottom(inset).left(inset))

@@ -14,7 +14,7 @@ use gpui::{
 };
 use model::{Edit, FieldModel, command};
 use orthant_core::{identity::PlatformKind, strings::Strings};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldEvent {
@@ -32,9 +32,14 @@ pub(crate) struct TextField {
     strings: Strings,
     layout: Rc<RefCell<Option<element::Layout>>>,
     dragging: bool,
+    drag_word: Option<Range<usize>>,
     menu: Option<(Point<Pixels>, Entity<Menu>, Subscription)>,
     pending: Option<Vec<PendingEdit>>,
-    visibility: Option<Subscription>,
+    completion: u64,
+    deadline: Option<gpui::Task<()>>,
+    blink: Option<gpui::Task<()>>,
+    caret_on: bool,
+    observing: bool,
 }
 
 impl EventEmitter<FieldEvent> for TextField {}
@@ -70,14 +75,71 @@ impl TextField {
             strings,
             layout: Rc::default(),
             dragging: false,
+            drag_word: None,
             menu: None,
             pending: None,
-            visibility: None,
+            completion: 0,
+            deadline: None,
+            blink: None,
+            caret_on: false,
+            observing: false,
         }
     }
 
     pub fn text(&self) -> &str {
         self.model.text()
+    }
+
+    fn observe_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observing {
+            return;
+        }
+        self.observing = true;
+        cx.observe_window_visibility(window, |field, visibility, window, cx| {
+            if !visibility.is_visible() {
+                // A minimized window stops getting frame callbacks.
+                field.finish(field.completion, window, cx);
+                field.blink = None;
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_activation(window, |field, _, cx| {
+            field.blink = None;
+            cx.notify();
+        })
+        .detach();
+        cx.on_blur(&self.focus, window, |field, _, _| field.blink = None)
+            .detach();
+    }
+
+    fn update_caret(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window)
+            || !window.is_window_active()
+            || !window.is_visible()
+            || !self.model.selection().is_empty()
+        {
+            self.blink = None;
+            self.caret_on = false;
+        } else if self.blink.is_none() {
+            self.caret_on = true;
+            self.blink = Some(cx.spawn(async move |field, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if field
+                        .update(cx, |field, cx| {
+                            field.caret_on = !field.caret_on;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     fn anchor(&self) -> usize {
@@ -95,8 +157,12 @@ impl TextField {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut FieldModel),
     ) {
+        if self.menu.is_some() {
+            return;
+        }
         let old = self.text().to_owned();
         change(&mut self.model);
+        self.blink = None;
         if old != self.text() {
             cx.emit(FieldEvent::Changed);
         }
@@ -115,12 +181,14 @@ impl TextField {
         self.end_composition(window, cx);
         let Some(pending) = &mut self.pending else {
             self.menu = None;
+            self.blink = None;
             self.dragging = false;
             return None;
         };
         let (tx, rx) = async_channel::bounded(1);
         pending.push(Box::new(move |field, _, _| {
             field.menu = None;
+            field.blink = None;
             field.dragging = false;
             let _ = tx.try_send(());
         }));
@@ -146,6 +214,12 @@ impl TextField {
             return;
         }
         self.pending = Some(Vec::new());
+        let completion = self.completion;
+        let timer = cx.background_executor().timer(Duration::from_millis(250));
+        self.deadline = Some(cx.spawn_in(window, async move |field, cx| {
+            timer.await;
+            let _ = field.update_in(cx, |field, window, cx| field.finish(completion, window, cx));
+        }));
         cx.notify();
         let field = cx.entity();
         let finish = move |window: &mut Window, cx: &mut App| {
@@ -153,9 +227,14 @@ impl TextField {
             window
                 .spawn(cx, async move |cx| {
                     #[cfg(target_os = "macos")]
-                    element::discard_mark(cx);
+                    if cx
+                        .update(|_, cx| field.read(cx).completion == completion)
+                        .unwrap_or(false)
+                    {
+                        element::discard_mark(cx);
+                    }
                     let _ = cx.update(|window, cx| {
-                        field.update(cx, |field, cx| field.finish(window, cx))
+                        field.update(cx, |field, cx| field.finish(completion, window, cx))
                     });
                 })
                 .detach();
@@ -163,26 +242,22 @@ impl TextField {
         if Theme::get(cx).platform == PlatformKind::Windows && window.is_visible() {
             // GPUI polls accepts_text_input after WM_PAINT, and completes
             // the composition synchronously when it gets false.
-            self.visibility = Some(cx.observe_window_visibility(
-                window,
-                |field, visibility, window, cx| {
-                    if !visibility.is_visible() {
-                        // A minimized window stops getting frame callbacks.
-                        field.finish(window, cx);
-                    }
-                },
-            ));
             window.on_next_frame(finish);
         } else {
             finish(window, cx);
         }
     }
 
-    fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.visibility = None;
+    fn finish(&mut self, completion: u64, window: &mut Window, cx: &mut Context<Self>) {
+        // The frame may arrive after its deadline, even during the next mark.
+        if completion != self.completion {
+            return;
+        }
         let Some(pending) = self.pending.take() else {
             return;
         };
+        self.completion += 1;
+        self.deadline = None;
         self.unmark_text(window, cx);
         for edit in pending {
             edit(self, window, cx);
@@ -191,6 +266,9 @@ impl TextField {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let platform = Theme::get(cx).platform;
+        if self.menu.is_some() {
+            return;
+        }
         if palette_shortcut(platform, &event.keystroke) {
             cx.stop_propagation();
             window.show_character_palette();
@@ -215,6 +293,9 @@ impl TextField {
     }
 
     fn perform(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            return;
+        }
         let platform = Theme::get(cx).platform;
         match edit {
             Edit::Cut | Edit::Copy => {
@@ -239,18 +320,55 @@ impl TextField {
         }
     }
 
+    fn outside_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.focus.is_focused(window) || self.model.composing().is_none() {
+            return;
+        }
+        self.end_composition(window, cx);
+        if !window.visual_viewport_bounds().contains(&event.position) {
+            window.prevent_default();
+            return;
+        }
+        // Let the press choose its normal focus target, but keep the input
+        // handler installed for the frame which completes the composition.
+        cx.defer_in(window, |field, window, cx| {
+            if field.focus.is_focused(window) {
+                return;
+            }
+            let target = window.focused(cx);
+            field.focus.focus(window, cx);
+            field.after_composition(window, cx, move |field, window, cx| {
+                if field.focus.is_focused(window) {
+                    if let Some(target) = target {
+                        target.focus(window, cx);
+                    } else {
+                        window.blur(cx);
+                    }
+                }
+            });
+        });
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // The automatic focus on mouse down would take focus back from the menu.
         window.prevent_default();
+        let focused = self.focus.is_focused(window);
         self.focus.focus(window, cx);
         let position = event.position;
         if event.button == MouseButton::Right {
-            self.after_composition(window, cx, move |f, w, cx| f.open_menu(position, w, cx));
+            self.after_composition(window, cx, move |f, w, cx| {
+                f.secondary_click(position, focused, w, cx);
+            });
             return;
         }
-        self.dragging = event.click_count == 1;
         let shift = event.modifiers.shift;
         let count = event.click_count;
+        self.dragging = count <= 2;
         self.after_composition(window, cx, move |f, w, cx| {
             let Some(at) = f.index_at(position.x, count == 2, w, cx) else {
                 return;
@@ -261,15 +379,55 @@ impl TextField {
                 3.. => m.select(0, m.text().len()),
                 _ => m.select(anchor, at),
             });
+            // Moves queued behind the same mark may run after mouse-up.
+            f.drag_word = (count == 2).then(|| f.model.selection());
         });
     }
 
-    fn drag(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dragging {
-            return;
+    fn secondary_click(
+        &mut self,
+        position: Point<Pixels>,
+        focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(at) = self.index_at(position.x, false, window, cx) {
+            let selection = self.model.selection();
+            let on_selection = (selection.start..=selection.end).contains(&at);
+            match Theme::get(cx).platform {
+                PlatformKind::Mac if !focused || !on_selection => {
+                    let word = self.index_at(position.x, true, window, cx).unwrap();
+                    self.edit(window, cx, |m| {
+                        if word == m.text().len() {
+                            m.select(word, word);
+                        } else {
+                            m.select_word_at(word);
+                        }
+                    });
+                }
+                PlatformKind::Windows if !focused => self.edit(window, cx, |m| m.select(at, at)),
+                _ => {}
+            }
         }
+        self.open_menu(position, window, cx);
+    }
+
+    fn drag(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
         self.after_composition(window, cx, move |f, w, cx| {
-            if let Some(at) = f.index_at(x, false, w, cx) {
+            let Some(at) = f.index_at(x, f.drag_word.is_some(), w, cx) else {
+                return;
+            };
+            if let Some(first) = f.drag_word.clone() {
+                f.edit(w, cx, |m| {
+                    m.select_word_at(at);
+                    let last = m.selection();
+                    if last.start < first.start {
+                        m.select(first.end, last.start);
+                    } else {
+                        m.select(first.start, last.end);
+                    }
+                });
+            } else {
                 let anchor = f.anchor();
                 f.edit(w, cx, |m| m.select(anchor, at));
             }
@@ -324,6 +482,8 @@ impl TextField {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_window(window, cx);
+        self.update_caret(window, cx);
         let theme = *Theme::get(cx);
         let t = theme.tokens;
         let line = px(line_height(12.5, 1.43, theme.text_scale));
@@ -353,16 +513,7 @@ impl Render for TextField {
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
-            .on_mouse_down_out(cx.listener(|field, _, window, cx| {
-                if field.focus.is_focused(window) && field.model.composing().is_some() {
-                    window.prevent_default();
-                    field.after_composition(window, cx, |field, window, cx| {
-                        if field.focus.is_focused(window) {
-                            window.blur(cx);
-                        }
-                    });
-                }
-            }))
+            .on_mouse_down_out(cx.listener(Self::outside_press))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|f, _, _, _| f.dragging = false),
@@ -371,13 +522,7 @@ impl Render for TextField {
                 MouseButton::Left,
                 cx.listener(|f, _, _, _| f.dragging = false),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(line)
-                    .overflow_hidden()
-                    .child(self.line(cx)),
-            )
+            .child(div().w_full().h(line).child(self.line(cx)))
             .when_some(self.menu.as_ref(), |field, (at, menu, _)| {
                 field.child(
                     deferred(
@@ -792,5 +937,376 @@ mod tests {
         assert!(enabled(&tree.all("MenuItem")[2]));
         pick(&mut view, 2);
         assert_eq!(view.tree().find("TextInput", "Name").value, "abc");
+    }
+
+    #[test]
+    fn the_open_menu_blocks_keys_and_direct_edits() {
+        let (mut view, events) = open("abc");
+        update(&mut view, |f, w, cx| {
+            f.set_selected_text_range(0..3, w, cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("x".into()));
+        });
+        view.mouse(Mouse::RightDown, (12., 16.));
+        view.mouse(Mouse::Up, (12., 16.));
+        view.press("backspace left cmd-v ctrl-v");
+        assert_eq!(selection(&mut view), 0..3);
+        update(&mut view, |f, w, cx| {
+            f.perform(Edit::Cut, w, cx);
+            assert_eq!(f.text(), "abc");
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("x")
+            );
+            f.paste(ClipboardItem::new_string("y".into()), w, cx);
+            f.set_selected_text_range(0..0, w, cx);
+            f.replace_text_in_range(None, "z", w, cx);
+            f.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+            assert!(!f.accepts_text_input(w, cx));
+            assert_eq!(f.text(), "abc");
+            assert_eq!(f.model.selection(), 0..3);
+            assert!(f.model.composing().is_none());
+        });
+        assert!(events.borrow().is_empty());
+        view.press("enter");
+        assert_eq!(view.tree().find("TextInput", "Name").value, "");
+    }
+
+    #[test]
+    fn right_click_uses_the_platform_and_the_previous_focus() {
+        for platform in [PlatformKind::Mac, PlatformKind::Windows] {
+            for focused in [true, false] {
+                for at in [2, 7] {
+                    let (mut view, _) = open("wide word");
+                    update(&mut view, |f, w, cx| {
+                        cx.set_global(Theme {
+                            platform,
+                            ..Theme::default()
+                        });
+                        f.set_selected_text_range(1..3, w, cx);
+                        if !focused {
+                            w.blur(cx);
+                        }
+                    });
+                    let x = f32::from(bounds(&mut view, at..at).left());
+                    view.mouse(Mouse::RightDown, (x, 16.));
+                    let expected = match platform {
+                        PlatformKind::Windows if !focused => at..at,
+                        PlatformKind::Windows => 1..3,
+                        PlatformKind::Mac if at == 7 => 5..9,
+                        PlatformKind::Mac if !focused => 0..4,
+                        PlatformKind::Mac => 1..3,
+                    };
+                    assert_eq!(
+                        selection(&mut view),
+                        expected,
+                        "{platform:?} {focused} {at}"
+                    );
+                    for item in &view.tree().all("MenuItem")[..2] {
+                        assert_eq!(
+                            item.actions.iter().any(|a| a == "Click"),
+                            !expected.is_empty()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn double_click_drag(view: &mut TestWindow, indices: &[usize]) {
+        let start = bounds(view, 5..5).left() + px(0.5);
+        view.update(|w, cx| {
+            w.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(start, px(16.)),
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 2,
+                    first_mouse: false,
+                }),
+                cx,
+            )
+        });
+        for &i in indices {
+            drag_to(view, i);
+        }
+    }
+
+    fn drag_to(view: &mut TestWindow, i: usize) {
+        let at = bounds(view, i..i).left() + px(0.5);
+        view.update(|w, cx| {
+            w.dispatch_event(
+                PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: point(at, px(16.)),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+    }
+
+    #[test]
+    fn a_double_click_drag_keeps_the_initial_word() {
+        let (mut view, _) = open("one two three");
+        double_click_drag(&mut view, &[9]);
+        assert_eq!(selection(&mut view), 4..13);
+        drag_to(&mut view, 1);
+        assert_eq!(selection(&mut view), 0..7);
+        drag_to(&mut view, 5);
+        assert_eq!(selection(&mut view), 4..7);
+    }
+
+    #[test]
+    fn a_word_drag_released_before_the_frame_still_selects_whole_words() {
+        let (mut view, _) = open("one two ");
+        update(&mut view, |f, w, cx| {
+            cx.set_global(Theme {
+                platform: PlatformKind::Windows,
+                ..Theme::default()
+            });
+            f.replace_and_mark_text_in_range(None, "three", None, w, cx);
+        });
+        double_click_drag(&mut view, &[1, 9]);
+        view.mouse(Mouse::Up, (80., 16.));
+        view.wait(Duration::from_millis(16));
+        assert_eq!(selection(&mut view), 4..13);
+    }
+
+    fn composing() -> TestWindow {
+        let (mut view, _) = open("a");
+        update(&mut view, |f, w, cx| {
+            cx.set_global(Theme {
+                platform: PlatformKind::Windows,
+                ..Theme::default()
+            });
+            f.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+        });
+        view
+    }
+
+    #[test]
+    fn a_paste_finishes_without_a_frame() {
+        let mut view = composing();
+        update(&mut view, |f, w, cx| {
+            f.paste(ClipboardItem::new_string("x".into()), w, cx)
+        });
+        view.elapse_without_frame(249);
+        assert_eq!(view.tree().find("TextInput", "Name").value, "ani");
+        view.elapse_without_frame(1);
+        assert_eq!(view.tree().find("TextInput", "Name").value, "anix");
+        update(&mut view, |f, w, cx| {
+            assert!(f.accepts_text_input(w, cx));
+            assert!(f.marked_text_range(w, cx).is_none());
+        });
+        view.type_text("a");
+        assert_eq!(view.tree().find("TextInput", "Name").value, "anixa");
+    }
+
+    #[test]
+    fn an_old_frame_cannot_finish_a_new_composition() {
+        let mut view = composing();
+        update(&mut view, TextField::end_composition);
+        view.elapse_without_frame(250);
+        view.update(|w, cx| {
+            // Deliver the old frame, but hold its foreground task until the
+            // second composition is waiting for its own frame.
+            w.simulate_next_frame(cx);
+            w.root::<TextField>().unwrap().unwrap().update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "hao", None, w, cx);
+                f.end_composition(w, cx);
+            });
+        });
+        update(&mut view, |f, w, cx| {
+            assert_eq!(f.marked_text_range(w, cx), Some(3..6));
+            assert!(!f.accepts_text_input(w, cx));
+        });
+        view.wait(Duration::from_millis(16));
+        assert_eq!(view.tree().find("TextInput", "Name").value, "anihao");
+        assert!(update(&mut view, |f, w, cx| f.accepts_text_input(w, cx)));
+    }
+
+    #[test]
+    fn a_title_bar_press_finishes_the_mark_and_keeps_focus() {
+        let mut view = composing();
+        view.click((60., -12.));
+        view.wait(Duration::from_millis(40));
+        update(&mut view, |f, w, cx| {
+            assert!(f.marked_text_range(w, cx).is_none());
+            assert!(f.focus.is_focused(w));
+        });
+    }
+
+    fn caret_visible(view: &mut TestWindow) -> bool {
+        view.update(|w, cx| {
+            let accent = color(Theme::get(cx).tokens.accent);
+            w.painted_quads()
+                .iter()
+                .any(|q| q.background.as_solid() == Some(accent))
+        })
+    }
+
+    #[test]
+    fn caret_blinks_and_restarts_after_typing_and_motion() {
+        let (mut view, _) = open("");
+        for action in ["initial", "type", "left"] {
+            match action {
+                "type" => view.type_text("abc"),
+                "left" => view.press("left"),
+                _ => {}
+            }
+            assert!(caret_visible(&mut view), "{action}");
+            view.wait(Duration::from_millis(499));
+            assert!(caret_visible(&mut view), "{action}");
+            view.wait(Duration::from_millis(1));
+            assert!(!caret_visible(&mut view), "{action}");
+            view.wait(Duration::from_millis(499));
+            assert!(!caret_visible(&mut view), "{action}");
+        }
+        view.wait(Duration::from_millis(1));
+        assert!(caret_visible(&mut view));
+    }
+
+    #[test]
+    fn an_inactive_window_has_no_caret() {
+        let (mut view, _) = open("abc");
+        assert!(caret_visible(&mut view));
+        view.deactivate();
+        assert!(!caret_visible(&mut view));
+        assert!(update(&mut view, |f, _, _| f.blink.is_none()));
+        view.update(|w, _| w.activate_window());
+        assert!(caret_visible(&mut view));
+    }
+
+    #[test]
+    fn only_a_visible_focused_caret_has_a_timer() {
+        let (mut view, _) = open("abc");
+        let running = |view: &mut TestWindow| update(view, |f, _, _| f.blink.is_some());
+        assert!(running(&mut view));
+        update(&mut view, |f, w, cx| f.set_selected_text_range(0..2, w, cx));
+        assert!(!running(&mut view));
+        view.press("left");
+        assert!(running(&mut view));
+        view.update(|w, cx| w.blur(cx));
+        assert!(!caret_visible(&mut view));
+        assert!(!running(&mut view));
+        update(&mut view, |f, w, cx| f.focus.focus(w, cx));
+        assert!(running(&mut view));
+        view.visibility(gpui::WindowVisibility::Hidden);
+        assert!(!running(&mut view));
+        view.wait(Duration::from_secs(10));
+        assert!(!running(&mut view));
+        // The test clock retains cancelled deadlines until they elapse.
+        let executor = view.update(|_, cx| cx.background_executor().clone());
+        assert!(
+            !executor
+                .dispatcher()
+                .as_test()
+                .unwrap()
+                .advance_clock_to_next_timer()
+        );
+        view.visibility(gpui::WindowVisibility::Visible);
+        assert!(running(&mut view));
+        assert!(caret_visible(&mut view));
+    }
+
+    #[test]
+    fn caret_shape_and_clipping_follow_the_platform() {
+        for platform in [PlatformKind::Mac, PlatformKind::Windows] {
+            let (mut view, _) = open("");
+            view.update(|_, cx| {
+                cx.set_global(Theme {
+                    platform,
+                    ..Theme::default()
+                })
+            });
+            view.type_text("Wide");
+            for overflow in [false, true] {
+                if overflow {
+                    view.type_text(&"W".repeat(60));
+                }
+                let end = if overflow { 64 } else { 4 };
+                let right = f32::from(bounds(&mut view, 0..end).right());
+                view.update(|w, cx| {
+                    let s = w.scale_factor();
+                    let accent = color(Theme::get(cx).tokens.accent);
+                    // GPUI splits a rounded quad into masked strips.
+                    let quads = w.painted_quads();
+                    let parts = quads
+                        .iter()
+                        .filter(|q| q.background.as_solid() == Some(accent));
+                    let q = parts
+                        .clone()
+                        .max_by(|a, b| {
+                            a.corner_radii
+                                .top_left
+                                .0
+                                .total_cmp(&b.corner_radii.top_left.0)
+                        })
+                        .unwrap();
+                    assert_eq!(q.bounds.size.width.0, 2. * s);
+                    let (offset, y, height, radius) = match platform {
+                        PlatformKind::Mac => (-2., 6., 20., 2.),
+                        PlatformKind::Windows => (0., 7., 18., 0.),
+                    };
+                    assert_eq!(q.bounds.origin.x.0, (right * s + offset).round());
+                    assert_eq!(q.bounds.origin.y.0, y * s);
+                    assert_eq!(q.bounds.size.height.0, height * s);
+                    assert_eq!(q.corner_radii.top_left.0, radius * s);
+                    let clip = parts
+                        .map(|q| q.content_mask.bounds)
+                        .reduce(|a, b| a.union(&b))
+                        .unwrap();
+                    if overflow {
+                        assert_eq!(clip.origin.y.0, 7. * s);
+                        assert_eq!(clip.size.height.0, 18. * s);
+                    } else {
+                        assert!(clip.origin.y.0 <= y * s);
+                        assert!(
+                            clip.bottom().0 >= (y + height) * s,
+                            "{platform:?} {clip:?}, scale {s}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_selection_uses_forty_percent_accent() {
+        let (mut view, _) = open("abc");
+        update(&mut view, |f, w, cx| f.set_selected_text_range(0..2, w, cx));
+        view.update(|w, cx| {
+            let ink = color(Theme::get(cx).tokens.accent).opacity(0.4);
+            assert!(
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.background.as_solid() == Some(ink))
+            );
+        });
+        assert!(!caret_visible(&mut view));
+    }
+
+    #[test]
+    fn moving_left_in_scrolled_text_keeps_the_mac_caret_visible() {
+        let (mut view, _) = open("");
+        view.update(|_, cx| {
+            cx.set_global(Theme {
+                platform: PlatformKind::Mac,
+                ..Theme::default()
+            })
+        });
+        view.type_text(&"W".repeat(60));
+        for _ in 0..30 {
+            view.press("left");
+            view.update(|w, cx| {
+                let accent = color(Theme::get(cx).tokens.accent);
+                let x = w
+                    .painted_quads()
+                    .into_iter()
+                    .find(|q| q.background.as_solid() == Some(accent))
+                    .map(|q| q.bounds.origin.x.0);
+                assert!(x.is_some_and(|x| x >= 8. * w.scale_factor()), "{x:?}");
+            });
+        }
     }
 }

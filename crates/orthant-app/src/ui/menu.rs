@@ -84,7 +84,7 @@ impl Menu {
                 }
             }
             "escape" => cx.emit(MenuEvent::Close),
-            _ => return,
+            _ => {}
         }
         cx.stop_propagation();
     }
@@ -124,6 +124,7 @@ impl Render for Menu {
                 BoxShadow::new(px(0.), px(3.), color(0x40000000)).blur_radius(px(6.)),
             ])
             .on_key_down(cx.listener(Self::key))
+            .on_key_up(|_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
                 cx.emit(MenuEvent::Close);
@@ -233,5 +234,36 @@ mod tests {
                 MenuEvent::Close
             ]
         );
+    }
+
+    #[test]
+    fn unused_keys_stop_at_the_menu() {
+        let mut view = TestWindow::open((200., 120.), |window, cx| {
+            let menu = Menu::new(MenuKind::Choices, vec![], None, cx);
+            menu.focus.focus(window, cx);
+            menu
+        });
+        for key in ["left", "backspace", "cmd-v", "ctrl-v", "a"] {
+            let result = view.update(|w, cx| {
+                let keystroke = gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+                w.dispatch_event(
+                    gpui::PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                )
+            });
+            assert!(!result.propagate, "{key} escaped the menu");
+            let release = view.update(|w, cx| {
+                let keystroke = gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+                w.dispatch_event(
+                    gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                    cx,
+                )
+            });
+            assert!(!release.propagate, "{key} release escaped the menu");
+        }
     }
 }

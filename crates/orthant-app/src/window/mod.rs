@@ -17,6 +17,14 @@ pub(crate) enum Content {
     Dev(u8),
 }
 
+impl Content {
+    fn shows_field(&self) -> bool {
+        match self {
+            Self::Dev(index) => *index == 0,
+        }
+    }
+}
+
 pub(crate) struct Setup {
     pub platform: PlatformKind,
     pub options: fn(&App) -> WindowOptions,
@@ -100,7 +108,10 @@ impl Render for Root {
             return root;
         };
         let page = match content {
-            Content::Dev(index) => dev_page::page(*index, self.field.as_ref()),
+            Content::Dev(index) => dev_page::page(
+                *index,
+                self.field.as_ref().filter(|_| content.shows_field()),
+            ),
         };
         let mut root = root
             .bg(color(Theme::get(cx).tokens.window_background))
@@ -186,17 +197,16 @@ impl Live {
     }
 
     async fn receive(&mut self, request: Request, cx: &mut AsyncApp) {
-        let leaving = matches!(
-            request,
-            Request::Hide(_)
-                | Request::Show(Content::Dev(1..), _)
-                | Request::Update(Content::Dev(1..))
-        );
+        let leaving = match &request {
+            Request::Hide(_) => true,
+            Request::Show(next, _) | Request::Update(next) => !next.shows_field(),
+            _ => false,
+        };
         if leaving && self.reveal.is_up() {
             let pending = self
                 .handle
                 .update(cx, |root, window, cx| {
-                    if !matches!(root.content, Some(Content::Dev(0))) {
+                    if !root.content.as_ref().is_some_and(Content::shows_field) {
                         return None;
                     }
                     root.field
@@ -287,12 +297,12 @@ impl Live {
                 } else if content.is_none() {
                     root.first_picture = None;
                 }
-                if matches!(content, Some(Content::Dev(0))) {
+                if content.as_ref().is_some_and(Content::shows_field) {
                     let field = root.field.get_or_insert_with(|| dev_page::field(cx));
-                    if first.is_some() || !matches!(root.content, Some(Content::Dev(0))) {
+                    if first.is_some() || !root.content.as_ref().is_some_and(Content::shows_field) {
                         field.focus_handle(cx).focus(window, cx);
                     }
-                } else if matches!(root.content, Some(Content::Dev(0))) {
+                } else if root.content.as_ref().is_some_and(Content::shows_field) {
                     root.focus.focus(window, cx);
                 }
                 root.content = content;
@@ -709,5 +719,87 @@ mod tests {
         }
         assert_eq!(frame(&mut view), before);
         assert_eq!(calls.names(), ["conceal", "reveal", "hide"]);
+    }
+
+    #[test]
+    fn only_page_a_shows_the_field() {
+        assert!(Content::Dev(0).shows_field());
+        assert!(!Content::Dev(1).shows_field());
+        assert!(!Content::Dev(255).shows_field());
+    }
+
+    #[gpui::test]
+    fn hiding_finishes_without_a_frame(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+        let calls = setup_for(cx, PlatformKind::Windows);
+        cx.set_global(Theme {
+            platform: PlatformKind::Windows,
+            ..Theme::default()
+        });
+        let mut view = page_a(cx);
+        let field = view.update(|w, cx| {
+            let field = w
+                .root::<Root>()
+                .unwrap()
+                .unwrap()
+                .read(cx)
+                .field
+                .clone()
+                .unwrap();
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "ni", None, w, cx)
+            });
+            field
+        });
+        cx.update(hide);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(249));
+        cx.run_until_parked();
+        assert_eq!(calls.names(), ["conceal", "reveal"]);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(calls.names(), ["conceal", "reveal", "hide"]);
+        view.update(|w, cx| {
+            field.update(cx, |f, cx| {
+                assert!(f.marked_text_range(w, cx).is_none());
+                assert!(f.accepts_text_input(w, cx));
+                assert_eq!(f.text(), "ni");
+            })
+        });
+        send(cx, |cx| show(cx, Content::Dev(0)));
+        view.simulate_input("a");
+        assert_eq!(view.update(|_, cx| field.read(cx).text().to_owned()), "nia");
+    }
+
+    #[gpui::test]
+    fn a_content_press_moves_focus_after_the_final_replacement(cx: &mut TestAppContext) {
+        use gpui::{EntityInputHandler, Modifiers, MouseButton, point, px};
+        setup_for(cx, PlatformKind::Windows);
+        cx.set_global(Theme {
+            platform: PlatformKind::Windows,
+            ..Theme::default()
+        });
+        let mut view = page_a(cx);
+        let (field, root) = view.update(|w, cx| {
+            let root = w.root::<Root>().unwrap().unwrap().read(cx);
+            (root.field.clone().unwrap(), root.focus.clone())
+        });
+        let at = point(px(5.), px(5.));
+        view.simulate_click(at, Modifiers::none());
+        assert!(view.update(|w, _| root.is_focused(w)));
+        view.update(|w, cx| {
+            field.focus_handle(cx).focus(w, cx);
+            field.update(cx, |f, cx| {
+                f.replace_and_mark_text_in_range(None, "ni", None, w, cx)
+            });
+        });
+        view.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        view.update(|w, cx| {
+            assert!(field.focus_handle(cx).is_focused(w));
+            field.update(cx, |f, cx| f.replace_text_in_range(None, "你", w, cx));
+        });
+        frame(cx);
+        assert!(view.update(|w, _| root.is_focused(w)));
+        assert_eq!(view.update(|_, cx| field.read(cx).text().to_owned()), "你");
     }
 }

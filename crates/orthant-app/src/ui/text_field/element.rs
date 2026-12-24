@@ -33,6 +33,16 @@ pub(super) fn discard_mark(cx: &mut gpui::AsyncWindowContext) {
     }
 }
 
+// A two-point cursor and one point of space after it.
+const CARET_MARGIN: f32 = 3.;
+
+fn caret_offset(platform: PlatformKind, scale: f32) -> Pixels {
+    match platform {
+        PlatformKind::Mac => px(2. / scale),
+        PlatformKind::Windows => px(0.),
+    }
+}
+
 pub(super) struct Layout {
     pub line: ShapedLine,
     pub bounds: Bounds<Pixels>,
@@ -42,6 +52,10 @@ pub(super) struct Layout {
 impl Layout {
     pub fn x(&self, index: usize) -> Pixels {
         self.bounds.left() - self.scroll + self.line.x_for_index(index)
+    }
+
+    fn caret_x(&self, index: usize, platform: PlatformKind, scale: f32) -> Pixels {
+        (self.x(index) - caret_offset(platform, scale)).max(self.x(0))
     }
 
     fn rect(&self, range: Range<usize>) -> Bounds<Pixels> {
@@ -164,11 +178,11 @@ impl TextField {
             &runs,
             None,
         );
-        let width = bounds.size.width - px(1.);
+        let width = bounds.size.width - px(CARET_MARGIN);
         let caret = line.x_for_index(self.model.caret());
         let old = self.layout.borrow().as_ref().map_or(px(0.), |l| l.scroll);
         let scroll = old
-            .min(caret)
+            .min(caret - caret_offset(theme.platform, window.scale_factor()))
             .min(line.width - width)
             .max(caret - width)
             .max(px(0.));
@@ -198,27 +212,46 @@ impl TextField {
                 let layout = layout.as_ref().unwrap();
                 window.handle_input(&focus, ElementInputHandler::new(bounds, input.clone()), cx);
                 let selection = field.model.selection();
-                let rect = layout.rect(selection.clone());
-                if !selection.is_empty() {
-                    window.paint_quad(fill(rect, accent.opacity(0.3)));
-                }
-                layout
-                    .line
-                    .paint(
-                        point(layout.x(0), bounds.top()),
-                        bounds.size.height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .unwrap();
-                if selection.is_empty() && focus.is_focused(window) {
-                    window.paint_quad(fill(
-                        Bounds::new(rect.origin, size(px(1.), bounds.size.height)),
-                        accent,
-                    ));
-                }
+                let platform = Theme::get(cx).platform;
+                let mut caret = field.caret_on.then(|| {
+                    let x = layout.caret_x(field.model.caret(), platform, window.scale_factor());
+                    let extra = if platform == PlatformKind::Mac {
+                        px(1.)
+                    } else {
+                        px(0.)
+                    };
+                    let rect = Bounds::new(
+                        point(x, bounds.top() - extra),
+                        size(px(2.), bounds.size.height + extra * 2.),
+                    );
+                    fill(rect, accent).corner_radii(extra * 2.)
+                });
+                let overflow = layout.line.width + px(CARET_MARGIN) > bounds.size.width;
+                let clip = overflow.then_some(gpui::ContentMask { bounds });
+                window.with_content_mask(clip, |window| {
+                    if !selection.is_empty() {
+                        window.paint_quad(fill(layout.rect(selection), accent.opacity(0.4)));
+                    }
+                    if platform == PlatformKind::Windows
+                        && let Some(caret) = caret.take()
+                    {
+                        window.paint_quad(caret);
+                    }
+                    layout
+                        .line
+                        .paint(
+                            point(layout.x(0), bounds.top()),
+                            bounds.size.height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    if let Some(caret) = caret {
+                        window.paint_quad(caret);
+                    }
+                });
                 if composing {
                     window.invalidate_character_coordinates();
                 }
@@ -251,7 +284,7 @@ fn marked_byte(text: &str, units: usize) -> usize {
 
 impl EntityInputHandler for TextField {
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.pending.is_none()
+        self.pending.is_none() && self.menu.is_none()
     }
 
     fn text_for_range(
@@ -342,8 +375,8 @@ impl EntityInputHandler for TextField {
         &mut self,
         range: Range<usize>,
         _: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.borrow();
         let layout = layout
@@ -360,7 +393,12 @@ impl EntityInputHandler for TextField {
         {
             range = self.model.caret()..self.model.caret();
         }
-        Some(layout.rect(range))
+        let mut rect = layout.rect(range.clone());
+        if range.is_empty() && range.start == self.model.caret() {
+            rect.origin.x =
+                layout.caret_x(range.start, Theme::get(cx).platform, window.scale_factor());
+        }
+        Some(rect)
     }
 
     fn selection_bounds_for_range(

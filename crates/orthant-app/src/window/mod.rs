@@ -721,6 +721,45 @@ mod tests {
         assert_eq!(calls.names(), ["conceal", "reveal", "hide"]);
     }
 
+    #[gpui::test]
+    fn a_theme_changed_while_hidden_is_drawn_on_the_next_show(cx: &mut TestAppContext) {
+        use crate::ui::theme::{Appearance, MAC_DARK, MAC_LIGHT};
+        use gpui::WindowVisibility;
+        setup(cx);
+        cx.set_global(Theme {
+            platform: PlatformKind::Mac,
+            tokens: MAC_LIGHT,
+            ..Theme::default()
+        });
+        let mut view = page_a(cx);
+        let draws = |view: &mut VisualTestContext, argb: u32| {
+            view.update(|window, _| {
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == color(argb).into())
+            })
+        };
+        assert!(draws(&mut view, MAC_LIGHT.window_background));
+        send(cx, hide);
+        view.simulate_visibility_change(WindowVisibility::Hidden);
+        cx.update(|cx| {
+            let dark = Appearance {
+                dark: true,
+                accent: None,
+                text_scale: 1.,
+                reduce_motion: false,
+            };
+            crate::platform::apply_appearance(cx, dark);
+            assert!(Theme::get(cx).dark);
+        });
+        cx.run_until_parked();
+        view.simulate_visibility_change(WindowVisibility::Visible);
+        send(cx, |cx| show(cx, Content::Dev(0)));
+        assert!(draws(&mut view, MAC_DARK.window_background));
+        assert!(!draws(&mut view, MAC_LIGHT.window_background));
+    }
+
     #[test]
     fn only_page_a_shows_the_field() {
         assert!(Content::Dev(0).shows_field());

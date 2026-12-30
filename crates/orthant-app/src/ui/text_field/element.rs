@@ -213,6 +213,10 @@ impl TextField {
                 window.handle_input(&focus, ElementInputHandler::new(bounds, input.clone()), cx);
                 let selection = field.model.selection();
                 let platform = Theme::get(cx).platform;
+                // On Windows the emoji panel opens at the place last given to
+                // the input method, so give it with nothing composed too.
+                let give_place =
+                    composing || platform == PlatformKind::Windows && field.has_keyboard(window);
                 let mut caret = field.caret_on.then(|| {
                     let x = layout.caret_x(field.model.caret(), platform, window.scale_factor());
                     let extra = if platform == PlatformKind::Mac {
@@ -252,7 +256,7 @@ impl TextField {
                         window.paint_quad(caret);
                     }
                 });
-                if composing {
+                if give_place {
                     window.invalidate_character_coordinates();
                 }
                 // Keep tracking when a drag leaves the field.

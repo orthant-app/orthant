@@ -113,12 +113,12 @@ impl TextField {
             .detach();
     }
 
+    fn has_keyboard(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) && window.is_window_active() && window.is_visible()
+    }
+
     fn update_caret(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window)
-            || !window.is_window_active()
-            || !window.is_visible()
-            || !self.model.selection().is_empty()
-        {
+        if !self.has_keyboard(window) || !self.model.selection().is_empty() {
             self.blink = None;
             self.caret_on = false;
         } else if self.blink.is_none() {
@@ -547,7 +547,12 @@ mod tests {
     };
     use gpui::{Bounds, ClipboardItem, MouseButton, MouseDownEvent, Pixels, PlatformInput, point};
     use orthant_core::{identity::PlatformKind, languages::Lang};
-    use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+        rc::Rc,
+        time::Duration,
+    };
 
     pub(super) fn open(text: &str) -> (TestWindow, Rc<RefCell<Vec<FieldEvent>>>) {
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -1207,6 +1212,203 @@ mod tests {
         view.visibility(gpui::WindowVisibility::Visible);
         assert!(running(&mut view));
         assert!(caret_visible(&mut view));
+    }
+
+    // GPUI's test window ignores the place given to the input method. But GPUI
+    // asks the last input handler of the frame for it, so this view paints one
+    // behind the field. It follows the focus wherever that is.
+    struct Asked {
+        field: Entity<TextField>,
+        elsewhere: FocusHandle,
+        times: Rc<Cell<usize>>,
+    }
+
+    impl Render for Asked {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let times = self.times.clone();
+            div()
+                .track_focus(&self.elsewhere)
+                .child(self.field.clone())
+                .child(gpui::canvas(
+                    |_, _, _| (),
+                    move |_, (), window, cx| {
+                        let focus = window.focused(cx).expect("something has the focus");
+                        window.handle_input(&focus, Counter(times), cx);
+                    },
+                ))
+        }
+    }
+
+    struct Counter(Rc<Cell<usize>>);
+
+    impl gpui::InputHandler for Counter {
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<gpui::UTF16Selection> {
+            Some(gpui::UTF16Selection {
+                range: 0..0,
+                reversed: false,
+            })
+        }
+
+        fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+            None
+        }
+
+        fn text_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<String> {
+            None
+        }
+
+        fn replace_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+        fn bounds_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<Bounds<Pixels>> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: Point<Pixels>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    fn open_asked(platform: PlatformKind) -> TestWindow {
+        TestWindow::open((420., 260.), move |window, cx| {
+            cx.set_global(Theme {
+                platform,
+                ..Theme::default()
+            });
+            let strings = Strings {
+                lang: Lang::En,
+                app: "OrthantDev",
+            };
+            let field = cx.new(|cx| TextField::new("abc", "Name", strings, cx));
+            field.focus_handle(cx).focus(window, cx);
+            Asked {
+                field,
+                elsewhere: cx.focus_handle(),
+                times: Rc::default(),
+            }
+        })
+    }
+
+    fn with_asked<R>(
+        view: &mut TestWindow,
+        f: impl FnOnce(&mut Asked, &mut Window, &mut Context<Asked>) -> R,
+    ) -> R {
+        view.update(|window, cx| {
+            window
+                .root::<Asked>()
+                .unwrap()
+                .unwrap()
+                .update(cx, |asked, cx| f(asked, window, cx))
+        })
+    }
+
+    // Draws the field once and delivers the frame after it, also to a hidden
+    // window, where a real one would come later.
+    fn times_asked(view: &mut TestWindow) -> usize {
+        view.update(|window, cx| window.simulate_next_frame(cx));
+        with_asked(view, |asked, _, cx| {
+            asked.times.set(0);
+            asked.field.update(cx, |_, cx| cx.notify());
+        });
+        view.update(|window, cx| window.simulate_next_frame(cx));
+        with_asked(view, |asked, _, _| asked.times.get())
+    }
+
+    #[test]
+    fn windows_is_told_the_caret_with_nothing_composed() {
+        let mut view = open_asked(PlatformKind::Windows);
+        assert_eq!(times_asked(&mut view), 1);
+        // Also while the caret is blinked off or hidden by a selection.
+        view.wait(Duration::from_millis(500));
+        assert_eq!(times_asked(&mut view), 1);
+        with_asked(&mut view, |asked, window, cx| {
+            asked.field.update(cx, |field, cx| {
+                field.set_selected_text_range(0..2, window, cx);
+            });
+        });
+        assert_eq!(times_asked(&mut view), 1);
+    }
+
+    #[test]
+    fn the_mac_is_told_the_caret_only_while_composing() {
+        let mut view = open_asked(PlatformKind::Mac);
+        assert_eq!(times_asked(&mut view), 0);
+    }
+
+    #[test]
+    fn a_composition_is_told_the_caret_on_both_platforms() {
+        for platform in [PlatformKind::Mac, PlatformKind::Windows] {
+            let mut view = open_asked(platform);
+            with_asked(&mut view, |asked, window, cx| {
+                asked.field.update(cx, |field, cx| {
+                    field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                });
+            });
+            assert_eq!(times_asked(&mut view), 1, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn windows_is_not_told_the_caret_without_the_keyboard() {
+        for way in ["blurred", "inactive", "hidden"] {
+            let mut view = open_asked(PlatformKind::Windows);
+            match way {
+                "blurred" => with_asked(&mut view, |asked, window, cx| {
+                    asked.elsewhere.focus(window, cx);
+                }),
+                "inactive" => view.deactivate(),
+                _ => view.visibility(gpui::WindowVisibility::Hidden),
+            }
+            assert_eq!(times_asked(&mut view), 0, "{way}");
+            match way {
+                "blurred" => with_asked(&mut view, |asked, window, cx| {
+                    asked.field.focus_handle(cx).focus(window, cx);
+                }),
+                "inactive" => view.update(|window, _| window.activate_window()),
+                _ => view.visibility(gpui::WindowVisibility::Visible),
+            }
+            assert_eq!(times_asked(&mut view), 1, "{way}: back");
+        }
     }
 
     #[test]

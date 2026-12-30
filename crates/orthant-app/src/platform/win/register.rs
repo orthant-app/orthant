@@ -187,7 +187,9 @@ const SETTINGS: &[Workaround] = &[
         class: 'A',
         windows: "the Settings window only",
         assumes: "Show under DWMWA_CLOAK with SW_SHOWNA to keep the arranged frame. Restore \
-            a minimized window with SW_SHOWNOACTIVATE before placing it. gpui_platform_windows \
+            a minimized window with SW_SHOWNOACTIVATE before placing it. Windows 11 puts off a \
+            change of scale for a hidden or cloaked window. Before placing one again, show it \
+            twice as an icon with SW_SHOWMINNOACTIVE, not yet cloaked. gpui_platform_windows \
             0.3.0 parks request_frame on SIZE_MINIMIZED and a second one would erase it \
             (events.rs:231-253). It draws on show (events.rs:1283-1293). Vsync invalidates cloaked windows \
             (platform.rs:488-515), which can request frames without a signal (events.rs:1409-1418). \
@@ -238,6 +240,7 @@ mod tests {
             "SIZE_MINIMIZED",
             "SW_SHOWNA",
             "SW_SHOWNOACTIVATE",
+            "SW_SHOWMINNOACTIVE",
         ] {
             assert!(SETTINGS[4].assumes.contains(detail), "{detail}");
         }

@@ -22,10 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos,
     GetWindowLongPtrW, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IsIconic, IsWindowVisible,
     IsZoomed, KillTimer, LR_DEFAULTCOLOR, MINMAXINFO, PostMessageW, SM_CXICON, SM_CXSMICON,
-    SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCDESTROY,
-    WM_NCHITTEST, WM_SETICON, WM_TIMER, WM_WINDOWPOSCHANGED, WS_MAXIMIZEBOX,
+    SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_NCDESTROY, WM_NCHITTEST, WM_SETICON, WM_TIMER, WM_WINDOWPOSCHANGED, WS_MAXIMIZEBOX,
 };
 use windows::core::{BOOL, HSTRING, Owned, w};
 
@@ -399,13 +399,39 @@ fn restore(hwnd: HWND) {
 }
 
 impl WinWindow {
+    /// Place a new window or one whose screen or scale changed. Otherwise keep its frame.
+    fn needs_place(&self) -> bool {
+        // SAFETY: query the live window, which may have lost its screen.
+        let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) };
+        monitor.is_invalid() || self.hidden_dpi.get() != Some(dpi::monitor_dpi(monitor))
+    }
+
+    /// Windows puts off a change of scale for a window it doesn't draw. If we
+    /// restore or size it under the cloak before Windows has caught up, Windows
+    /// takes the new size for one at the old scale: the next change gets the
+    /// height wrong, or the window is minimized again. Shown as an icon, it
+    /// catches up without appearing.
+    fn catch_up(&self) {
+        let known = minimized(self.hwnd) || self.hidden_dpi.get().is_some();
+        if !known || !self.needs_place() {
+            return;
+        }
+        // Unplaced from here on, even if Windows moves it to another screen.
+        self.hidden_dpi.set(None);
+        // The first turns a normal window into an icon. Only an icon shown again
+        // gets its normal frame scaled. GPUI hears of one SIZE_MINIMIZED at most.
+        for _ in 0..2 {
+            // SAFETY: our own window, neither activated nor left on show.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
     fn show(&self, can_show: bool) {
         let hwnd = self.hwnd;
-        // SAFETY: query the live window, which may have lost its screen.
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
-        // Place a new window or one whose screen or scale changed. Otherwise keep its frame.
-        let place =
-            monitor.is_invalid() || self.hidden_dpi.get() != Some(dpi::monitor_dpi(monitor));
+        let place = self.needs_place();
         let iconic = minimized(hwnd);
         if iconic {
             // A second SIZE_MINIMIZED would lose GPUI's parked request_frame.
@@ -432,6 +458,7 @@ impl WinWindow {
 
 impl Native for WinWindow {
     fn show_concealed(&self) {
+        self.catch_up();
         self.show(cloak(self.hwnd, true).is_ok());
     }
 
@@ -472,24 +499,77 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::RegDeleteKeyW;
     use windows::Win32::UI::Shell::GetWindowSubclass;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SWP_NOSIZE, WINDOWPOS, WM_GETICON, WM_WINDOWPOSCHANGING,
-        WNDCLASSW, WS_MAXIMIZE, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowPlacement, MSG,
+        PM_REMOVE, PeekMessageW, RegisterClassW, SIZE_MINIMIZED, SWP_HIDEWINDOW, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetWindowPlacement, WINDOWPLACEMENT, WINDOWPOS, WM_GETICON, WM_SIZE,
+        WM_WINDOWPOSCHANGING, WNDCLASSW, WS_MAXIMIZE, WS_MINIMIZE, WS_MINIMIZEBOX,
+        WS_OVERLAPPEDWINDOW,
     };
 
     thread_local! {
         static FIRST_MOVE: Cell<Option<WINDOWPOS>> = const { Cell::new(None) };
+        static SHOWN: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+    }
+
+    // Records how the window is shown and hidden. Only an icon gets through,
+    // which is nowhere on the screen.
+    fn note_show(hwnd: HWND, position: &mut WINDOWPOS) {
+        SHOWN.with_borrow_mut(|shown| {
+            let Some(shown) = shown else { return };
+            if position.flags.contains(SWP_HIDEWINDOW) {
+                shown.push("hidden");
+            }
+            if position.flags.contains(SWP_SHOWWINDOW) {
+                let icon = minimized(hwnd);
+                if !icon {
+                    position.flags &= !SWP_SHOWWINDOW;
+                }
+                shown.push(match (icon, cloaked(hwnd)) {
+                    (true, false) => "icon",
+                    (true, true) => "cloaked icon",
+                    (false, false) => "window",
+                    (false, true) => "cloaked window",
+                });
+            }
+        });
+    }
+
+    fn cloaked(hwnd: HWND) -> bool {
+        let mut value = 0u32;
+        // SAFETY: a live HWND, a local DWORD and its byte count.
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut value).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .unwrap();
+        value != 0
     }
 
     unsafe extern "system" fn plain(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if msg == WM_WINDOWPOSCHANGING && l.0 != 0 && FIRST_MOVE.get().is_none() {
             // SAFETY: Windows lends us the proposed position for this call.
             FIRST_MOVE.set(Some(unsafe { *(l.0 as *const WINDOWPOS) }));
+        }
+        if msg == WM_WINDOWPOSCHANGING && l.0 != 0 {
+            // SAFETY: as above, and Windows reads our changes to it.
+            note_show(hwnd, unsafe { &mut *(l.0 as *mut WINDOWPOS) });
+        }
+        if msg == WM_SIZE && w.0 as u32 == SIZE_MINIMIZED {
+            SHOWN.with_borrow_mut(|shown| {
+                if let Some(shown) = shown {
+                    shown.push("minimized");
+                }
+            });
         }
         // SAFETY: forward the message Windows sent to our test window.
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
@@ -730,6 +810,84 @@ mod tests {
         assert!(FIRST_MOVE.get().is_none());
         assert!(minimized(test.hwnd));
         assert!(!visible(test.hwnd));
+    }
+
+    #[test]
+    fn a_window_catches_up_as_an_icon_before_it_is_cloaked_and_placed() {
+        let becomes_icon = [
+            "icon",
+            "minimized",
+            "hidden",
+            "icon",
+            "hidden",
+            "cloaked window",
+        ]
+        .as_slice();
+        // No SIZE_MINIMIZED here: a second one would lose GPUI's parked request_frame.
+        let still_icon = ["icon", "hidden", "icon", "hidden", "cloaked window"].as_slice();
+        for (state, expected) in [
+            ("new", &["cloaked window"] as &[_]),
+            ("same scale", &["cloaked window"]),
+            ("other scale", becomes_icon),
+            ("lost screen", becomes_icon),
+            ("minimized", still_icon),
+        ] {
+            let test = Hidden::new(WINDOW_STYLE(0));
+            let window = test.install();
+            SHOWN.set(Some(Vec::new()));
+            if state != "new" {
+                window.show_concealed();
+                if state == "minimized" {
+                    // SAFETY: an icon only, and hidden again right away.
+                    let _ = unsafe { ShowWindow(test.hwnd, SW_SHOWMINNOACTIVE) };
+                }
+                window.hide();
+                match state {
+                    "other scale" => window.hidden_dpi.set(Some(1)),
+                    "lost screen" => test.move_to(-20_000),
+                    _ => {}
+                }
+                SHOWN.set(Some(Vec::new()));
+            }
+            window.show_concealed();
+            assert_eq!(SHOWN.take().unwrap(), expected, "{state}");
+            assert!(!minimized(test.hwnd), "{state}");
+            assert_eq!(
+                window.hidden_dpi.get(),
+                Some(dpi::window_dpi(test.hwnd)),
+                "{state}"
+            );
+            assert!(!visible(test.hwnd), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_window_windows_moved_while_it_caught_up_is_still_placed() {
+        let test = Hidden::new(WINDOW_STYLE(0));
+        let window = test.install();
+        window.place().unwrap();
+        test.move_to(-20_000);
+        window.catch_up();
+        assert!(minimized(test.hwnd) && !visible(test.hwnd));
+        // Windows can bring the frame of a lost window back to a screen by itself.
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a local structure, and the window stays hidden.
+        unsafe {
+            GetWindowPlacement(test.hwnd, &mut placement).unwrap();
+            placement.showCmd = SW_HIDE.0 as u32;
+            placement.rcNormalPosition = RECT {
+                left: 40,
+                top: 50,
+                right: 440,
+                bottom: 350,
+            };
+            SetWindowPlacement(test.hwnd, &placement).unwrap();
+            assert!(!MonitorFromWindow(test.hwnd, MONITOR_DEFAULTTONULL).is_invalid());
+        }
+        assert!(window.needs_place());
     }
 
     #[test]

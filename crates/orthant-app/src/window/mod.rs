@@ -103,7 +103,10 @@ struct Root {
 
 impl Render for Root {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = div().size_full().track_focus(&self.focus);
+        let root = div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(crate::ui::traverse);
         let Some(content) = &self.content else {
             return root;
         };

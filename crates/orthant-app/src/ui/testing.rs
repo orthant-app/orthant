@@ -323,6 +323,20 @@ impl Picture {
     }
 }
 
+// A rounded quad is split into masked strips. Keep its top strip once,
+// and measure the full shape in the same points as TestWindow::bounds.
+pub(crate) fn shapes(window: &Window) -> Vec<gpui::Quad> {
+    window
+        .painted_quads()
+        .into_iter()
+        .filter(|q| q.content_mask.bounds.origin == q.bounds.origin)
+        .map(|mut q| {
+            q.bounds = q.bounds.map(|p| p * (1. / window.scale_factor()));
+            q
+        })
+        .collect()
+}
+
 mod tests {
     use super::*;
     use gpui::{

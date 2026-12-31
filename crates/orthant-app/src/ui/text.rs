@@ -99,7 +99,16 @@ impl Text {
 
 impl RenderOnce for Text {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        #[cfg(test)]
+        let (name, centered) = (self.content.clone(), self.centered);
         let (label, content) = self.label(window, cx);
+        #[cfg(test)]
+        let label = {
+            let layout = content.layout().clone();
+            label.on_children_prepainted(move |_, window, cx| {
+                super::fit::text(&name, &layout, centered, window, cx);
+            })
+        };
         label.child(content)
     }
 }

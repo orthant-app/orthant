@@ -352,7 +352,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
                 });
                 return;
             }
-            NativeEvent::TrayAction(_) => {}
+            NativeEvent::TrayAction(_) | NativeEvent::Ui(_) => {}
             _ => self.controller.on_event(event, host, sink),
         }
         self.drain_queue(host, now, sink);

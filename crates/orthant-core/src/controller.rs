@@ -715,6 +715,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             // Shell events are handled by AppEngine.
             NativeEvent::TrayClicked
             | NativeEvent::TrayAction(_)
+            | NativeEvent::Ui(_)
             | NativeEvent::KeyboardLayoutChanged
             | NativeEvent::AppearanceChanged
             | NativeEvent::AccessibilityPollTick

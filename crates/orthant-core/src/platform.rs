@@ -164,6 +164,7 @@ impl OverlayKey {
 pub enum NativeEvent {
     TrayClicked,
     TrayAction(crate::tray::TrayAction),
+    Ui(crate::screens::UiEvent),
     KeyboardLayoutChanged,
     AppearanceChanged,
     AccessibilityPollTick,

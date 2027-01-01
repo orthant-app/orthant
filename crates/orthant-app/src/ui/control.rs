@@ -134,7 +134,7 @@ impl RenderOnce for Control {
             if cx.has_global::<tests::Readers>() {
                 cx.global_mut::<tests::Readers>()
                     .handlers
-                    .insert((self.name.clone(), action), handler.clone());
+                    .insert((self.name.clone(), action), Rc::downgrade(&handler));
             }
             body = body.on_a11y_action(action, move |_, w, cx| handler(w, cx));
         }
@@ -146,57 +146,60 @@ impl RenderOnce for Control {
                 .insert(self.name.clone(), flag.clone());
             flag
         });
-        body.a11y_synthetic_children(move |builder| {
-            let node = builder.parent_node();
-            node.clear_children();
-            if let Some(customize) = self.node {
-                customize(node);
-            }
-            if !enabled {
-                node.set_disabled();
-                node.remove_action(AccessibleAction::Click);
-            }
-            #[cfg(test)]
-            if let Some(flag) = disabled {
-                flag.set(node.is_disabled());
-            }
-        })
-        .debug_selector(move || self.id.to_string())
-        .child(
-            canvas(
-                move |bounds, w, cx| {
-                    #[cfg(test)]
-                    super::fit::control(self.name, bounds, w, cx);
-                    let state = state.read(cx);
-                    let focused = enabled && state.focus.is_focused(w);
-                    let was_focused = state.focused.replace(focused);
-                    if state.reveal.replace(false) || (focused && !was_focused) {
-                        w.request_autoscroll(bounds.dilate(px(self.inset + 1.5)));
-                    }
-                    focused && w.last_input_was_keyboard()
-                },
-                move |bounds, visible, w, cx| {
-                    if visible {
-                        for (out, radius, width, ink) in
-                            strokes(&Theme::get(cx).tokens, self.radius, self.inset)
-                        {
-                            // GPUI strokes inside its rectangle. Flutter centres the stroke.
-                            w.paint_quad(
-                                outline(
-                                    bounds.dilate(px(out + width / 2.)),
-                                    ink,
-                                    BorderStyle::Solid,
-                                )
-                                .corner_radii(px(radius + width / 2.))
-                                .border_widths(px(width)),
-                            );
+        let body = body
+            .a11y_synthetic_children(move |builder| {
+                let node = builder.parent_node();
+                node.clear_children();
+                if let Some(customize) = self.node {
+                    customize(node);
+                }
+                if !enabled {
+                    node.set_disabled();
+                    node.remove_action(AccessibleAction::Click);
+                }
+                #[cfg(test)]
+                if let Some(flag) = disabled {
+                    flag.set(node.is_disabled());
+                }
+            })
+            .debug_selector(move || self.id.to_string())
+            .child(
+                canvas(
+                    move |bounds, w, cx| {
+                        let state = state.read(cx);
+                        let focused = enabled && state.focus.is_focused(w);
+                        let was_focused = state.focused.replace(focused);
+                        let keyboard_focus = focused && w.last_input_was_keyboard();
+                        if state.reveal.replace(false) || (keyboard_focus && !was_focused) {
+                            w.request_autoscroll(bounds.dilate(px(self.inset + 1.5)));
                         }
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
+                        keyboard_focus
+                    },
+                    move |bounds, visible, w, cx| {
+                        if visible {
+                            for (out, radius, width, ink) in
+                                strokes(&Theme::get(cx).tokens, self.radius, self.inset)
+                            {
+                                // GPUI strokes inside its rectangle. Flutter centres the stroke.
+                                w.paint_quad(
+                                    outline(
+                                        bounds.dilate(px(out + width / 2.)),
+                                        ink,
+                                        BorderStyle::Solid,
+                                    )
+                                    .corner_radii(px(radius + width / 2.))
+                                    .border_widths(px(width)),
+                                );
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        #[cfg(test)]
+        let body = super::fit::control(self.name, body);
+        body
     }
 }
 
@@ -244,17 +247,20 @@ mod tests {
     };
 
     // GPUI's test platform can't dispatch reader actions and its JSON omits disabled.
+    // Only the installed listener should keep the callback alive.
+    type Reader = std::rc::Weak<dyn Fn(&mut Window, &mut App)>;
     #[derive(Default)]
     pub(super) struct Readers {
-        pub handlers: HashMap<(SharedString, AccessibleAction), Press>,
+        pub handlers: HashMap<(SharedString, AccessibleAction), Reader>,
         pub disabled: HashMap<SharedString, Rc<Cell<bool>>>,
     }
     impl Global for Readers {}
 
     fn reader(w: &mut TestWindow, label: &str, action: AccessibleAction) {
         w.update(|window, cx| {
-            let handler =
-                cx.global::<Readers>().handlers[&(label.to_owned().into(), action)].clone();
+            let handler = cx.global::<Readers>().handlers[&(label.to_owned().into(), action)]
+                .upgrade()
+                .expect("listener dropped its callback");
             handler(window, cx);
         });
     }
@@ -278,7 +284,7 @@ mod tests {
     }
     fn page(draw: impl Fn(&[Entity<ScrollArea>; 2]) -> AnyElement + 'static) -> TestWindow {
         TestWindow::open((320., 160.), |window, cx| {
-            let root = cx.focus_handle();
+            let root = crate::window::root_focus(window, cx);
             root.focus(window, cx);
             cx.set_global(Readers::default());
             Page {
@@ -298,7 +304,7 @@ mod tests {
     fn button(label: &'static str, press: Press) -> AnyElement {
         match label {
             "Reset" => push_button("button", label, press).into_any_element(),
-            "Done" => main_button("button", label, press).into_any_element(),
+            "Done" => main_button("button", label, 20., press).into_any_element(),
             "Link" => link("button", label, press).into_any_element(),
             _ => checkbox(
                 "button",
@@ -336,6 +342,115 @@ mod tests {
             w.mouse(Mouse::Move, (300., 150.));
             w.mouse(Mouse::Up, (300., 150.));
             assert_eq!(count.get(), 1, "{label}");
+        }
+    }
+
+    fn click_near_edge(top: f32) {
+        let (count, press) = counter();
+        let mut w = page(move |panes| {
+            ScrollArea::show(
+                &panes[0],
+                div()
+                    .w_full()
+                    .h(px(400.))
+                    .child(div().absolute().top(px(top)).child(push_button(
+                        "edge",
+                        "Edge",
+                        press.clone(),
+                    )))
+                    .into_any_element(),
+            )
+        });
+        assert_eq!(w.bounds("edge")[1], top);
+        w.mouse(Mouse::Down, (10., 157.));
+        w.wait(Duration::from_millis(80));
+        w.mouse(Mouse::Up, (10., 157.));
+        assert_eq!(count.get(), 1, "button at {top}");
+        assert_eq!(w.bounds("edge")[1], top);
+    }
+
+    #[test]
+    fn a_click_at_the_edge_stays_put() {
+        click_near_edge(129.);
+    }
+
+    #[test]
+    fn a_click_on_a_partly_visible_button_stays_put() {
+        click_near_edge(140.);
+    }
+
+    fn lose_control(remove: bool) {
+        let change = Rc::new(Cell::new(false));
+        let changed = change.clone();
+        let (first, a) = counter();
+        let (second, b) = counter();
+        let mut w = page(move |_| {
+            div()
+                .flex()
+                .flex_col()
+                .when(!remove || !changed.get(), |d| {
+                    d.child(
+                        control("first", Role::Button, "First", a.clone())
+                            .enabled(!changed.get())
+                            .child(div().size(px(30.))),
+                    )
+                })
+                .child(push_button("second", "Second", b.clone()))
+                .into_any_element()
+        });
+        w.press("tab tab space shift-tab enter");
+        assert_eq!(
+            (first.get(), second.get()),
+            (1, 1),
+            "ordinary focus transfer"
+        );
+        change.set(true);
+        w.update(|w, _| w.refresh());
+        w.wait(Duration::from_millis(32));
+        w.press("tab space enter");
+        assert_eq!((first.get(), second.get()), (1, 3), "after losing focus");
+    }
+
+    #[test]
+    fn the_keyboard_survives_removing_the_focused_button() {
+        lose_control(true);
+    }
+
+    #[test]
+    fn the_keyboard_survives_disabling_the_focused_button() {
+        lose_control(false);
+    }
+
+    fn main_sizes(scale: f32) -> [(f32, f32); 2] {
+        let mut w = page(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(main_button("done", "Continue", 16., counter().1))
+                .child(main_button("other", "Continue", 20., counter().1))
+                .into_any_element()
+        });
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().text_scale = scale;
+            w.refresh();
+        });
+        ["done", "other"].map(|id| {
+            let [_, _, width, height] = w.bounds(id);
+            (width, height)
+        })
+    }
+
+    #[test]
+    fn main_button_padding_is_independent_of_the_id() {
+        let [permission, ready] = main_sizes(1.);
+        assert_eq!(ready.0 - permission.0, 8.);
+    }
+
+    #[test]
+    fn large_text_keeps_both_main_buttons_padded() {
+        for (scale, expected) in [(1.5, [40., 36.]), (2.25, [54., 50.])] {
+            assert_eq!(main_sizes(scale).map(|size| size.1), expected);
         }
     }
 
@@ -407,6 +522,30 @@ mod tests {
         reader(&mut w, "Last", AccessibleAction::Click);
         assert_eq!((first.get(), last.get()), (0, 1));
         assert!(w.bounds("last")[1] > 160.);
+    }
+
+    // With no mouse listener, only on_a11y_action can add Click before
+    // we remove it from the disabled node. Only a live run can verify
+    // delivery from the platform through GPUI to the registered listener.
+    #[test]
+    fn a_disabled_control_registers_its_own_reader_click() {
+        let registered = Rc::new(Cell::new(false));
+        let seen = registered.clone();
+        let mut w = page(move |_| {
+            let seen = seen.clone();
+            control("off", Role::Button, "Off", counter().1)
+                .enabled(false)
+                .node(move |node| seen.set(node.supports_action(AccessibleAction::Click)))
+                .child(div().size(px(30.)))
+                .into_any_element()
+        });
+        assert!(registered.get(), "no reader Click listener");
+        assert!(
+            !w.tree()
+                .find("Button", "Off")
+                .actions
+                .contains(&"Click".into())
+        );
     }
 
     #[test]
@@ -572,11 +711,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tabs_keep_1_2_0s_keys() {
+    fn tabs() -> (TestWindow, Rc<RefCell<Vec<UiEvent>>>) {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let out = sent.clone();
-        let mut w = page(move |_| {
+        let w = page(move |_| {
             let out = out.clone();
             let tabs = [
                 TabView {
@@ -594,6 +732,41 @@ mod tests {
             ];
             tab_bar(&tabs, Rc::new(move |event, _| out.borrow_mut().push(event))).into_any_element()
         });
+        (w, sent)
+    }
+
+    #[test]
+    fn tab_margins_take_clicks_and_the_ring_surrounds_them() {
+        let (mut w, sent) = tabs();
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().tokens = MAC_LIGHT;
+            w.refresh();
+        });
+        w.press("tab");
+        let [x, y, width, _] = w.bounds("general");
+        let [next, _, _, _] = w.bounds("about");
+        let middle = (x + width + next) / 2.;
+        w.click((middle - 0.5, y + 10.));
+        w.click((middle + 0.5, y + 10.));
+        assert_eq!(
+            *sent.borrow(),
+            [UiEvent::Tab(Tab::General), UiEvent::Tab(Tab::About)]
+        );
+        assert_eq!(x + width, next);
+        w.press("left");
+        let ring = w.update(|w, _| {
+            crate::ui::testing::shapes(w)
+                .into_iter()
+                .find(|q| q.border_color == color(MAC_LIGHT.accent).alpha(0.5))
+                .unwrap()
+                .bounds
+        });
+        assert_eq!((ring.origin.x.0, ring.right().0), (x - 3.5, middle + 3.5));
+    }
+
+    #[test]
+    fn tabs_keep_1_2_0s_keys() {
+        let (mut w, sent) = tabs();
         w.press("tab right");
         assert!(sent.borrow().is_empty());
         w.press("space left enter tab enter");
@@ -661,6 +834,76 @@ mod tests {
         assert_eq!(w.bounds("body")[1], top);
     }
 
+    fn bar(w: &mut TestWindow) -> Option<gpui::Quad> {
+        w.update(|w, _| {
+            crate::ui::testing::shapes(w)
+                .into_iter()
+                .find(|q| q.bounds.size.width.0 == 8.)
+        })
+    }
+
+    #[test]
+    fn hover_holds_the_bar_then_starts_a_fresh_wait() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.mouse(Mouse::Move, (314., 40.));
+        w.wait(Duration::from_millis(1100));
+        assert!(bar(&mut w).is_some(), "lost the hovered thumb");
+        w.mouse(Mouse::Move, (250., 40.));
+        w.wait(Duration::from_millis(599));
+        assert_eq!(bar(&mut w).unwrap().background.as_solid().unwrap().a, 0.10);
+        w.wait(Duration::from_millis(151));
+        let alpha = bar(&mut w).unwrap().background.as_solid().unwrap().a;
+        assert!((alpha - 0.05).abs() < 0.006, "{alpha}");
+        w.wait(Duration::from_millis(170));
+        assert!(bar(&mut w).is_none());
+    }
+
+    #[test]
+    fn the_pointer_can_recover_a_faded_bar() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.wait(Duration::from_millis(1000));
+        assert!(bar(&mut w).is_none());
+        w.mouse(Mouse::Move, (314., 40.));
+        assert!(bar(&mut w).is_some(), "thumb did not return");
+        let before = w.bounds("last")[1];
+        w.mouse(Mouse::Down, (314., 40.));
+        w.mouse(Mouse::Move, (314., 70.));
+        w.mouse(Mouse::Up, (314., 70.));
+        assert!(w.bounds("last")[1] < before);
+    }
+
+    #[test]
+    fn the_thumb_reaches_both_ends_of_the_track() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.mouse(Mouse::Down, (314., 40.));
+        w.mouse(Mouse::Move, (314., 0.));
+        assert_eq!(bar(&mut w).unwrap().bounds.origin.y.0, 0.);
+        w.mouse(Mouse::Move, (314., 159.));
+        assert_eq!(bar(&mut w).unwrap().bounds.bottom().0, 160.);
+        w.mouse(Mouse::Up, (314., 159.));
+    }
+
+    #[test]
+    fn waiting_for_the_fade_requests_no_frames() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        assert_eq!(w.update(|w, cx| w.simulate_next_frame(cx)), 0);
+    }
+
+    #[test]
+    fn holding_the_thumb_still_requests_no_frames() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.mouse(Mouse::Down, (314., 40.));
+        w.wait(Duration::from_millis(32));
+        assert_eq!(w.update(|w, cx| w.simulate_next_frame(cx)), 0);
+        w.wait(Duration::from_millis(1000));
+        assert!(bar(&mut w).is_some());
+    }
+
     #[test]
     fn the_scroll_bar_comes_and_goes() {
         for dark in [false, true] {
@@ -672,13 +915,6 @@ mod tests {
                 });
                 w.refresh();
             });
-            let bar = |w: &mut TestWindow| {
-                w.update(|w, _| {
-                    crate::ui::testing::shapes(w)
-                        .into_iter()
-                        .find(|q| q.bounds.size.width.0 == 8.)
-                })
-            };
             assert!(bar(&mut w).is_none());
             wheel(&mut w);
             assert!(bar(&mut w).is_some());
@@ -722,10 +958,12 @@ mod tests {
             });
             wheel(&mut w);
             assert!(
-                bar(&mut w).is_none(),
-                "reduced motion should hide the bar as soon as scrolling stops"
+                bar(&mut w).is_some(),
+                "reduced motion skips the fade but keeps the wait"
             );
-            w.wait(Duration::from_millis(610));
+            w.wait(Duration::from_millis(560));
+            assert!(bar(&mut w).is_some());
+            w.wait(Duration::from_millis(18));
             assert!(bar(&mut w).is_none());
         }
     }
@@ -751,7 +989,7 @@ mod tests {
 
     #[test]
     fn a_tooltip_shows_at_once() {
-        for (x, y) in [(100., 40.), (270., 120.)] {
+        for (x, y) in [(100., 40.), (270., 120.), (0., 97.)] {
             let mut w = page(move |_| {
                 div()
                     .absolute()
@@ -772,14 +1010,17 @@ mod tests {
             assert!(bubble(&mut w).is_some());
             let b = bubble(&mut w).unwrap().bounds;
             assert!(
-                b.origin.x.0 >= 0.
-                    && b.origin.y.0 >= 0.
-                    && b.right().0 <= 320.
-                    && b.bottom().0 <= 160.
+                b.origin.x.0 >= 10.
+                    && b.origin.y.0 >= 10.
+                    && b.right().0 <= 310.
+                    && b.bottom().0 <= 150.,
+                "{b:?}"
             );
             assert_eq!(b.size.height.0, 25.);
             if y == 40. {
                 assert_eq!(b.origin.y.0, 73.);
+            } else {
+                assert_eq!(b.origin.y.0, y + 9. - 24. - 25.);
             }
             assert_eq!(w.tree().find("Button", "Link").description, "Open settings");
             w.mouse(Mouse::Move, (300., 5.));

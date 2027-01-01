@@ -1,16 +1,20 @@
 use super::theme::{Theme, color};
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, HitboxBehavior, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, ScrollHandle, Window, canvas,
-    div, fill, point, prelude::*, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, ScrollHandle, Task, Window,
+    canvas, div, fill, point, prelude::*, px, size,
 };
-use std::{cell::Cell, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    time::{Duration, Instant},
+};
 
 pub(crate) struct ScrollArea {
     id: &'static str,
     scroll: ScrollHandle,
     last: Cell<Pixels>,
-    shown: Cell<Option<Instant>>,
+    held: Cell<bool>,
+    fade: RefCell<Option<(Instant, Task<()>)>>,
     grab: Cell<Option<Pixels>>,
 }
 
@@ -21,7 +25,8 @@ impl ScrollArea {
             id,
             scroll: ScrollHandle::new(),
             last: Cell::default(),
-            shown: Cell::default(),
+            held: Cell::default(),
+            fade: RefCell::default(),
             grab: Cell::default(),
         }
     }
@@ -49,16 +54,11 @@ impl ScrollArea {
         }
     }
 
-    fn thumb(&self, window: &Window, cx: &App) -> Option<(Bounds<Pixels>, f32)> {
+    fn thumb(&self) -> Option<Bounds<Pixels>> {
         let max = self.scroll.max_offset().y;
         let offset = -self.scroll.offset().y;
-        let now = cx.background_executor().now();
-        let scrolling = self.last.replace(offset) != offset;
-        if scrolling {
-            self.shown.set(Some(now));
-        }
         let area = self.scroll.bounds();
-        let track = area.size.height - px(4.);
+        let track = area.size.height;
         if max <= px(0.) || track <= px(0.) {
             return None;
         }
@@ -66,24 +66,44 @@ impl ScrollArea {
             .max(px(48.))
             .min(track);
         let travel = track - length;
-        let bounds = Bounds::new(
-            point(
-                area.right() - px(10.),
-                area.top() + px(2.) + travel * (offset / max),
-            ),
+        Some(Bounds::new(
+            point(area.right() - px(10.), area.top() + travel * (offset / max)),
             size(px(8.), length),
-        );
-        let age = now.duration_since(self.shown.get()?).as_secs_f32();
-        let reduced = Theme::get(cx).reduce_motion;
-        let fade = if self.grab.get().is_some() || scrolling || (!reduced && age < 0.6) {
-            1.
-        } else if reduced || age >= 0.9 {
-            return None;
-        } else {
-            (0.9 - age) / 0.3
+        ))
+    }
+
+    fn opacity(&self, held: bool, window: &Window, cx: &App) -> f32 {
+        let offset = self.scroll.offset().y;
+        let moved = self.last.replace(offset) != offset;
+        let was_held = self.held.replace(held);
+        let mut fade = self.fade.borrow_mut();
+        if held {
+            *fade = None;
+            return 1.;
+        }
+        let now = cx.background_executor().now();
+        if was_held || moved {
+            let wait = Duration::from_millis(600);
+            let timer = cx.background_executor().timer(wait);
+            let wake = window.spawn(cx, async move |cx| {
+                timer.await;
+                let _ = cx.update(|window, _| window.refresh());
+            });
+            *fade = Some((now + wait, wake));
+        }
+        let Some((start, _)) = *fade else {
+            return 0.;
         };
+        if now < start {
+            return 1.;
+        }
+        let elapsed = now - start;
+        if Theme::get(cx).reduce_motion || elapsed >= Duration::from_millis(300) {
+            *fade = None;
+            return 0.;
+        }
         window.request_animation_frame();
-        Some((bounds, fade))
+        1. - elapsed.as_secs_f32() / 0.3
     }
 }
 
@@ -125,19 +145,17 @@ impl RenderOnce for Pane {
                         if let Some(target) = w.take_autoscroll() {
                             area.reveal(target, w);
                         }
-                        let thumb = area.thumb(w, cx).map(|(bounds, fade)| {
-                            (
-                                w.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll),
-                                fade,
-                            )
+                        // Keep the hitbox after fading so the pointer can bring it back.
+                        let thumb = area.thumb().map(|bounds| {
+                            w.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll)
                         });
                         #[cfg(test)]
                         super::fit::end_scroll(&scroll, cx);
                         thumb
                     },
                     move |_, thumb, w, cx| {
-                        if let Some((hit, fade)) = thumb {
-                            paint_thumb(self.0, hit, fade, w, cx);
+                        if let Some(hit) = thumb {
+                            paint_thumb(self.0, hit, w, cx);
                         }
                     },
                 )
@@ -147,16 +165,11 @@ impl RenderOnce for Pane {
     }
 }
 
-fn paint_thumb(
-    this: Entity<ScrollArea>,
-    hit: gpui::Hitbox,
-    fade: f32,
-    w: &mut Window,
-    cx: &mut App,
-) {
+fn paint_thumb(this: Entity<ScrollArea>, hit: gpui::Hitbox, w: &mut Window, cx: &mut App) {
     let area = this.read(cx);
     let dragging = area.grab.get().is_some();
     let hover = hit.is_hovered(w);
+    let fade = area.opacity(dragging || hover, w, cx);
     let (ink, idle, over, held) = if Theme::get(cx).dark {
         (0xFFE6E0E9, 0.30, 0.65, 0.75)
     } else {
@@ -169,10 +182,12 @@ fn paint_thumb(
     } else {
         idle
     };
-    w.paint_quad(fill(hit.bounds, color(ink).alpha(alpha * fade)).corner_radii(px(8.)));
+    if fade > 0. {
+        w.paint_quad(fill(hit.bounds, color(ink).alpha(alpha * fade)).corner_radii(px(8.)));
+    }
     let down = this.clone();
     let bounds = hit.bounds;
-    let travel = area.scroll.bounds().size.height - px(4.) - hit.size.height;
+    let travel = area.scroll.bounds().size.height - hit.size.height;
     w.on_mouse_event(move |event: &MouseDownEvent, phase, w, cx| {
         if phase.bubble() && event.button == MouseButton::Left && hit.is_hovered(w) {
             down.read(cx)
@@ -191,7 +206,7 @@ fn paint_thumb(
         let area = moving.read(cx);
         if let Some(grab) = area.grab.get() {
             if travel > px(0.) {
-                let offset = event.position.y - grab - area.scroll.bounds().top() - px(2.);
+                let offset = event.position.y - grab - area.scroll.bounds().top();
                 area.move_to(-area.scroll.max_offset().y * (offset / travel));
                 w.refresh();
             }
@@ -203,7 +218,6 @@ fn paint_thumb(
         if phase.capture() && event.button == MouseButton::Left {
             let area = this.read(cx);
             if area.grab.take().is_some() {
-                area.shown.set(Some(cx.background_executor().now()));
                 w.refresh();
             }
         }

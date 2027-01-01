@@ -17,8 +17,13 @@ pub(crate) fn push_button(id: &'static str, label: &str, press: Press) -> impl I
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
-pub(crate) fn main_button(id: &'static str, label: &str, press: Press) -> impl IntoElement {
-    control(id, Role::Button, label.to_owned(), press).child(Face::Main(label.to_owned(), id))
+pub(crate) fn main_button(
+    id: &'static str,
+    text: &str,
+    padding: f32,
+    press: Press,
+) -> impl IntoElement {
+    control(id, Role::Button, text.to_owned(), press).child(Face::Main(text.to_owned(), padding))
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
@@ -40,7 +45,7 @@ pub(crate) fn checkbox(id: &'static str, view: &CheckView, press: Press) -> impl
 #[derive(IntoElement)]
 enum Face {
     Push(String),
-    Main(String, &'static str),
+    Main(String, f32),
     Link(String),
     Check(CheckView),
 }
@@ -65,7 +70,7 @@ impl RenderOnce for Face {
                 ])
                 .child(text(label, 12.5))
                 .into_any_element(),
-            Self::Main(label, id) => {
+            Self::Main(label, padding) => {
                 let accent = color(t.accent);
                 let ink = foreground(&t);
                 div()
@@ -76,7 +81,9 @@ impl RenderOnce for Face {
                     .rounded(px(7.))
                     .min_h(px(32.))
                     .min_w(px(56.))
-                    .px(px(if id == "done" { 20. } else { 16. }))
+                    .px(px(padding))
+                    // Compact density takes 8 points off each vertical inset.
+                    .py(px(if padding == 16. { 14. } else { 12. } - 8.))
                     .bg(accent)
                     .hover(|s| s.bg(accent.blend(color(ink).alpha(0.08))))
                     .active(|s| s.bg(accent.blend(color(ink).alpha(0.10))))
@@ -144,7 +151,7 @@ mod tests {
                 .items_start()
                 .p(px(10.))
                 .child(push_button("push", "Reset", press.clone()))
-                .child(main_button("main", "OK", press.clone()))
+                .child(main_button("main", "OK", 16., press.clone()))
                 .child(checkbox(
                     "check",
                     &CheckView {

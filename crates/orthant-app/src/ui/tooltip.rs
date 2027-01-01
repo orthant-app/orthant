@@ -78,8 +78,9 @@ impl Element for Tooltip {
                 (0xFF616161, 0xFFFFFFFF)
             };
             let viewport = window.viewport_size();
+            let margin = px(10.);
             let mut bubble = div()
-                .max_w(viewport.width)
+                .max_w((viewport.width - margin * 2.).max(px(0.)))
                 .px(px(8.))
                 .py(px(4.))
                 .rounded(px(4.))
@@ -93,11 +94,11 @@ impl Element for Tooltip {
             );
             let center = bounds.center();
             let x = (center.x - size.width / 2.)
-                .min(viewport.width - size.width)
-                .max(px(0.));
+                .min(viewport.width - margin - size.width)
+                .max(margin);
             let mut y = center.y + px(24.);
-            if y + size.height > viewport.height {
-                y = (center.y - px(24.) - size.height).max(px(0.));
+            if y + size.height > viewport.height - margin {
+                y = (center.y - px(24.) - size.height).max(margin);
             }
             window.defer_draw(bubble, point(x, y), 1, None);
         }

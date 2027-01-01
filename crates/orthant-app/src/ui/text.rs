@@ -103,13 +103,11 @@ impl RenderOnce for Text {
         let (name, centered) = (self.content.clone(), self.centered);
         let (label, content) = self.label(window, cx);
         #[cfg(test)]
-        let label = {
-            let layout = content.layout().clone();
-            label.on_children_prepainted(move |_, window, cx| {
-                super::fit::text(&name, &layout, centered, window, cx);
-            })
-        };
-        label.child(content)
+        let layout = content.layout().clone();
+        let label = label.child(content);
+        #[cfg(test)]
+        let label = super::fit::text(name, layout, centered, label);
+        label
     }
 }
 

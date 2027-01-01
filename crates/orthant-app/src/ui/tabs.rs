@@ -59,6 +59,7 @@ impl RenderOnce for Tabs {
                 div()
                     .flex()
                     .items_center()
+                    .mx(px(1.))
                     .gap(px(6.))
                     .px(px(14.))
                     .py(px(5.))
@@ -81,7 +82,7 @@ impl RenderOnce for Tabs {
                         FontWeight::NORMAL
                     })),
             );
-            bar = bar.child(div().px(px(1.)).child(tab));
+            bar = bar.child(tab);
         }
         div()
             .w_full()

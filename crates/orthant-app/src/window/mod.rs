@@ -93,6 +93,15 @@ pub(crate) fn say(cx: &mut App, text: String) {
     enqueue(cx, Request::Say(text));
 }
 
+pub(crate) fn root_focus<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> FocusHandle {
+    let focus = cx.focus_handle();
+    let fallback = focus.clone();
+    // Keep Tab reachable when a focused control leaves the dispatch tree.
+    cx.on_focus_lost(window, move |_, window, cx| fallback.focus(window, cx))
+        .detach();
+    focus
+}
+
 struct Root {
     field: Option<Entity<TextField>>,
     focus: FocusHandle,
@@ -168,7 +177,7 @@ impl Live {
                 });
                 cx.new(|cx| Root {
                     field: None,
-                    focus: cx.focus_handle(),
+                    focus: root_focus(window, cx),
                     content: None,
                     first_picture: None,
                     submit_on_paint: false,
@@ -843,5 +852,32 @@ mod tests {
         frame(cx);
         assert!(view.update(|w, _| root.is_focused(w)));
         assert_eq!(view.update(|_, cx| field.read(cx).text().to_owned()), "你");
+    }
+
+    #[gpui::test]
+    fn the_root_leaves_the_name_field_and_its_menu_in_charge(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        setup(cx);
+        let mut view = page_a(cx);
+        let (field, root) = view.update(|w, cx| {
+            let root = w.root::<Root>().unwrap().unwrap().read(cx);
+            (root.field.clone().unwrap(), root.focus.clone())
+        });
+        view.simulate_input("abc");
+        assert!(view.update(|w, cx| field.focus_handle(cx).is_focused(w)));
+        let at = view.debug_bounds("field").unwrap().center();
+        view.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        view.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        assert!(tree(&mut view).contains("MenuItem"));
+        view.simulate_keystrokes("tab");
+        assert!(tree(&mut view).contains("MenuItem"));
+        view.simulate_keystrokes("escape");
+        assert!(!tree(&mut view).contains("MenuItem"));
+        assert!(view.update(|w, cx| field.focus_handle(cx).is_focused(w)));
+        view.simulate_input("d");
+        assert!(view.update(|_, cx| field.read(cx).text().contains('d')));
+        view.update(|w, cx| w.blur(cx));
+        frame(cx);
+        assert!(view.update(|w, _| root.is_focused(w)), "missing root focus");
     }
 }

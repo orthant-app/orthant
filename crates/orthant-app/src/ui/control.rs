@@ -16,6 +16,8 @@ type Customize = Box<dyn FnOnce(&mut accesskit::Node)>;
 pub(crate) struct Control {
     id: ElementId,
     body: Div,
+    #[cfg(test)]
+    role: Role,
     focus: Option<FocusHandle>,
     name: SharedString,
     press: Press,
@@ -35,6 +37,8 @@ pub(crate) fn control(
     Control {
         id: id.into(),
         body: div(),
+        #[cfg(test)]
+        role,
         focus: None,
         name: name.into(),
         press,
@@ -203,7 +207,7 @@ impl RenderOnce for Control {
                 .inset_0(),
             );
         #[cfg(test)]
-        let body = super::fit::control(self.name, body);
+        let body = super::fit::control(self.name, self.role, body);
         body
     }
 }

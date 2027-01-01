@@ -1,8 +1,9 @@
 //! Window tests use GPUI's test platform, including its simulated clock.
 use gpui::{
-    AccessibleAction, AnyElement, App, AppContext, Context, Global, HeadlessAppContext, KeyUpEvent,
-    Keystroke, Modifiers, MouseButton, PlatformTextSystem, Render, SharedString, TestAppContext,
-    TestDispatcher, VisualTestContext, Window, accesskit, div, point, px, size,
+    AccessibleAction, AnyElement, App, AppContext, Context, Global, HeadlessAppContext,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, PlatformTextSystem, Render,
+    SharedString, TestAppContext, TestDispatcher, VisualTestContext, Window, accesskit, div, point,
+    px, size,
 };
 use orthant_core::screens::UiEvent;
 use serde::Deserialize;
@@ -111,6 +112,19 @@ impl TestWindow {
             let keystroke = Keystroke::parse_with_os(key, os).unwrap();
             self.cx.simulate_event(KeyUpEvent { keystroke });
         }
+    }
+
+    pub fn hold(&mut self, key: &str) {
+        let os = self.cx.read(|cx| cx.platform_info().os);
+        let keystroke = Keystroke::parse_with_os(key, os).unwrap();
+        for is_held in [false, true, true] {
+            self.cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held,
+                prefer_character_input: false,
+            });
+        }
+        self.cx.simulate_event(KeyUpEvent { keystroke });
     }
 
     /// GPUI sends an empty key-down at each end and types spaces as " ", not "space".

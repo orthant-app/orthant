@@ -42,6 +42,8 @@ pub(crate) struct Menu {
     visible_button: Bounds<Pixels>,
 }
 
+const PADDING: f32 = 4.;
+
 impl Menu {
     pub fn new(
         kind: MenuKind,
@@ -66,8 +68,13 @@ impl Menu {
         }
     }
 
-    pub fn row_height(scale: f32) -> f32 {
+    fn row_height(scale: f32) -> f32 {
         line_height(12.5, 1.43, scale).max(24.)
+    }
+
+    pub(super) fn choices_height(count: usize, scale: f32, window: &Window) -> Pixels {
+        let snap = |points| window.pixel_snap(px(points));
+        count as f32 * snap(Self::row_height(scale)) + 2. * (snap(PADDING) + snap(1.))
     }
 
     pub fn scrollable(mut self, cx: &mut Context<Self>) -> Self {
@@ -164,7 +171,7 @@ impl Render for Menu {
             .rounded(px(8.))
             .border_1()
             .border_color(color(t.keycap_border))
-            .p(px(4.))
+            .p(px(PADDING))
             .shadow(vec![
                 BoxShadow::new(px(0.), px(3.), color(0x40000000)).blur_radius(px(6.)),
             ])

@@ -129,6 +129,48 @@ fn the_explainer_and_its_button_are_localized() {
 }
 
 #[test]
+fn permission_reads_each_sentence_in_order() {
+    let (mut w, _) = open(permission(En, 26, false), 1., (560., 588.));
+    assert_eq!(
+        w.tree().texts(),
+        [
+            "Orthant needs Accessibility permission",
+            "Orthant moves your windows using macOS Accessibility. Enable “Orthant” under Privacy & Security ▸ Accessibility and Orthant will pick it up straight away.",
+            "Open Accessibility Settings",
+            "Waiting for permission…",
+        ]
+    );
+}
+
+#[test]
+fn the_other_macos_pane_is_absent() {
+    for (lang, older, newer) in [
+        (En, "▸ Accessibility", "Device Control"),
+        (ZhHans, "▸ 辅助功能", "设备控制和数据访问"),
+        (ZhHant, "▸ 輔助使用", "裝置控制和資料取用"),
+        (ZhHantHk, "▸ 輔助使用", "裝置控制和資料取用權限"),
+    ] {
+        for (version, absent) in [(26, newer), (27, older)] {
+            let (mut w, _) = open(permission(lang, version, false), 1., (560., 588.));
+            let words = w.tree().texts();
+            assert!(
+                words.iter().all(|s| !s.contains(absent)),
+                "{lang:?} macOS {version}: {words:?}"
+            );
+            let other_region = match lang {
+                ZhHant => "私隱與保安",
+                ZhHantHk => "隱私權與安全性",
+                _ => continue,
+            };
+            assert!(
+                words.iter().all(|s| !s.contains(other_region)),
+                "{lang:?} macOS {version}: {words:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn return_presses_the_coloured_button() {
     let (mut w, events) = open(permission(En, 27, false), 1., (560., 588.));
     w.press("ctrl-enter space");
@@ -178,15 +220,33 @@ fn return_presses_the_coloured_button() {
 }
 
 #[test]
+fn held_return_presses_the_default_button_once() {
+    for (view, expected) in [
+        (permission(En, 27, false), UiEvent::OpenAccessibility),
+        (super::ready_tests::ready(Mac, En), UiEvent::Done),
+    ] {
+        let (mut w, events) = open(view, 1., (560., 588.));
+        w.hold("enter");
+        assert_eq!(*events.borrow(), [expected]);
+    }
+}
+
+#[test]
 fn all_of_it_fits_everywhere() {
     for platform in [Mac, Windows] {
         for granted in [false, true] {
-            fit::every_case(|lang, scale, size| {
-                let (mut w, _) = open_on(permission(lang, 27, granted), platform, scale, size);
+            fit::every_case(|lang, scale, size, display| {
+                let mut w = open_at(
+                    permission(lang, 27, granted),
+                    platform,
+                    scale,
+                    size,
+                    display,
+                );
                 let issues = fit::problems(&mut w);
                 assert!(
                     issues.is_empty(),
-                    "{platform:?} {lang:?} {scale} {size:?}: {issues:#?}"
+                    "{platform:?} {lang:?} text={scale} display={display} {size:?}: {issues:#?}"
                 );
             });
         }

@@ -1,13 +1,20 @@
 use super::{
     Press, control,
-    text::text,
+    text::{line_height, text},
     theme::{PlatformTokens, Theme, color},
 };
 use gpui::{
-    App, BoxShadow, FontWeight, IntoElement, PathBuilder, RenderOnce, Role, Window, canvas, div,
-    fill, outline, point, prelude::*, px,
+    App, BoxShadow, FontWeight, IntoElement, PathBuilder, Pixels, RenderOnce, Role, Window, canvas,
+    div, fill, outline, point, prelude::*, px,
 };
 use orthant_core::screens::CheckView;
+
+const PUSH_INSET_Y: f32 = 5.;
+
+pub(super) fn push_button_height(window: &Window, scale: f32) -> Pixels {
+    let snap = |points| window.pixel_snap(px(points));
+    snap(line_height(12.5, 1.43, scale)) + 2. * (snap(PUSH_INSET_Y) + snap(1.))
+}
 
 pub(crate) fn push_button(id: &'static str, label: &str, press: Press) -> impl IntoElement {
     control(id, Role::Button, label.to_owned(), press)
@@ -57,7 +64,7 @@ impl RenderOnce for Face {
         match self {
             Self::Push(label) => div()
                 .px(px(11.))
-                .py(px(5.))
+                .py(px(PUSH_INSET_Y))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(color(t.keycap_border))

@@ -2,7 +2,7 @@
 use super::testing::TestWindow;
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, Global, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, ScrollHandle, SharedString, TextLayout, Window, px,
+    IntoElement, LayoutId, Pixels, Role, ScrollHandle, SharedString, TextLayout, Window, px,
 };
 use orthant_core::languages::Lang;
 
@@ -31,6 +31,14 @@ struct Item {
     first_child: usize,
     cut: bool,
     overlay: bool,
+    single_line_label: bool,
+    wrap: Option<Wrap>,
+}
+
+struct Wrap {
+    natural: Pixels,
+    available: Pixels,
+    left: Pixels,
 }
 
 /// Wrap the finished keycap or chip, including its fixed dimensions.
@@ -40,6 +48,7 @@ pub(crate) fn fixed_box(name: impl Into<SharedString>, child: impl IntoElement) 
         child: child.into_any_element(),
         kind: Kind::Fixed,
         layout: None,
+        single_line_label: false,
     }
     .into_any_element()
 }
@@ -50,16 +59,18 @@ pub(super) fn overlay(child: impl IntoElement) -> AnyElement {
         child: child.into_any_element(),
         kind: Kind::Overlay,
         layout: None,
+        single_line_label: false,
     }
     .into_any_element()
 }
 
-pub(super) fn control(name: SharedString, child: impl IntoElement) -> AnyElement {
+pub(super) fn control(name: SharedString, role: Role, child: impl IntoElement) -> AnyElement {
     Measured {
         name,
         child: child.into_any_element(),
         kind: Kind::Control,
         layout: None,
+        single_line_label: matches!(role, Role::Button | Role::Link | Role::Tab),
     }
     .into_any_element()
 }
@@ -68,6 +79,7 @@ pub(super) fn text(
     name: SharedString,
     layout: TextLayout,
     centered: bool,
+    single_line_label: bool,
     child: impl IntoElement,
 ) -> AnyElement {
     Measured {
@@ -75,6 +87,7 @@ pub(super) fn text(
         child: child.into_any_element(),
         kind: Kind::Text,
         layout: Some((layout, centered)),
+        single_line_label,
     }
     .into_any_element()
 }
@@ -86,6 +99,7 @@ struct Measured {
     child: AnyElement,
     kind: Kind,
     layout: Option<(TextLayout, bool)>,
+    single_line_label: bool,
 }
 
 impl Element for Measured {
@@ -121,13 +135,13 @@ impl Element for Measured {
         let start = cx.try_global::<Frame>().map(|f| f.items.len());
         self.child.prepaint(w, cx);
         let Some(first_child) = start else { return };
-        let (bounds, cut, lines) = if let Some((layout, centered)) = &self.layout {
+        let (bounds, cut, lines, wrap) = if let Some((layout, centered)) = &self.layout {
             if self.name.is_empty() {
                 return;
             }
             text_bounds(&self.name, layout, *centered, allocated)
         } else {
-            (allocated, false, Vec::new())
+            (allocated, false, Vec::new(), None)
         };
         let items = &mut cx.global_mut::<Frame>().items;
         let overlay = self.kind == Kind::Overlay;
@@ -146,6 +160,8 @@ impl Element for Measured {
             kind: self.kind,
             first_child,
             cut,
+            single_line_label: self.single_line_label,
+            wrap,
         });
     }
 
@@ -168,13 +184,22 @@ fn text_bounds(
     layout: &TextLayout,
     centered: bool,
     allocated: Bounds<Pixels>,
-) -> (Bounds<Pixels>, bool, Vec<Bounds<Pixels>>) {
+) -> (Bounds<Pixels>, bool, Vec<Bounds<Pixels>>, Option<Wrap>) {
     let mut bounds = layout.bounds();
     let mut width = px(0.);
     let mut height = px(0.);
     let mut lines = Vec::new();
     let line_height = layout.line_height();
-    for line in layout.line_layouts() {
+    let line_layouts = layout.line_layouts();
+    let wrap = match &line_layouts[..] {
+        [line] if !line.wrap_boundaries().is_empty() => Some(Wrap {
+            natural: line.unwrapped_layout.width,
+            available: line.width(),
+            left: allocated.left(),
+        }),
+        _ => None,
+    };
+    for line in line_layouts {
         width = width.max(line.width());
         for span in super::text::visual_widths(&line) {
             let mut origin = bounds.origin;
@@ -195,7 +220,7 @@ fn text_bounds(
     }
     bounds.size.width = width;
     bounds.size.height = height;
-    (bounds, cut, lines)
+    (bounds, cut, lines, wrap)
 }
 
 pub(super) fn begin_scroll(cx: &mut App) {
@@ -237,7 +262,10 @@ pub(crate) fn problems(window: &mut TestWindow) -> Vec<String> {
         cx.set_global(Frame::default());
         w.refresh();
     });
-    let frame = window.update(|_, cx| cx.remove_global::<Frame>());
+    let (frame, half_pixel) = window.update(|w, cx| {
+        // An authored width can lose half a device pixel in GPUI's layout.
+        (cx.remove_global::<Frame>(), px(0.5 / w.scale_factor()))
+    });
     let mut issues = Vec::new();
     if !frame.items.iter().any(|item| item.kind == Kind::Text) {
         issues.push("no text collected".into());
@@ -265,12 +293,25 @@ pub(crate) fn problems(window: &mut TestWindow) -> Vec<String> {
                 item.name, item.clip
             ));
         }
+        if item.single_line_label
+            && let Some(wrap) = &item.wrap
+            && wrap.natural <= wrap.available + half_pixel
+        {
+            issues.push(format!("unnecessary wrap in {:?}", item.name));
+        }
         for (j, other) in frame.items[..i].iter().enumerate() {
             if item.overlay != other.overlay {
                 continue;
             }
             if j >= item.first_child && !(item.kind == Kind::Control && other.kind == Kind::Control)
             {
+                if item.single_line_label
+                    && item.name == other.name
+                    && let Some(wrap) = &other.wrap
+                    && wrap.natural <= (b.right() - wrap.left).max(wrap.available) + half_pixel
+                {
+                    issues.push(format!("unnecessary wrap in {:?}", other.name));
+                }
                 // Scrolled text may extend beyond the menu. Its clip and
                 // scroll range are checked above. The viewport must fit.
                 let inner = if item.kind == Kind::Overlay {
@@ -328,12 +369,25 @@ fn occupied(item: &Item) -> &[Bounds<Pixels>] {
     }
 }
 
-pub(crate) fn every_case(check: impl Fn(Lang, f32, (f32, f32))) {
+pub(crate) fn every_case(check: impl Fn(Lang, f32, (f32, f32), f32)) {
+    let text_sizes = [1., 1.5, 2.25];
+    let heights = [588., 300.];
     for lang in Lang::ALL {
-        for scale in [1., 1.5, 2.25] {
-            for height in [588., 300.] {
-                check(lang, scale, (560., height));
+        for text_size in text_sizes {
+            for height in heights {
+                check(lang, text_size, (560., height), 2.);
             }
+        }
+    }
+    for (i, display) in [1.25, 1.5, 1.75, 2.25, 2.5, 1.].into_iter().enumerate() {
+        for (j, lang) in Lang::ALL.into_iter().enumerate() {
+            let pair = i + j;
+            check(
+                lang,
+                text_sizes[pair % text_sizes.len()],
+                (560., heights[pair % heights.len()]),
+                display,
+            );
         }
     }
 }
@@ -482,9 +536,9 @@ mod tests {
         );
     }
 
-    fn inspect(draw: fn() -> gpui::Div) -> Vec<String> {
-        struct Sample(fn() -> gpui::Div);
-        impl Render for Sample {
+    fn inspect(draw: impl Fn() -> gpui::Div + 'static) -> Vec<String> {
+        struct Sample<F>(F);
+        impl<F: Fn() -> gpui::Div + 'static> Render for Sample<F> {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 (self.0)().size_full()
             }
@@ -634,17 +688,120 @@ mod tests {
         assert!(clean.is_empty(), "{clean:?}");
     }
 
+    struct WrappedText {
+        centered: bool,
+        overlap: bool,
+    }
+
+    impl Render for WrappedText {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let first = "A rather long first line ";
+            let width = text(first, 13.).metrics(None, w, cx).last_width.ceil() + px(2.);
+            let paragraph = text(format!("{first}Short"), 13.);
+            let left = match (self.centered, self.overlap) {
+                (false, true) => px(4.),
+                (true, true) => width / 2. - px(1.),
+                (_, false) => width - px(10.),
+            };
+            page()
+                .child(div().w(width).child(if self.centered {
+                    paragraph.centered()
+                } else {
+                    paragraph
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .top(px(19.))
+                        .child(text("X", 13.)),
+                )
+        }
+    }
+
+    #[test]
+    fn overlap_on_the_second_line_is_reported() {
+        for centered in [false, true] {
+            let mut w = TestWindow::open((240., 140.), move |_, _| WrappedText {
+                centered,
+                overlap: true,
+            });
+            expect_issue(problems(&mut w), &["overlap", "Short", "X"]);
+        }
+    }
+
+    #[test]
+    fn the_space_beside_a_short_last_line_is_free() {
+        for centered in [false, true] {
+            let mut w = TestWindow::open((240., 140.), move |_, _| WrappedText {
+                centered,
+                overlap: false,
+            });
+            let issues = problems(&mut w);
+            assert!(issues.is_empty(), "{issues:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_could_fit_on_one_line_is_reported() {
+        for role in [Role::Button, Role::Link, Role::Tab] {
+            let issues = inspect(move || {
+                div().child(
+                    control("save", role, "Save changes", Rc::new(|_, _| {})).child(
+                        div()
+                            .w(px(150.))
+                            .child(div().w(px(48.)).child(text("Save changes", 13.))),
+                    ),
+                )
+            });
+            expect_issue(issues, &["wrap", "Save changes"]);
+        }
+    }
+
+    #[test]
+    fn a_label_that_needs_two_lines_may_wrap() {
+        let issues = inspect(|| {
+            div().child(div().absolute().child(
+                button("Save changes").child(div().w(px(48.)).child(text("Save changes", 13.))),
+            ))
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
     #[test]
     fn checks_every_language_scale_and_window() {
         let cases = RefCell::new(Vec::new());
-        every_case(|lang, scale, size| cases.borrow_mut().push((lang, scale, size)));
+        every_case(|lang, scale, size, display| {
+            cases.borrow_mut().push((lang, scale, size, display))
+        });
         let cases = cases.into_inner();
-        assert_eq!(cases.len(), 24);
+        assert_eq!(cases.len(), 48);
         for lang in Lang::ALL {
             for scale in [1., 1.5, 2.25] {
                 for height in [588., 300.] {
-                    assert!(cases.contains(&(lang, scale, (560., height))));
+                    assert!(cases.contains(&(lang, scale, (560., height), 2.)));
                 }
+            }
+        }
+        for display in [1., 1.25, 1.5, 1.75, 2.25, 2.5] {
+            let at_scale: Vec<_> = cases.iter().filter(|case| case.3 == display).collect();
+            for lang in Lang::ALL {
+                assert!(
+                    at_scale.iter().any(|case| case.0 == lang),
+                    "{display}: missing {lang:?}"
+                );
+            }
+            for size in [1., 1.5, 2.25] {
+                assert!(
+                    at_scale.iter().any(|case| case.1 == size),
+                    "{display}: missing text size {size}"
+                );
+            }
+            for height in [588., 300.] {
+                assert!(
+                    at_scale.iter().any(|case| case.2.1 == height),
+                    "{display}: missing height {height}"
+                );
             }
         }
     }

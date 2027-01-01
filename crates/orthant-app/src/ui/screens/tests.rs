@@ -220,11 +220,51 @@ fn general_gives_way_when_text_does_not_fit() {
 }
 
 #[test]
+fn general_keeps_the_preview_beside_controls_that_fit_at_fractional_scale() {
+    let mut v = general(Mac, En);
+    fields(&mut v).gap_size.unit = None;
+    let (mut w, _) = open_on(v, Mac, 1., (494.4, 588.));
+    w.scale_factor(1.25);
+    near([w.bounds("columns")[1]], [w.bounds("preview")[1]]);
+}
+
+#[test]
+fn the_open_language_control_fits_at_every_scale() {
+    fit::every_case(|lang, scale, size, display| {
+        for platform in [Mac, Windows] {
+            let mut w = open_at(general(platform, lang), platform, scale, size, display);
+            let name = Strings {
+                lang,
+                app: "Orthant",
+            }
+            .general_group_language();
+            w.reader_actions(
+                &name,
+                &[
+                    (gpui::AccessibleAction::ScrollIntoView, None),
+                    (gpui::AccessibleAction::Expand, None),
+                ],
+            );
+            w.wait(std::time::Duration::from_millis(80));
+            assert_eq!(
+                w.tree().all("MenuListOption").len(),
+                orthant_core::languages::OPTIONS.len() + 1
+            );
+            let issues = fit::problems(&mut w);
+            assert!(
+                issues.is_empty(),
+                "{platform:?} {lang:?} text={scale} display={display} {size:?}: {issues:?}"
+            );
+        }
+    });
+}
+
+#[test]
 fn both_tabs_fit_everywhere() {
     use orthant_core::commands::{CommandRef, ShortcutCommand};
     static REFUSED: std::sync::LazyLock<std::collections::BTreeSet<CommandRef>> =
         std::sync::LazyLock::new(|| [CommandRef::BuiltIn(ShortcutCommand::ShowGrid)].into());
-    fit::every_case(|lang, scale, size| {
+    fit::every_case(|lang, scale, size, display| {
         for platform in [Mac, Windows] {
             for (granted, login, refused) in [
                 (true, Enabled, false),
@@ -243,7 +283,7 @@ fn both_tabs_fit_everywhere() {
                     }
                     f.settings = &GAPS;
                 });
-                let (mut w, _) = open(v, scale, size);
+                let mut w = open_at(v, platform, scale, size, display);
                 if refused {
                     let system = if platform == Mac { "macOS" } else { "Windows" };
                     let warning = Strings {
@@ -252,25 +292,33 @@ fn both_tabs_fit_everywhere() {
                     }
                     .general_summon_unavailable(system);
                     assert!(w.tree().texts().contains(&warning));
-                    assert_eq!(w.bounds("chord-warning")[2], 15.);
+                    let width = w.update(|w, _| f32::from(w.pixel_snap(px(15.))));
+                    near([w.bounds("chord-warning")[2]], [width]);
+                    if display == 2. {
+                        assert_eq!(w.bounds("chord-warning")[2], 15.);
+                    }
                 }
                 let issues = fit::problems(&mut w);
                 assert!(
                     issues.is_empty(),
-                    "{platform:?} {lang:?} {scale} {size:?} {granted} {login:?} {refused}: {issues:?}"
+                    "{platform:?} {lang:?} text={scale} display={display} {size:?} {granted} {login:?} {refused}: {issues:?}"
                 );
             }
         }
-        let (mut w, _) = open(
-            view(PlatformKind::current(), lang, Tab::About, |_| {}),
-            scale,
-            size,
-        );
-        let issues = fit::problems(&mut w);
-        assert!(
-            issues.is_empty(),
-            "About {lang:?} {scale} {size:?}: {issues:?}"
-        );
+        for platform in [Mac, Windows] {
+            let mut w = open_at(
+                view(platform, lang, Tab::About, |_| {}),
+                platform,
+                scale,
+                size,
+                display,
+            );
+            let issues = fit::problems(&mut w);
+            assert!(
+                issues.is_empty(),
+                "About {platform:?} {lang:?} text={scale} display={display} {size:?}: {issues:?}"
+            );
+        }
     });
 }
 
@@ -888,6 +936,68 @@ fn pictures() {
             }
         }
     }
+    for (name, lang, tab, dark, scale, platform) in [
+        ("en-notice-general-light", En, Tab::General, false, 2., Mac),
+        ("en-notice-about-dark", En, Tab::About, true, 2., Mac),
+        (
+            "zh-Hans-notice-general-light",
+            ZhHans,
+            Tab::General,
+            false,
+            2.,
+            Mac,
+        ),
+        (
+            "zh-Hans-notice-general-light-150",
+            ZhHans,
+            Tab::General,
+            false,
+            1.5,
+            Windows,
+        ),
+    ] {
+        use orthant_core::recovery::{NoticeStep::AskUseSaved, StoreProblem::ImportFailed};
+        let v = super::notice_tests::view_with_notice(
+            platform,
+            lang,
+            tab,
+            ImportFailed,
+            AskUseSaved,
+            true,
+        );
+        let Screen::Settings(settings) = &v.screen else {
+            unreachable!()
+        };
+        let notice = settings.notice.as_ref().unwrap();
+        assert!(notice.buttons.len() > 1, "{name}");
+        let (mut w, _) = open_on(v.clone(), platform, 1., SIZE);
+        w.scale_factor(scale);
+        assert!(
+            w.update(|_, cx| {
+                cx.global::<Probe>().labels[notice.text.as_str()]
+                    .1
+                    .line_layouts()
+                    .iter()
+                    .any(|line| !line.wrap_boundaries().is_empty())
+            }),
+            "{name}: notice message should wrap"
+        );
+        let mut palette = tokens(platform == Windows, dark);
+        palette.accent = 0xff007aff;
+        let theme = Theme {
+            platform,
+            tokens: palette,
+            dark,
+            ..Theme::default()
+        };
+        let Some(pic) = picture(SIZE, scale, move |w, cx| {
+            page(w, cx, v, theme, Events::default())
+        }) else {
+            missing_renderer = true;
+            continue;
+        };
+        pic.save(name);
+    }
     assert!(
         !missing_renderer || std::env::var_os("ORTHANT_PICTURES").is_none(),
         "no compatible Metal device for screen pictures"
@@ -914,6 +1024,15 @@ fn disabled_gap_box_is_dimmed_twice() {
             .a
     });
     assert!((alpha - 0.42 * 0.42).abs() < 0.001, "{alpha}");
+}
+
+#[test]
+fn keycap_height_reserves_the_drawn_line_at_fractional_scale() {
+    let (mut w, _) = open_on(general(Mac, En), Mac, 1., SIZE);
+    w.scale_factor(1.75);
+    let height = w.bounds("key-0")[3];
+    // The line snaps to 24 device pixels and its surrounding space to 12.
+    assert!((height - 36. / 1.75).abs() < 0.01, "{height}");
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::{panel, press};
 use crate::ui::{Glyph, Send, glyph, keycap::ReadyKeys, main_button, text::text, theme::Theme};
-use gpui::{App, Div, FontWeight, Window, div, prelude::*, px};
+use gpui::{App, Div, FontWeight, Pixels, Window, div, prelude::*, px};
 use orthant_core::{
     identity::PlatformKind,
     screens::{CardView, ReadyView, UiEvent},
@@ -13,7 +13,9 @@ const CHORD_GAP: f32 = 8.;
 
 pub(super) fn page(view: &ReadyView, send: &Send, window: &Window, cx: &App) -> Div {
     let t = Theme::get(cx).tokens;
-    let width = (f32::from(window.viewport_size().width) - 2. * HORIZONTAL - CARD_GAP) / 2.;
+    let snap = |points| window.pixel_snap(px(points));
+    let width = window
+        .pixel_snap((window.viewport_size().width - 2. * snap(HORIZONTAL) - snap(CARD_GAP)) / 2.);
     div()
         .w_full()
         .min_h_full()
@@ -77,7 +79,7 @@ fn card(
     view: &CardView,
     id: &'static str,
     shapes: &[Glyph],
-    width: f32,
+    width: Pixels,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -85,7 +87,7 @@ fn card(
     div()
         .id(id)
         .debug_selector(move || id.into())
-        .w(px(width))
+        .w(width)
         .min_w(px(0.))
         .flex()
         .flex_col()
@@ -102,11 +104,13 @@ fn card(
                 .gap(px(6.))
                 .children(shapes.iter().copied().map(glyph)),
         )
-        .child(
-            div()
-                .mt(px(12.))
-                .child(chords(view, width - 2. * CARD_INSET, id, window, cx)),
-        )
+        .child(div().mt(px(12.)).child(chords(
+            view,
+            f32::from(width - 2. * window.pixel_snap(px(CARD_INSET))),
+            id,
+            window,
+            cx,
+        )))
         .child(
             div().mt(px(10.)).child(
                 text(view.caption.clone(), 11.5)
@@ -126,29 +130,48 @@ fn chords(view: &CardView, width: f32, id: &str, window: &Window, cx: &App) -> D
         .collect();
     let row = |gap| div().flex().items_center().justify_center().gap(px(gap));
     if Theme::get(cx).platform == PlatformKind::Mac {
-        let natural = keys.iter().map(ReadyKeys::width).sum::<f32>()
-            + keys.len().saturating_sub(1) as f32 * CHORD_GAP;
-        let scale = (width / natural).min(1.);
+        let width_at = |scale| {
+            let gap = window.pixel_snap(px(CHORD_GAP * scale));
+            let total = keys
+                .iter()
+                .map(|keys| keys.width_at(scale, window, cx))
+                .sum::<f32>()
+                + keys.len().saturating_sub(1) as f32 * f32::from(gap);
+            f32::from(window.pixel_snap(px(total)))
+        };
+        let scale = fit_scale(width, width_at);
         return row(CHORD_GAP * scale).children(
             keys.into_iter()
                 .enumerate()
-                .map(|(i, keys)| keys.draw(scale, id, i, cx)),
+                .map(|(i, keys)| keys.draw(scale, id, i, window, cx)),
         );
     }
 
-    let mut lines = div().flex().flex_col().gap(px(6.));
-    let mut line = row(CHORD_GAP);
-    let mut used = 0.;
-    for (i, keys) in keys.into_iter().enumerate() {
-        let span = keys.width().min(width);
-        if used > 0. && used + CHORD_GAP + span > width {
-            lines = lines.child(line);
-            line = row(CHORD_GAP);
-            used = 0.;
-        }
-        used += span + if used > 0. { CHORD_GAP } else { 0. };
-        let scale = (width / keys.width()).min(1.);
-        line = line.child(keys.draw(scale, id, i, cx));
+    row(CHORD_GAP)
+        .flex_wrap()
+        .gap_y(px(6.))
+        .children(keys.into_iter().enumerate().map(|(i, keys)| {
+            let scale = fit_scale(width, |scale| {
+                f32::from(window.pixel_snap(px(keys.width_at(scale, window, cx))))
+            });
+            keys.draw(scale, id, i, window, cx)
+        }))
+}
+
+fn fit_scale(width: f32, width_at: impl Fn(f32) -> f32) -> f32 {
+    let mut high = (width / width_at(1.)).min(1.);
+    if high == 1. || width_at(high) <= width {
+        return high;
     }
-    lines.child(line)
+    // Scaling a sum of lengths can round differently from scaling each length.
+    let mut low = 0.;
+    for _ in 0..12 {
+        let scale = (low + high) / 2.;
+        if width_at(scale) <= width {
+            low = scale;
+        } else {
+            high = scale;
+        }
+    }
+    low
 }

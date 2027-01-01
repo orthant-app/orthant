@@ -200,9 +200,10 @@ fn overlay(menu: Entity<Menu>, count: usize, scale: f32) -> impl IntoElement {
                 });
                 return;
             }
-            let wanted = px(10. + count as f32 * Menu::row_height(scale));
-            let below = viewport.height - button.bottom() - px(4.);
-            let above = button.top() - px(4.);
+            let wanted = Menu::choices_height(count, scale, w);
+            let gap = w.pixel_snap(px(4.));
+            let below = viewport.height - button.bottom() - gap;
+            let above = button.top() - gap;
             let flip = below < wanted && above > below;
             // A reader can open a button scrolled off the page.
             let height = wanted
@@ -214,7 +215,7 @@ fn overlay(menu: Entity<Menu>, count: usize, scale: f32) -> impl IntoElement {
             let y = if flip {
                 above - height
             } else {
-                button.bottom() + px(4.)
+                button.bottom() + gap
             };
             let y = y.clamp(px(0.), viewport.height - height);
             let list = div().w(width).h(height).child(menu);
@@ -600,6 +601,20 @@ mod tests {
         w.wait(Duration::from_millis(80));
         assert!(top(&mut w) >= y);
         assert_eq!(fit::problems(&mut w), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_menu_reserves_the_drawn_height_of_its_rows() {
+        let (mut w, _) = page(Some(En));
+        w.scale_factor(1.25);
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().text_scale = 1.5;
+            w.refresh();
+        });
+        open(&mut w);
+        let [_, _, _, height] = w.bounds("menu");
+        // Four 34-pixel rows, two 5-pixel insets and two 1-pixel borders.
+        assert!((height - 148. / 1.25).abs() < 0.01, "{height}");
     }
 
     #[test]

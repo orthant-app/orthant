@@ -19,8 +19,7 @@ pub(crate) use test_support::view;
 use super::{
     Press, ScrollArea, Send, paint_path,
     preview::rounded_rect,
-    tab_bar,
-    text::line_height,
+    tab_bar, tabs,
     theme::{Theme, color},
 };
 use gpui::{
@@ -123,14 +122,10 @@ impl Render for Screens {
         let inline = settings.notice.as_ref().and_then(|view| {
             let (banner, height) = notice::banner(view, &self.send, window, cx);
             let scale = Theme::get(cx).text_scale;
-            // Tabs and the General footer both take one text line and 38
-            // points of padding and borders outside the scrolling area.
-            let chrome = px(38. + line_height(12.5, 1.43, scale));
-            let fixed = if matches!(settings.pane, Pane::General(_)) {
-                2. * chrome
-            } else {
-                chrome
-            };
+            let mut fixed = tabs::height(window, scale);
+            if matches!(settings.pane, Pane::General(_)) {
+                fixed += general::footer_height(window, scale);
+            }
             if window.viewport_size().height - fixed - height < px(160.) {
                 Some(banner)
             } else {

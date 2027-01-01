@@ -1,19 +1,29 @@
 use super::{
     Send, control,
     icons::{Icon, icon},
-    text::{line_height, text},
+    text::text,
     theme::{PlatformTokens, Theme, color},
     tooltip::{pointer_inside, track_pointer},
 };
 use gpui::{
     AccessibleAction, App, BoxShadow, IntoElement, MouseButton, MouseMoveEvent, PathBuilder,
-    RenderOnce, Role, Task, Window, accesskit, canvas, div, point, prelude::*, px,
+    Pixels, RenderOnce, Role, Task, Window, accesskit, canvas, div, point, prelude::*, px,
 };
 use orthant_core::{
     identity::PlatformKind,
     screens::{Number, StepperView, UiEvent},
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
+
+const CAPTION: f32 = 58.;
+const VALUE: f32 = 34.;
+const ARROWS: f32 = 17.;
+pub(super) const UNIT_GAP: f32 = 6.;
+
+pub(super) fn width(scale: f32, window: &Window) -> Pixels {
+    let snap = |points| window.pixel_snap(px(points));
+    snap(CAPTION * scale) + snap(VALUE * scale) + snap(ARROWS) + 2. * snap(1.)
+}
 
 pub(crate) fn stepper(view: &StepperView, send: Send) -> impl IntoElement {
     Stepper(view.clone(), send)
@@ -122,10 +132,9 @@ impl RenderOnce for Stepper {
             field = field.on_a11y_action(action, handler);
         }
 
-        let height = line_height(12.5, 1.43, scale) + 6.;
         let value = div()
-            .w(px(34. * scale))
-            .h(px(height))
+            .w(px(VALUE * scale))
+            .py(px(3.))
             .flex()
             .items_center()
             .justify_center()
@@ -155,7 +164,7 @@ impl RenderOnce for Stepper {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(17.))
+                    .w(px(ARROWS))
                     .h(px(24.))
                     .child(arrow(true, raise))
                     .child(arrow(false, lower))
@@ -184,12 +193,12 @@ impl RenderOnce for Stepper {
             .flex()
             .items_center()
             .flex_shrink_0()
-            .child(div().w(px(58. * scale)).child(text(view.caption, 12.5)))
+            .child(div().w(px(CAPTION * scale)).child(text(view.caption, 12.5)))
             .child(field.child(box_face))
             .when_some(view.unit, |d, unit| {
                 d.child(
                     div()
-                        .ml(px(6.))
+                        .ml(px(UNIT_GAP))
                         .child(text(unit, 12.).color(t.label_secondary)),
                 )
             })
@@ -774,6 +783,19 @@ mod tests {
             assert_eq!(*events.borrow(), [event]);
             assert_eq!(w.bounds("columns")[1], top);
         }
+    }
+
+    #[test]
+    fn the_value_box_has_padding_around_the_drawn_line() {
+        let (mut w, _) = page(columns());
+        w.scale_factor(1.25);
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().text_scale = 1.5;
+            w.refresh();
+        });
+        let height = w.bounds("columns")[3];
+        // One 34-pixel text line, two 4-pixel insets and two 1-pixel borders.
+        assert!((height - 44. / 1.25).abs() < 0.01, "{height}");
     }
 
     #[test]

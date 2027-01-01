@@ -22,7 +22,7 @@ const OFFERS: [(StoreProblem, &[NoticeAction]); 6] = [
     (ImportFailed, &[ImportAgain, AskKeep]),
 ];
 
-fn view_with_notice(
+pub(super) fn view_with_notice(
     platform: PlatformKind,
     lang: Lang,
     tab: Tab,
@@ -37,6 +37,25 @@ fn view_with_notice(
             failed,
         })
     })
+}
+
+#[test]
+fn the_message_uses_the_notice_inner_width_at_fractional_scale() {
+    let v = view_with_notice(Mac, En, Tab::About, ImportFailed, AskUseSaved, true);
+    let (mut w, _) = open_on(v, Mac, 1., (560., 588.));
+    w.scale_factor(1.25);
+    let [left, _, width, _] = w.bounds("settings-notice");
+    let right = w.update(|_, cx| {
+        let probe = cx.global::<crate::ui::testing::Probe>();
+        let (_, layout) = probe
+            .labels
+            .iter()
+            .find(|(text, _)| text.starts_with("That didn't work."))
+            .unwrap()
+            .1;
+        f32::from(layout.bounds().right())
+    });
+    assert!((right - (left + width - 12.)).abs() < 0.01, "{right}");
 }
 
 #[test]
@@ -69,6 +88,18 @@ fn the_notice_stays_above_the_pane() {
         wheel_at(&mut w, top + 35., -70.);
         assert!(w.bounds("settings-notice")[1] < top, "{tab:?}");
     }
+}
+
+#[test]
+fn the_notice_pins_when_the_drawn_pane_has_160_points() {
+    let v = view_with_notice(Mac, En, Tab::About, ImportFailed, AskUseSaved, true);
+    let (mut w, _) = open_on(v, Mac, 1., (560., 588.));
+    w.scale_factor(1.25);
+    let [_, top, _, height] = w.bounds("settings-notice");
+    let pane = top + height + 12.;
+    w.resize((560., pane + 160.8));
+    wheel_at(&mut w, pane + 30., -60.);
+    assert_eq!(w.bounds("settings-notice")[1], top);
 }
 
 #[test]
@@ -120,6 +151,29 @@ fn the_notice_sends_its_actions() {
 }
 
 #[test]
+fn notice_reads_each_sentence_and_action_in_order() {
+    let (mut w, _) = open(
+        view_with_notice(Mac, En, Tab::About, ImportFailed, AskUseSaved, true),
+        1.,
+        (560., 588.),
+    );
+    assert_eq!(
+        w.tree().texts(),
+        [
+            "General tab",
+            "About tab",
+            "That didn't work. Nothing was changed. Orthant can read your saved settings now. Use them, and lose the changes you made since it opened? If you keep these settings instead, the saved ones are not deleted.",
+            "Use Saved Settings",
+            "Keep These Settings",
+            "Cancel",
+            "Orthant",
+            "Version 1.0.0 (2)",
+            "A grid-based window manager.",
+        ]
+    );
+}
+
+#[test]
 fn notice_step_change_returns_focus_to_the_root() {
     let (mut w, events) = open(
         view_with_notice(Mac, En, Tab::About, ImportFailed, Offer, false),
@@ -152,8 +206,14 @@ fn notice_step_change_returns_focus_to_the_root() {
 fn all_of_it_fits_everywhere() {
     for platform in [Mac, Windows] {
         for tab in TABS {
-            fit::every_case(|lang, scale, size| {
-                let (mut w, _) = open_on(view(platform, lang, tab, |_| {}), platform, scale, size);
+            fit::every_case(|lang, scale, size, display| {
+                let mut w = open_at(
+                    view(platform, lang, tab, |_| {}),
+                    platform,
+                    scale,
+                    size,
+                    display,
+                );
                 for (problem, _) in OFFERS {
                     for step in [Offer, ConfirmKeep, AskUseSaved] {
                         let v = view_with_notice(platform, lang, tab, problem, step, true);
@@ -166,7 +226,7 @@ fn all_of_it_fits_everywhere() {
                         let issues = fit::problems(&mut w);
                         assert!(
                             issues.is_empty(),
-                            "{platform:?} {tab:?} {problem:?} {step:?} {lang:?} {scale} {size:?}: {issues:#?}"
+                            "{platform:?} {tab:?} {problem:?} {step:?} {lang:?} text={scale} display={display} {size:?}: {issues:#?}"
                         );
                     }
                 }

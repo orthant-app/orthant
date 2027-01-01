@@ -123,7 +123,10 @@ impl Text {
         let keycap = keycap_font(theme.platform, self.lang.unwrap_or(theme.lang));
         let (content, runs) = symbol_runs(&self.content, &style, &keycap, window);
         let size = px(self.size * theme.text_scale * self.scale);
-        let line_height = px(line_height(self.size, self.factor, theme.text_scale) * self.scale);
+        let line_height =
+            window.pixel_snap(px(
+                line_height(self.size, self.factor, theme.text_scale) * self.scale
+            ));
         let lines = window
             .text_system()
             .shape_text(content, size, &runs, width, None)
@@ -190,6 +193,12 @@ pub(super) fn visual_widths(
         })
 }
 
+// GPUI rounds measured text widths up to a point, then up to a device pixel.
+pub(super) fn measured_width(width: gpui::Pixels, window: &Window) -> gpui::Pixels {
+    let scale = window.scale_factor();
+    (width.ceil() * scale).ceil() / scale
+}
+
 pub(super) struct TextMetrics {
     pub last_width: gpui::Pixels,
     pub height: gpui::Pixels,
@@ -199,7 +208,11 @@ pub(super) struct TextMetrics {
 impl RenderOnce for Text {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         #[cfg(test)]
-        let (name, centered) = (self.content.clone(), self.centered);
+        let (name, centered, unset_label) = (
+            self.content.clone(),
+            self.centered,
+            self.read == Some(super::keycap::UNSET_LABEL),
+        );
         let read = self.read.map(|id| (id, self.content.clone()));
         let (label, content) = self.label(window, cx);
         #[cfg(test)]
@@ -214,7 +227,7 @@ impl RenderOnce for Text {
             None => label.into_any_element(),
         };
         #[cfg(test)]
-        let label = super::fit::text(name, layout, centered, label);
+        let label = super::fit::text(name, layout, centered, unset_label, label);
         label
     }
 }
@@ -319,6 +332,31 @@ mod tests {
     use super::*;
     use crate::ui::testing::TestWindow;
     use gpui::{Context, Empty, InteractiveElement, Render};
+
+    #[test]
+    fn metrics_match_the_height_of_the_drawn_lines_at_fractional_scale() {
+        struct Sample;
+
+        impl gpui::Render for Sample {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(100.))
+                    .child(text("First line\nSecond line", 12.))
+            }
+        }
+
+        let mut w = super::super::testing::TestWindow::open((100., 100.), |_, cx| {
+            cx.set_global(super::super::testing::Probe::default());
+            Sample
+        });
+        w.scale_factor(1.25);
+        w.update(|w, cx| {
+            let words = "First line\nSecond line";
+            let drawn = &cx.global::<super::super::testing::Probe>().labels[words].1;
+            let measured = text(words, 12.).metrics(Some(px(100.)), w, cx);
+            assert_eq!(measured.height, drawn.bounds().size.height);
+        });
+    }
 
     #[test]
     fn line_heights_are_orthants() {

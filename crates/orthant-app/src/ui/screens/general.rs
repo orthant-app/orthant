@@ -1,11 +1,25 @@
 use super::press;
 use crate::ui::{
     ScrollArea, Send, checkbox, grid_preview, keycaps, language_list, link, push_button, stepper,
-    text::{Text, font, text},
+    text::{Text, measured_width, text},
     theme::{Theme, color},
 };
-use gpui::{App, Div, Entity, FontWeight, IntoElement, TextRun, Window, div, prelude::*, px};
+use gpui::{App, Div, Entity, IntoElement, Pixels, Window, div, prelude::*, px};
 use orthant_core::screens::{AccessibilityView, GeneralView, LoginView, UiEvent};
+
+const PANE_INSET: f32 = 24.;
+const LABEL_COLUMN: f32 = 132.;
+const LABEL_GAP: f32 = 14.;
+const PREVIEW_WIDTH: f32 = 196.;
+const PREVIEW_GAP: f32 = 8.;
+const FOOTER_TOP: f32 = 10.;
+const FOOTER_BOTTOM: f32 = 16.;
+
+pub(super) fn footer_height(window: &Window, scale: f32) -> Pixels {
+    window.pixel_snap(px(FOOTER_TOP))
+        + window.pixel_snap(px(FOOTER_BOTTOM))
+        + crate::ui::buttons::push_button_height(window, scale)
+}
 
 fn column() -> Div {
     div().flex().flex_col().items_start()
@@ -17,23 +31,16 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(view: &GeneralView, window: &Window, theme: &Theme) -> Self {
-        let width = |s: &str, size: f32| {
-            let run = TextRun {
-                len: s.len(),
-                font: font(theme.platform, theme.lang, FontWeight::NORMAL),
-                color: color(theme.tokens.label_primary),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .layout_line(s, px(size * theme.text_scale), &[run], None)
-                    .width,
+    fn new(view: &GeneralView, window: &Window, cx: &App) -> Self {
+        let theme = Theme::get(cx);
+        let snap = |points| window.pixel_snap(px(points));
+        let width = |s: &str, size| {
+            measured_width(
+                text(s.to_owned(), size)
+                    .metrics(None, window, cx)
+                    .last_width,
+                window,
             )
-            .ceil()
         };
         let labels = [
             &view.open_grid_label,
@@ -46,19 +53,18 @@ impl Layout {
             .into_iter()
             .chain(view.accessibility.iter().map(|a| &a.label))
             .map(|s| width(s, 13.))
-            .fold(0., f32::max);
+            .fold(px(0.), Pixels::max);
         // Keep room for the stepper's caption, value, arrows and unit.
-        let step = (58. + 34.) * theme.text_scale
-            + 19.
-            + view
-                .gap_size
-                .unit
-                .as_deref()
-                .map_or(0., |s| 6. + width(s, 12.));
-        let controls = step.max(24. + width(&view.gaps.label, 13.));
-        let available = f32::from(window.viewport_size().width) - 48.;
-        let labels_above = longest > 118. || controls > available - 132.;
-        let preview_below = labels_above || controls > available - 132. - 196. - 8.;
+        let step = crate::ui::stepper::width(theme.text_scale, window)
+            + view.gap_size.unit.as_deref().map_or(px(0.), |s| {
+                snap(crate::ui::stepper::UNIT_GAP) + width(s, 12.)
+            });
+        let controls = step.max(snap(16.) + snap(8.) + width(&view.gaps.label, 13.));
+        let available = window.viewport_size().width - 2. * snap(PANE_INSET);
+        let column = snap(LABEL_COLUMN);
+        let labels_above = longest > column - snap(LABEL_GAP) || controls > available - column;
+        let preview_below =
+            labels_above || controls > available - column - snap(PREVIEW_WIDTH) - snap(PREVIEW_GAP);
         Self {
             labels_above,
             preview_below,
@@ -82,9 +88,9 @@ impl Layout {
                         .flex()
                         .justify_end()
                         .flex_shrink_0()
-                        .w(px(132.))
+                        .w(px(LABEL_COLUMN))
                         .pt(px(2.))
-                        .pr(px(14.))
+                        .pr(px(LABEL_GAP))
                         .child(label),
                 )
                 .child(fields.min_w(px(0.)).flex_1())
@@ -115,11 +121,11 @@ impl Layout {
         if self.preview_below {
             column()
                 .w_full()
-                .gap(px(8.))
+                .gap(px(PREVIEW_GAP))
                 .child(controls.w_full())
                 .child(
                     div()
-                        .when(!self.labels_above, |d| d.pl(px(132.)))
+                        .when(!self.labels_above, |d| d.pl(px(LABEL_COLUMN)))
                         .child(preview),
                 )
         } else {
@@ -127,7 +133,7 @@ impl Layout {
                 .w_full()
                 .flex()
                 .items_start()
-                .gap(px(8.))
+                .gap(px(PREVIEW_GAP))
                 .child(controls.flex_1().min_w(px(0.)))
                 .child(preview)
         }
@@ -204,7 +210,7 @@ pub(super) fn pane(
     cx: &App,
 ) -> impl IntoElement {
     let theme = Theme::get(cx);
-    let layout = Layout::new(view, window, theme);
+    let layout = Layout::new(view, window, cx);
     // At 1x GPUI rounds half a point to zero. Share the extra pixel
     // between consecutive separators so the rows stay aligned.
     let scale = window.scale_factor();
@@ -225,7 +231,7 @@ pub(super) fn pane(
     };
     let fields = column()
         .w_full()
-        .px(px(24.))
+        .px(px(PANE_INSET))
         .pt(px(18.))
         .pb(px(4.))
         .when_some(view.accessibility.as_ref(), |d, a| {
@@ -264,9 +270,9 @@ pub(super) fn pane(
         .flex()
         .justify_end()
         .flex_shrink_0()
-        .px(px(24.))
-        .pt(px(10.))
-        .pb(px(16.))
+        .px(px(PANE_INSET))
+        .pt(px(FOOTER_TOP))
+        .pb(px(FOOTER_BOTTOM))
         .child(push_button(
             "reset",
             &view.reset,

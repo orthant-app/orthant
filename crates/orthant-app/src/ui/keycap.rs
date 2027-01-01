@@ -1,6 +1,6 @@
 use super::{
     icons::{Icon, icon},
-    text::{line_height, text},
+    text::{line_height, measured_width, text},
     theme::{Theme, color},
     tooltip,
 };
@@ -8,6 +8,8 @@ use gpui::{
     AnyElement, App, BoxShadow, IntoElement, RenderOnce, Role, Window, div, prelude::*, px,
 };
 use orthant_core::screens::ChordView;
+
+pub(super) const UNSET_LABEL: &str = "unset-chord";
 
 const SIZE: f32 = 11.5;
 const HEIGHT: f32 = 1.25;
@@ -27,7 +29,6 @@ pub(crate) fn keycaps(chord: &ChordView) -> impl IntoElement {
 pub(super) struct ReadyKeys<'a> {
     chord: &'a ChordView,
     widths: Vec<f32>,
-    width: f32,
 }
 
 impl<'a> ReadyKeys<'a> {
@@ -43,39 +44,36 @@ impl<'a> ReadyKeys<'a> {
                 (f32::from(ink).ceil() + 2. * (PAD + EDGE)).max(MIN_WIDTH)
             })
             .collect();
-        let width = if widths.is_empty() {
-            f32::from(
-                text(chord.name.clone(), 12.)
-                    .metrics(None, w, cx)
+        Self { chord, widths }
+    }
+
+    pub fn width_at(&self, scale: f32, window: &Window, cx: &App) -> f32 {
+        if self.widths.is_empty() {
+            return f32::from(measured_width(
+                text(self.chord.name.clone(), 12.)
+                    .scaled(scale)
+                    .metrics(None, window, cx)
                     .last_width,
-            )
-            .ceil()
-        } else {
-            widths.iter().sum::<f32>()
-                + widths.len() as f32 * BEFORE_KEY
-                + if chord.warning.is_some() {
-                    READY_WARNING + BEFORE_WARNING
-                } else {
-                    0.
-                }
-        };
-        Self {
-            chord,
-            widths,
-            width,
+                window,
+            ));
         }
+        let snap = |points| f32::from(window.pixel_snap(px(points * scale)));
+        self.widths
+            .iter()
+            .map(|&width| snap(width) + snap(BEFORE_KEY))
+            .sum::<f32>()
+            + if self.chord.warning.is_some() {
+                snap(READY_WARNING) + snap(BEFORE_WARNING)
+            } else {
+                0.
+            }
     }
 
-    pub fn width(&self) -> f32 {
-        self.width
-    }
-
-    pub fn draw(self, scale: f32, id: &str, index: usize, cx: &App) -> AnyElement {
+    pub fn draw(self, scale: f32, id: &str, index: usize, window: &Window, cx: &App) -> AnyElement {
         let name = format!("{id}-chord-{index}");
         div()
             .id(gpui::SharedString::from(name.clone()))
             .debug_selector(move || name)
-            .w(px(self.width * scale))
             .flex_shrink_0()
             .child(draw(
                 self.chord.clone(),
@@ -85,6 +83,7 @@ impl<'a> ReadyKeys<'a> {
                     scale,
                     widths: &self.widths,
                 }),
+                window,
                 cx,
             ))
             .into_any_element()
@@ -95,8 +94,8 @@ impl<'a> ReadyKeys<'a> {
 struct Keys(ChordView);
 
 impl RenderOnce for Keys {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        draw(self.0, None, cx)
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        draw(self.0, None, window, cx)
     }
 }
 
@@ -107,13 +106,13 @@ struct Fitted<'a> {
     widths: &'a [f32],
 }
 
-fn draw(chord: ChordView, fitted: Option<Fitted<'_>>, cx: &App) -> AnyElement {
+fn draw(chord: ChordView, fitted: Option<Fitted<'_>>, window: &Window, cx: &App) -> AnyElement {
     let theme = Theme::get(cx);
     let t = theme.tokens;
     let scale = fitted.as_ref().map_or(1., |f| f.scale);
     if chord.keys.is_empty() {
         return text(chord.name, 12.)
-            .read("unset-chord")
+            .read(UNSET_LABEL)
             .color(t.label_tertiary)
             .scaled(scale)
             .into_any_element();
@@ -149,15 +148,15 @@ fn draw(chord: ChordView, fitted: Option<Fitted<'_>>, cx: &App) -> AnyElement {
         let name = format!("{}-keys-{}", f.card, f.index);
         caps = caps.debug_selector(move || name).flex_shrink_0();
     }
+    let height = window.pixel_snap(px(line_height(SIZE, HEIGHT, theme.text_scale) * scale))
+        + window.pixel_snap(px(7. * scale));
     for (i, key) in chord.keys.into_iter().enumerate() {
         let mut cap = div()
             .debug_selector(move || format!("key-{i}"))
             .flex_shrink_0()
             .min_w(px(MIN_WIDTH * scale))
             .px(px(PAD * scale))
-            .h(px(
-                (line_height(SIZE, HEIGHT, theme.text_scale) + 7.) * scale
-            ))
+            .h(height)
             .flex()
             .items_center()
             .justify_center()

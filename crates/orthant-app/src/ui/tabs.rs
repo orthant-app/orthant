@@ -1,12 +1,25 @@
 use super::{
     Send, control,
     icons::{Icon, icon},
-    text::text,
+    text::{line_height, text},
     theme::{Theme, color},
 };
-use gpui::{App, FontWeight, IntoElement, RenderOnce, Role, Window, div, prelude::*, px};
+use gpui::{App, FontWeight, IntoElement, Pixels, RenderOnce, Role, Window, div, prelude::*, px};
 use orthant_core::screens::{Tab, TabView, UiEvent};
 use std::rc::Rc;
+
+const TOP: f32 = 14.;
+const BOTTOM: f32 = 6.;
+const BAR_INSET: f32 = 2.;
+const TAB_INSET_Y: f32 = 5.;
+
+pub(super) fn height(window: &Window, scale: f32) -> Pixels {
+    let snap = |points| window.pixel_snap(px(points));
+    snap(TOP)
+        + snap(BOTTOM)
+        + 2. * (snap(BAR_INSET) + snap(TAB_INSET_Y) + 2. * snap(1.))
+        + snap(line_height(12.5, 1.43, scale)).max(snap(13.))
+}
 
 pub(crate) fn tab_bar(tabs: &[TabView], send: Send) -> impl IntoElement {
     Tabs(tabs.to_vec(), send)
@@ -23,7 +36,7 @@ impl RenderOnce for Tabs {
             .debug_selector(|| "tabs".into())
             .role(Role::TabList)
             .flex()
-            .p(px(2.))
+            .p(px(BAR_INSET))
             .rounded(px(8.))
             .bg(color(t.row_highlight))
             .border_1()
@@ -63,7 +76,7 @@ impl RenderOnce for Tabs {
                     .mx(px(1.))
                     .gap(px(6.))
                     .px(px(14.))
-                    .py(px(5.))
+                    .py(px(TAB_INSET_Y))
                     .border_1()
                     .border_color(color(if selected { t.separator } else { 0 }))
                     .rounded(px(6.))
@@ -89,8 +102,8 @@ impl RenderOnce for Tabs {
             .w_full()
             .flex()
             .justify_center()
-            .pt(px(14.))
-            .pb(px(6.))
+            .pt(px(TOP))
+            .pb(px(BOTTOM))
             .flex_shrink_0()
             .child(bar)
     }

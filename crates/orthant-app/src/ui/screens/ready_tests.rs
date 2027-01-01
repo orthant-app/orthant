@@ -217,6 +217,26 @@ fn ready_uses_the_words_and_key_names_of_each_platform() {
 }
 
 #[test]
+fn ready_reads_each_sentence_and_chord_in_order() {
+    let refused = [CommandRef::BuiltIn(ShowGrid)].into();
+    let (mut w, _) = open_on(ready_with(Mac, En, None, &refused), Mac, 1., SIZE);
+    assert_eq!(
+        w.tree().texts(),
+        [
+            "Orthant is ready",
+            "Two ways to put a window where you want it.",
+            "macOS or another app already uses this combination, so it never reaches Orthant.\nPick a different one below.",
+            "⌃⌥O",
+            "Opens the grid. Drag across it to pick any block: thirds, two-thirds, anything. Or use the arrow keys, ⇧ to extend, ↩ to place.",
+            "⌃⌥←",
+            "⌃⌥→",
+            "Snaps straight to a half, a quarter, or full screen. No aiming, and you can add shapes of your own, like the third one.",
+            "Done",
+        ]
+    );
+}
+
+#[test]
 fn ready_chinese_includes_the_captions_unset_names_and_warning() {
     for platform in [Mac, Windows] {
         let cleared = bind(platform, &[(ShowGrid, None), (LeftHalf, None)]);
@@ -484,6 +504,45 @@ fn ready_button_uses_the_platform_foreground() {
 }
 
 #[test]
+fn long_chords_stay_inside_the_card_at_fractional_scales() {
+    for platform in [Mac, Windows] {
+        let bindings = bind(
+            platform,
+            &[
+                (ShowGrid, KeyChord::us(0x0007_002a, ALL_MODS)),
+                (LeftHalf, KeyChord::us(0x0007_002b, ALL_MODS)),
+                (RightHalf, KeyChord::us(0x0007_0028, ALL_MODS)),
+            ],
+        );
+        let v = ready_with(platform, En, Some(&bindings), &NO_REFUSALS);
+        let (mut w, _) = open_on(v, platform, 2.25, SIZE);
+        for display in [1.25, 1.5, 1.75, 2.25, 2.5] {
+            w.scale_factor(display);
+            let inset = w.update(|w, _| f32::from(w.pixel_snap(gpui::px(17.))));
+            for (card, chords) in [
+                ("ready-grid", &["ready-grid-chord-0"][..]),
+                (
+                    "ready-direct",
+                    &["ready-direct-chord-0", "ready-direct-chord-1"][..],
+                ),
+            ] {
+                let outer = w.bounds(card);
+                for chord in chords {
+                    let inner = w.bounds(chord);
+                    assert!(
+                        inner[0] >= outer[0] + inset - 0.01
+                            && right(inner) <= right(outer) - inset + 0.01,
+                        "{platform:?} {display} {chord}: {inner:?} inside {outer:?} with inset {inset}"
+                    );
+                }
+            }
+            let issues = fit::problems(&mut w);
+            assert!(issues.is_empty(), "{platform:?} {display}: {issues:?}");
+        }
+    }
+}
+
+#[test]
 fn all_of_it_fits_everywhere() {
     for platform in [Mac, Windows] {
         for mode in 0..3 {
@@ -501,18 +560,18 @@ fn all_of_it_fits_everywhere() {
                     (RightHalf, None),
                 ],
             );
-            fit::every_case(|lang, scale, size| {
+            fit::every_case(|lang, scale, size, display| {
                 let v = ready_with(
                     platform,
                     lang,
                     (mode == 2).then_some(bindings.as_slice()),
                     if mode > 0 { &refused } else { &NO_REFUSALS },
                 );
-                let (mut w, _) = open_on(v, platform, scale, size);
+                let mut w = open_at(v, platform, scale, size, display);
                 let issues = fit::problems(&mut w);
                 assert!(
                     issues.is_empty(),
-                    "{platform:?} {lang:?} {scale} {size:?} mode={mode}: {issues:#?}"
+                    "{platform:?} {lang:?} text={scale} display={display} {size:?} mode={mode}: {issues:#?}"
                 );
             });
         }

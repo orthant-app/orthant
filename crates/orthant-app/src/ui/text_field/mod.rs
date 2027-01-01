@@ -486,7 +486,9 @@ impl Render for TextField {
         self.update_caret(window, cx);
         let theme = *Theme::get(cx);
         let t = theme.tokens;
-        let line = px(line_height(12.5, 1.43, theme.text_scale));
+        let line = window.pixel_snap(px(line_height(12.5, 1.43, theme.text_scale)));
+        let inset = px(6.);
+        let height = line + 2. * (window.pixel_snap(inset) + window.pixel_snap(px(1.)));
         let stroke = |width, ink| BoxShadow::new(px(0.), px(0.), ink).spread_radius(px(width));
         let ring = match t.focus_ring {
             FocusRingStyle::Halo => vec![stroke(3., color(t.accent).opacity(0.5))],
@@ -506,10 +508,10 @@ impl Render for TextField {
             .border_color(color(t.keycap_border))
             .rounded(px(6.))
             .w(px(242.))
-            .h(line + px(14.))
+            .h(height)
             .flex_shrink_0()
             .px(px(7.))
-            .py(px(6.))
+            .py(inset)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
@@ -612,6 +614,15 @@ mod tests {
         view.press("left right backspace");
         assert_eq!(view.tree().find("TextInput", "Name").value, "ab");
         assert_eq!(events.borrow().as_slice(), [FieldEvent::Changed; 4]);
+    }
+
+    #[test]
+    fn the_edit_box_fits_its_drawn_line_and_insets() {
+        let (mut w, _) = open("Text");
+        w.scale_factor(1.25);
+        let height = w.bounds("field")[3];
+        // One 22-pixel line, two 7-pixel insets and two 1-pixel borders.
+        assert!((height - 38. / 1.25).abs() < 0.01, "{height}");
     }
 
     #[test]

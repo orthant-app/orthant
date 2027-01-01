@@ -97,20 +97,20 @@ pub(super) fn page(
 }
 
 pub(super) fn open(view: WindowView, scale: f32, size: (f32, f32)) -> (TestWindow, Events) {
+    open_with_theme(
+        view,
+        size,
+        Theme {
+            text_scale: scale,
+            ..Theme::default()
+        },
+    )
+}
+
+fn open_with_theme(view: WindowView, size: (f32, f32), theme: Theme) -> (TestWindow, Events) {
     let events = Events::default();
     let out = events.clone();
-    let w = TestWindow::open(size, move |w, cx| {
-        page(
-            w,
-            cx,
-            view,
-            Theme {
-                text_scale: scale,
-                ..Theme::default()
-            },
-            out,
-        )
-    });
+    let w = TestWindow::open(size, move |w, cx| page(w, cx, view, theme, out));
     (w, events)
 }
 
@@ -163,14 +163,30 @@ pub(super) fn open_on(
     scale: f32,
     size: (f32, f32),
 ) -> (TestWindow, Events) {
-    let (mut w, events) = open(view, scale, size);
-    w.update(|w, cx| {
-        let theme = cx.global_mut::<Theme>();
-        theme.platform = platform;
-        theme.tokens = crate::ui::theme::tokens(platform == PlatformKind::Windows, false);
-        w.refresh();
-    });
-    (w, events)
+    open_with_theme(
+        view,
+        size,
+        Theme {
+            platform,
+            tokens: crate::ui::theme::tokens(platform == PlatformKind::Windows, false),
+            text_scale: scale,
+            ..Theme::default()
+        },
+    )
+}
+
+pub(super) fn open_at(
+    view: WindowView,
+    platform: PlatformKind,
+    scale: f32,
+    size: (f32, f32),
+    display: f32,
+) -> TestWindow {
+    let (mut w, _) = open_on(view, platform, scale, size);
+    if display != 2. {
+        w.scale_factor(display);
+    }
+    w
 }
 
 pub(super) fn wheel_at(w: &mut TestWindow, y: f32, dy: f32) {

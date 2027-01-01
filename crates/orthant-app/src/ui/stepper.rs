@@ -6,8 +6,8 @@ use super::{
     tooltip::{pointer_inside, track_pointer},
 };
 use gpui::{
-    AccessibleAction, App, BoxShadow, IntoElement, MouseButton, MouseMoveEvent, RenderOnce, Role,
-    Task, Window, accesskit, canvas, div, prelude::*, px,
+    AccessibleAction, App, BoxShadow, IntoElement, MouseButton, MouseMoveEvent, PathBuilder,
+    RenderOnce, Role, Task, Window, accesskit, canvas, div, point, prelude::*, px,
 };
 use orthant_core::{
     identity::PlatformKind,
@@ -139,7 +139,9 @@ impl RenderOnce for Stepper {
             send: send.clone(),
         };
         let box_face = div()
+            .when(!view.enabled, |d| d.opacity(0.42))
             .cursor_default()
+            .items_center()
             .flex()
             .rounded(px(6.))
             .border_1()
@@ -154,24 +156,34 @@ impl RenderOnce for Stepper {
                     .flex()
                     .flex_col()
                     .w(px(17.))
-                    .h(px(height))
+                    .h(px(24.))
                     .child(arrow(true, raise))
-                    .child(div().h(px(0.5)).bg(color(t.keycap_border)))
                     .child(arrow(false, lower))
                     .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .w(px(1.))
-                            .h_full()
-                            .bg(color(t.keycap_border)),
+                        canvas(
+                            |_, _, _| (),
+                            move |b, (), w, cx| {
+                                // Two 11 point slots and a half-point line, centered.
+                                let x = b.left() + px(0.5);
+                                let y = b.center().y;
+                                let mut side = PathBuilder::stroke(px(1.));
+                                side.move_to(point(x, y - px(11.25)));
+                                side.line_to(point(x, y + px(11.25)));
+                                super::paint_path(w, cx, side, color(t.keycap_border));
+                                let mut middle = PathBuilder::stroke(px(0.5));
+                                middle.move_to(point(b.left(), y));
+                                middle.line_to(point(b.right(), y));
+                                super::paint_path(w, cx, middle, color(t.keycap_border));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
                     ),
             );
         div()
             .flex()
             .items_center()
             .flex_shrink_0()
-            .when(!view.enabled, |d| d.opacity(0.42))
             .child(div().w(px(58. * scale)).child(text(view.caption, 12.5)))
             .child(field.child(box_face))
             .when_some(view.unit, |d, unit| {
@@ -237,7 +249,13 @@ impl RenderOnce for Arrow {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         let symbol = if self.up { Icon::Up } else { Icon::Down };
         let ink = arrow_ink(&Theme::get(cx).tokens, self.enabled);
-        let glyph = icon(symbol, 15., ink);
+        let glyph = icon(symbol, 15., ink).debug_selector(move || {
+            if self.up {
+                "up-arrow".into()
+            } else {
+                "down-arrow".into()
+            }
+        });
         #[cfg(test)]
         let glyph = {
             let mut glyph = glyph.into_any_element();
@@ -252,7 +270,9 @@ impl RenderOnce for Arrow {
         let button = div()
             .flex_1()
             .flex()
-            .items_center()
+            // The 15 point icon hangs below its slot.
+            .items_start()
+            .pt(px(if self.up { 1. } else { 0.5 }))
             .justify_center()
             .min_h(px(0.))
             .child(glyph);
@@ -380,6 +400,33 @@ mod tests {
     }
     fn page(view: StepperView) -> (TestWindow, Events) {
         control_page(0., move |send| stepper(&view, send).into_any_element())
+    }
+
+    #[test]
+    fn the_arrows_sit_low_in_their_slots() {
+        let (mut w, _) = page(columns());
+        w.scale_factor(2.);
+        // The 15 point SVGs start here. Their ink starts 5.5 and 6 points lower.
+        assert_eq!(
+            [w.bounds("up-arrow")[1], w.bounds("down-arrow")[1]],
+            [2., 13.5]
+        );
+    }
+
+    #[test]
+    fn the_stepper_lines_are_centered_between_pixels() {
+        let (mut w, _) = page(columns());
+        w.scale_factor(2.);
+        let paths = w.paths();
+        assert_eq!(paths.len(), 2);
+        let lines = paths
+            .iter()
+            .map(|p| {
+                let b = p.bounds;
+                [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lines, [[186., 3.5, 2., 45.], [186., 25.5, 34., 1.]]);
     }
 
     #[test]

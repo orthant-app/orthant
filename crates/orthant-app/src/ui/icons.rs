@@ -32,7 +32,11 @@ impl Icon {
     }
 }
 
-pub(crate) fn icon(icon: Icon, size: f32, argb: u32) -> impl IntoElement {
+pub(crate) fn icon(
+    icon: Icon,
+    size: f32,
+    argb: u32,
+) -> impl IntoElement + gpui::InteractiveElement {
     // Use the embedded bytes so the same element works on GPUI's test platform.
     svg()
         .data(Icons::bytes(icon.path()).expect("embedded icon"))

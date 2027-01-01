@@ -347,6 +347,8 @@ impl Live {
                 if let Some(Content::Screen(view)) = &content {
                     root.screens
                         .update(cx, |screens, cx| screens.set((**view).clone(), cx));
+                } else {
+                    root.screens.update(cx, Screens::clear);
                 }
                 root.content = content;
                 cx.notify();
@@ -508,6 +510,74 @@ mod tests {
 
     fn tree(view: &mut VisualTestContext) -> String {
         view.update(|window, _| window.debug_a11y_tree_json().unwrap())
+    }
+
+    #[gpui::test]
+    fn leaving_settings_resets_both_panes(cx: &mut TestAppContext) {
+        use gpui::{PlatformInput, ScrollDelta, ScrollEvent, point, px, size};
+        use orthant_core::{
+            languages::Lang,
+            screens::{Shown, Tab},
+        };
+
+        setup(cx);
+        let screen = |shown, showing| {
+            Content::Screen(Box::new(crate::ui::screens::view(
+                PlatformKind::Mac,
+                Lang::En,
+                Tab::General,
+                |f| {
+                    f.shown = shown;
+                    f.showing = showing;
+                },
+            )))
+        };
+        let settings = |tab, showing| screen(Shown::Settings(tab), showing);
+        send(cx, |cx| show(cx, settings(Tab::General, 1)));
+        let mut window = VisualTestContext::from_window(cx.windows()[0], cx);
+        window.simulate_resize(size(px(560.), px(200.)));
+        frame(cx);
+        let panes = [(Tab::General, "columns"), (Tab::About, "app-icon")];
+        for hide_window in [true, false] {
+            let mut starts = vec![];
+            for (tab, id) in panes {
+                send(cx, |cx| show(cx, settings(tab, 2)));
+                let top = window.debug_bounds(id).unwrap().top();
+                starts.push(top);
+                window.update(|w, cx| {
+                    w.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(260.), px(105.)),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+                frame(cx);
+                let moved = window.debug_bounds(id).unwrap().top();
+                assert!(moved < top, "{id} did not scroll");
+                send(cx, |cx| show(cx, settings(tab, 3)));
+                assert_eq!(
+                    window.debug_bounds(id).unwrap().top(),
+                    moved,
+                    "{id} on forward"
+                );
+            }
+            if hide_window {
+                send(cx, hide);
+            } else {
+                send(cx, |cx| show(cx, screen(Shown::Ready, 4)));
+            }
+            for ((tab, id), top) in panes.into_iter().zip(starts) {
+                send(cx, |cx| show(cx, settings(tab, 5)));
+                assert_eq!(
+                    window.debug_bounds(id).unwrap().top(),
+                    top,
+                    "{id} after hide={hide_window}"
+                );
+            }
+        }
     }
 
     #[gpui::test]

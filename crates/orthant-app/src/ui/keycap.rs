@@ -21,6 +21,7 @@ impl RenderOnce for Keys {
         let chord = self.0;
         if chord.keys.is_empty() {
             return text(chord.name, 12.)
+                .read("unset-chord")
                 .color(t.label_tertiary)
                 .into_any_element();
         }

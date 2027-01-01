@@ -1,5 +1,6 @@
 use super::theme::{Theme, color};
-use gpui::{BorderStyle, Bounds, IntoElement, canvas, fill, outline, point, prelude::*, px, size};
+use super::{paint_path, preview::rounded_rect};
+use gpui::{Bounds, IntoElement, PathBuilder, canvas, point, prelude::*, px, size};
 use orthant_core::{
     commands::{RegionCommand, rect_for_command},
     geometry::{WinRect, grid_block},
@@ -41,18 +42,15 @@ fn diagram(region: Option<WinRect>) -> impl IntoElement {
         |_, _, _| (),
         move |bounds, (), w, cx| {
             let t = Theme::get(cx).tokens;
-            w.paint_quad(
-                outline(bounds, color(t.glyph_outline), BorderStyle::Solid).corner_radii(px(3.5)),
-            );
+            let screen = rounded_rect(PathBuilder::stroke(px(1.)), bounds.dilate(px(-0.5)), 3.);
+            paint_path(w, cx, screen, color(t.glyph_outline));
             let mut paint = |x, y, width, height, inset: f32, radius: f32| {
                 let rect = Bounds::new(
                     bounds.origin + point(px(x), px(y)),
                     size(px(width), px(height)),
                 );
-                let radius = radius.min(width.min(height) / 2. - inset);
-                w.paint_quad(
-                    fill(rect.dilate(px(-inset)), color(t.accent)).corner_radii(px(radius)),
-                );
+                let fill = rounded_rect(PathBuilder::fill(), rect.dilate(px(-inset)), radius);
+                paint_path(w, cx, fill, color(t.accent));
             };
             if let Some(r) = region {
                 let width = r.width as f32 * 26.;
@@ -92,7 +90,7 @@ mod tests {
     use super::*;
     use crate::ui::{
         Glyph::*,
-        testing::{TestWindow, picture, shapes},
+        testing::{TestWindow, picture},
         theme::{Theme, color},
     };
     use gpui::{Context, Render, Window, div, px};
@@ -120,16 +118,16 @@ mod tests {
         let mut w = TestWindow::open((26., 18.), |_, _| Lattice);
         assert_eq!(accent_area(&mut w).len(), 9);
         assert!(w.tree().texts().is_empty());
+        assert_eq!(w.paths().len(), 10);
     }
 
     fn accent_area(w: &mut TestWindow) -> Vec<f32> {
-        w.update(|w, cx| {
-            shapes(w)
-                .iter()
-                .filter(|q| q.background.as_solid() == Some(color(Theme::get(cx).tokens.accent)))
-                .map(|q| q.bounds.size.width.0 * q.bounds.size.height.0)
-                .collect()
-        })
+        let accent = w.update(|_, cx| color(Theme::get(cx).tokens.accent));
+        w.paths()
+            .iter()
+            .filter(|p| p.color.as_solid() == Some(accent))
+            .map(|p| p.bounds.size.width.0 * p.bounds.size.height.0)
+            .collect()
     }
 
     #[test]

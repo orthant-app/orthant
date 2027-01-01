@@ -1,7 +1,7 @@
 use crate::ui::{
     Press, ScrollArea, Send, checkbox, grid_preview, keycaps, language_list, link, push_button,
     stepper,
-    text::{font, text},
+    text::{Text, font, text},
     theme::{Theme, color},
 };
 use gpui::{App, Div, Entity, FontWeight, IntoElement, TextRun, Window, div, prelude::*, px};
@@ -71,8 +71,7 @@ impl Layout {
         }
     }
 
-    fn group(&self, label: &str, fields: Div) -> Div {
-        let label = text(label.to_owned(), 13.);
+    fn group(&self, label: Text, fields: Div) -> Div {
         if self.labels_above {
             column()
                 .w_full()
@@ -100,18 +99,22 @@ impl Layout {
 
     fn grid(&self, v: &GeneralView, send: &Send) -> Div {
         let grid = self.group(
-            &v.grid_label,
+            text(v.grid_label.clone(), 13.).read("grid-label"),
             column()
                 .gap(px(6.))
                 .child(stepper(&v.columns, send.clone()))
                 .child(stepper(&v.rows, send.clone())),
         );
         let gaps = self.group(
-            &v.gaps_label,
+            text(v.gaps_label.clone(), 13.).read("gaps-label"),
             column()
                 .gap(px(7.))
                 .child(checkbox("gaps", &v.gaps, press(send, UiEvent::ToggleGaps)))
-                .child(stepper(&v.gap_size, send.clone())),
+                .child(
+                    div()
+                        .when(!v.gap_size.enabled, |d| d.opacity(0.42))
+                        .child(stepper(&v.gap_size, send.clone())),
+                ),
         );
         let controls = column().gap(px(15.)).child(grid).child(gaps);
         let preview = grid_preview(&v.preview);
@@ -148,7 +151,7 @@ fn accessibility(view: &AccessibilityView, send: &Send, theme: &Theme) -> Div {
         } else {
             theme.tokens.warning
         }));
-    let message = text(view.text.clone(), 13.);
+    let message = text(view.text.clone(), 13.).read("permission-state");
     let row = div().flex().gap(px(7.)).w_full();
     if view.granted {
         return column()
@@ -183,6 +186,7 @@ fn login(view: &LoginView, send: &Send, theme: &Theme) -> Div {
             d.child(
                 div().mt(px(6.)).w(px(320.)).child(
                     text(note.clone(), 11.5)
+                        .read("login-note")
                         .times(1.45)
                         .color(theme.tokens.label_secondary),
                 ),
@@ -230,20 +234,26 @@ pub(super) fn pane(
         .pt(px(18.))
         .pb(px(4.))
         .when_some(view.accessibility.as_ref(), |d, a| {
-            d.child(layout.group(&a.label, accessibility(a, send, theme)))
-                .child(line())
+            d.child(layout.group(
+                text(a.label.clone(), 13.).read("accessibility-label"),
+                accessibility(a, send, theme),
+            ))
+            .child(line())
         })
         .child(layout.group(
-            &view.open_grid_label,
+            text(view.open_grid_label.clone(), 13.).read("open-grid-label"),
             column().child(keycaps(&view.open_grid)),
         ))
         .child(line())
         .child(layout.grid(view, send))
         .child(line())
-        .child(layout.group(&view.startup_label, login(&view.login, send, theme)))
+        .child(layout.group(
+            text(view.startup_label.clone(), 13.).read("startup-label"),
+            login(&view.login, send, theme),
+        ))
         .child(line())
         .child(layout.group(
-            &view.language_label,
+            text(view.language_label.clone(), 13.),
             column().child(language_list(
                 &view.language_label,
                 &view.languages,

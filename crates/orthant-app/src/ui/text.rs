@@ -1,13 +1,15 @@
 use super::theme::Theme;
 use gpui::{
-    App, Font, FontFallbacks, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString,
-    Styled, StyledText, TextRun, TextStyle, Window, div, px,
+    App, Font, FontFallbacks, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, StyledText, TextRun,
+    TextStyle, Window, div, px,
 };
 use orthant_core::{identity::PlatformKind, languages::Lang};
 
 #[derive(IntoElement)]
 pub(crate) struct Text {
     content: SharedString,
+    read: Option<&'static str>,
     size: f32,
     color: Option<u32>,
     weight: FontWeight,
@@ -22,6 +24,7 @@ pub(crate) struct Text {
 pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
     Text {
         content: content.into(),
+        read: None,
         size,
         color: None,
         weight: FontWeight::NORMAL,
@@ -35,6 +38,12 @@ pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
 }
 
 impl Text {
+    // Only for words that aren't already part of a control's name or value.
+    pub fn read(mut self, id: &'static str) -> Self {
+        self.read = Some(id);
+        self
+    }
+
     pub fn color(mut self, argb: u32) -> Self {
         self.color = Some(argb);
         self
@@ -125,10 +134,19 @@ impl RenderOnce for Text {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         #[cfg(test)]
         let (name, centered) = (self.content.clone(), self.centered);
+        let read = self.read.map(|id| (id, self.content.clone()));
         let (label, content) = self.label(window, cx);
         #[cfg(test)]
         let layout = content.layout().clone();
         let label = label.child(content);
+        let label = match read {
+            Some((id, value)) => label
+                .id(id)
+                .role(Role::Label)
+                .aria_value(value)
+                .into_any_element(),
+            None => label.into_any_element(),
+        };
         #[cfg(test)]
         let label = super::fit::text(name, layout, centered, label);
         label

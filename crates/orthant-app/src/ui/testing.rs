@@ -41,6 +41,10 @@ pub(crate) enum Mouse {
     RightDown,
 }
 
+#[derive(Default)]
+pub(super) struct Paths(pub Vec<gpui::PathPaint>);
+impl Global for Paths {}
+
 pub(crate) struct TestWindow {
     cx: VisualTestContext,
     pressed: Option<MouseButton>,
@@ -66,6 +70,15 @@ impl TestWindow {
         let result = self.cx.update(f);
         self.cx.run_until_parked();
         result
+    }
+
+    pub fn paths(&mut self) -> Vec<gpui::PathPaint> {
+        self.update(|w, cx| {
+            cx.set_global(Paths::default());
+            w.refresh();
+            w.draw(cx).clear(cx);
+            cx.remove_global::<Paths>().0
+        })
     }
 
     pub fn tree(&mut self) -> Node {

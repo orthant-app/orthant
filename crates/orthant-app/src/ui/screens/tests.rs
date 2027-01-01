@@ -21,7 +21,7 @@ use std::{rc::Rc, time::Duration};
 
 const SIZE: (f32, f32) = (560., 588.);
 
-fn view(
+pub(crate) fn view(
     platform: PlatformKind,
     lang: Lang,
     tab: Tab,
@@ -208,8 +208,17 @@ fn general_is_where_1_2_0_has_it() {
             near(*b, [24., y, 512., 0.5]);
         }
         if platform == Mac {
-            for (id, x) in [("key-0", 159.), ("key-1", 183.), ("key-2", 207.)] {
-                near(w.bounds(id), [x, 127.5, 21., 21.]);
+            let caps = ["key-0", "key-1", "key-2"].map(|id| w.bounds(id));
+            let mut next_x = 159.;
+            for [x, y, width, height] in caps {
+                near([x, y, height], [next_x, 127.5, 21.]);
+                assert!(width >= 21., "keycap at {x} is {width} wide");
+                next_x = x + width + 3.;
+            }
+            if cfg!(target_os = "macos") {
+                for (cap, x) in caps.into_iter().zip([159., 183., 207.]) {
+                    near(cap, [x, 127.5, 21., 21.]);
+                }
             }
         }
         for (id, y) in [("columns", 181.), ("rows", 213.), ("gap", 280.)] {
@@ -338,26 +347,43 @@ fn general_gives_way_when_text_does_not_fit() {
 
 #[test]
 fn both_tabs_fit_everywhere() {
+    use orthant_core::commands::{CommandRef, ShortcutCommand};
+    static REFUSED: std::sync::LazyLock<std::collections::BTreeSet<CommandRef>> =
+        std::sync::LazyLock::new(|| [CommandRef::BuiltIn(ShortcutCommand::ShowGrid)].into());
     fit::every_case(|lang, scale, size| {
         for platform in [Mac, Windows] {
-            for (granted, login) in [
-                (true, Enabled),
-                (false, RequiresApproval),
-                (false, Unsupported),
-                (true, RequiresApproval),
-                (true, Unsupported),
-                (false, Disabled),
+            for (granted, login, refused) in [
+                (true, Enabled, false),
+                (false, RequiresApproval, false),
+                (false, Unsupported, false),
+                (true, RequiresApproval, false),
+                (true, Unsupported, false),
+                (false, Disabled, false),
+                (false, RequiresApproval, true),
             ] {
                 let v = view(platform, lang, Tab::General, |f| {
                     f.granted = granted;
                     f.login = Some(login);
+                    if refused {
+                        f.unavailable = &REFUSED;
+                    }
                     f.settings = &GAPS;
                 });
                 let (mut w, _) = open(v, scale, size);
+                if refused {
+                    let system = if platform == Mac { "macOS" } else { "Windows" };
+                    let warning = Strings {
+                        lang,
+                        app: "Orthant",
+                    }
+                    .general_summon_unavailable(system);
+                    assert!(w.tree().texts().contains(&warning));
+                    assert_eq!(w.bounds("chord-warning")[2], 15.);
+                }
                 let issues = fit::problems(&mut w);
                 assert!(
                     issues.is_empty(),
-                    "{platform:?} {lang:?} {scale} {size:?} {granted} {login:?}: {issues:?}"
+                    "{platform:?} {lang:?} {scale} {size:?} {granted} {login:?} {refused}: {issues:?}"
                 );
             }
         }
@@ -410,6 +436,7 @@ fn keycaps() {
     };
     set(&mut w, v);
     assert!(drawn(&mut w, "Not set"));
+    assert!(w.tree().texts().contains(&"Not set".into()));
 
     // Two combinations in one row must have independent reader nodes.
     let (mut w, _) = crate::ui::testing::control_page(0., |_| {
@@ -445,6 +472,7 @@ fn steppers_and_preview_follow_settings() {
     );
     assert!(drawn(&mut w, "12 × 2"));
     let tree = w.tree();
+    assert!(tree.texts().contains(&"12 × 2".into()));
     let size = tree.find("SpinButton", "Size");
     assert_eq!(size.value, "12 pt");
     assert!(
@@ -468,6 +496,7 @@ fn steppers_and_preview_follow_settings() {
         );
         assert!(drawn(&mut w, caption));
         let tree = w.tree();
+        assert!(tree.texts().contains(&caption.to_owned()));
         assert_eq!(tree.all("SpinButton").len(), 3);
         for (name, value) in [(columns, "6"), (rows, "6"), (size, "8 pt")] {
             assert_eq!(tree.find("SpinButton", name).value, value);
@@ -482,12 +511,39 @@ fn steppers_and_preview_follow_settings() {
         view(Mac, En, Tab::General, |f| f.settings = &SINGLE),
     );
     assert!(drawn(&mut w, "6 × 6 · up to 1 pt gaps"));
+    assert!(w.tree().texts().contains(&"6 × 6 · up to 1 pt gaps".into()));
 }
 
 #[test]
 fn permission_and_login_show_the_system_answer() {
     let (mut w, events) = open(general(Mac, En), 1., SIZE);
     assert!(drawn(&mut w, "Granted"));
+    assert_eq!(
+        w.tree().texts(),
+        [
+            "General tab",
+            "About tab",
+            "Accessibility",
+            "Granted",
+            "Open grid",
+            "⌃⌥O",
+            "Grid",
+            "Columns",
+            "6",
+            "Rows",
+            "6",
+            "Gaps",
+            "Leave gaps",
+            "Size",
+            "8 pt",
+            "6 × 6",
+            "Startup",
+            "Launch at login",
+            "Language",
+            "System",
+            "Reset Grid & Gaps"
+        ]
+    );
     let strings = Strings {
         lang: En,
         app: "Orthant",
@@ -526,12 +582,29 @@ fn permission_and_login_show_the_system_answer() {
             )
         };
         assert!(drawn(&mut w, &note) && drawn(&mut w, &link));
+        let words = w.tree().texts();
+        assert!(!words.contains(&"Granted".into()));
+        assert!(words.windows(2).any(|pair| pair
+            == [
+                strings.general_accessibility_not_granted(),
+                strings.general_open_accessibility_settings()
+            ]));
+        assert!(
+            words
+                .windows(3)
+                .any(|row| row == ["Launch at login", &note, &link])
+        );
     }
     set(
         &mut w,
         view(Mac, En, Tab::General, |f| f.login = Some(Unsupported)),
     );
     assert!(drawn(&mut w, &strings.general_login_unrecognised_mac()));
+    assert!(
+        w.tree()
+            .texts()
+            .contains(&strings.general_login_unrecognised_mac())
+    );
     click(&mut w, "login");
     assert_eq!(events.take(), [UiEvent::ToggleLogin]);
     assert_eq!(
@@ -650,11 +723,47 @@ fn tabs_keep_the_language() {
                 );
             }
             chinese(&mut w, false);
+            set(
+                &mut w,
+                view(platform, lang, Tab::General, |f| {
+                    f.granted = false;
+                    f.login = Some(RequiresApproval);
+                    f.settings = &GAPS;
+                }),
+            );
+            let tree = w.tree();
+            assert_eq!(
+                tree.find("CheckBox", &strings.general_leave_gaps())
+                    .toggled
+                    .as_deref(),
+                Some("True")
+            );
+            let words = tree.texts();
+            if platform == Mac {
+                assert!(words.contains(&strings.general_accessibility_not_granted()));
+                assert!(words.contains(&strings.general_login_turned_off_mac15()));
+                assert!(words.contains(&strings.general_open_accessibility_settings()));
+            }
+            if platform == Windows {
+                assert!(words.contains(&strings.general_login_turned_off_windows()));
+            }
+            assert!(words.contains(&if platform == Mac {
+                strings.general_open_login_items_mac15()
+            } else {
+                strings.general_open_startup_apps()
+            }));
+            chinese(&mut w, false);
             click(&mut w, "about");
             assert_eq!(events.take(), [UiEvent::Tab(Tab::About)]);
             set(&mut w, view(platform, lang, Tab::About, |_| {}));
             assert!(drawn(&mut w, &strings.about_version("1.0.0 (2)")));
             assert!(drawn(&mut w, &strings.about_tagline()));
+            assert!(w.tree().texts().contains(&strings.about_tagline()));
+            assert!(
+                w.tree()
+                    .texts()
+                    .contains(&strings.about_version("1.0.0 (2)"))
+            );
             chinese(&mut w, false);
         }
     }
@@ -777,6 +886,10 @@ fn about_shows_only_known_versions() {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
         });
+        let mut expected = vec!["General tab", "About tab", "Orthant"];
+        expected.extend(lines.iter().map(String::as_str));
+        expected.push("A grid-based window manager.");
+        assert_eq!(w.tree().texts(), expected);
         if version.is_empty() {
             assert!(lines.is_empty());
         } else {
@@ -791,13 +904,67 @@ fn about_shows_only_known_versions() {
 }
 
 #[test]
+fn the_icon_averages_visible_colour() {
+    // Transparent white contributes no colour. The two visible pixels have a 2:1 weight.
+    let pixels = [
+        90, 0, 0, 200, 0, 60, 0, 100, 255, 255, 255, 0, 255, 255, 255, 0,
+    ];
+    assert_eq!(about::halve(&pixels, 2), [60, 20, 0, 75]);
+    assert_eq!(about::halve(&[0; 16], 2), [0; 4]);
+}
+
+fn check_app_icon_bounds(w: &mut TestWindow, mac_y: f32) {
+    let [x, y, width, height] = w.bounds("app-icon");
+    near([x, width, height], [248., 64., 64.]);
+    let [_, tabs_y, _, tabs_height] = w.bounds("tabs");
+    let pane_top = tabs_y + tabs_height + 6.;
+    let [_, tagline_y, _, tagline_height] = label(w, "A grid-based window manager.");
+    // Allow a point of rounding at fractional device scales.
+    let content_center = (y + tagline_y + tagline_height) / 2.;
+    let pane_center = (pane_top + SIZE.1) / 2.;
+    assert!(
+        (content_center - pane_center).abs() <= 1.,
+        "{content_center} expected {pane_center}"
+    );
+    if cfg!(target_os = "macos") {
+        near([x, y, width, height], [248., mac_y, 64., 64.]);
+    }
+}
+
+#[test]
+fn the_icon_follows_the_window_scale() {
+    let (mut w, _) = open(view(Mac, En, Tab::About, |_| {}), 1., SIZE);
+    for (scale, expected) in [(1., 64), (1.25, 128), (2., 128), (3., 256), (1., 64)] {
+        w.scale_factor(scale);
+        let icon = update(&mut w, |s, _| s.icon.clone());
+        let size = icon.size(0);
+        assert_eq!(
+            (size.width.0, size.height.0),
+            (expected, expected),
+            "scale {scale}"
+        );
+        let side = expected as usize;
+        let center = 4 * (side / 2 * side + side / 2);
+        let bgra = &icon.as_bytes(0).unwrap()[center..center + 4];
+        assert!(bgra[0].saturating_sub(bgra[2]) > 100 && bgra[3] == 255);
+        // GPUI rounds the surrounding text and padding to device pixels.
+        let y = if scale == 1.25 { 238.4 } else { 240.5 };
+        check_app_icon_bounds(&mut w, y);
+    }
+}
+
+#[test]
 fn the_first_picture_has_the_icon() {
     assert!(about::ICON == include_bytes!("../../../../../assets/app_icon.png"));
     let v = view(Mac, En, Tab::About, |_| {});
     let (mut w, _) = open(v.clone(), 1., SIZE);
+    let first = update(&mut w, |s, _| s.icon.size(0));
+    assert_eq!((first.width.0, first.height.0), (128, 128));
+    check_app_icon_bounds(&mut w, 240.5);
+    w.scale_factor(3.);
     let decoded = update(&mut w, |s, _| s.icon.size(0));
     assert_eq!((decoded.width.0, decoded.height.0), (256, 256));
-    near(w.bounds("app-icon"), [248., 240.5, 64., 64.]);
+    check_app_icon_bounds(&mut w, 240.5);
     if let Some(pic) = picture(SIZE, 2., move |w, cx| {
         page(w, cx, v, Theme::default(), Events::default())
     }) {
@@ -821,7 +988,11 @@ fn pictures() {
                 &mut w,
                 if tab == Tab::General { "O" } else { "Orthant" }
             ));
-            for (dark, look) in [(false, "light"), (true, "dark")] {
+            let one_x = (lang == En && tab == Tab::About).then_some((false, "light-1x", 1.));
+            for (dark, look, scale) in [(false, "light", 2.), (true, "dark", 2.)]
+                .into_iter()
+                .chain(one_x)
+            {
                 let v = v.clone();
                 let mut palette = tokens(false, dark);
                 palette.accent = 0xff007aff;
@@ -831,7 +1002,7 @@ fn pictures() {
                     dark,
                     ..Theme::default()
                 };
-                let Some(pic) = picture(SIZE, 2., move |w, cx| {
+                let Some(pic) = picture(SIZE, scale, move |w, cx| {
                     page(w, cx, v, theme, Events::default())
                 }) else {
                     assert!(
@@ -844,6 +1015,28 @@ fn pictures() {
             }
         }
     }
+}
+
+#[test]
+fn disabled_gap_box_is_dimmed_twice() {
+    let (mut w, _) = open(general(Mac, En), 1., SIZE);
+    w.scale_factor(2.);
+    let [x, y, width, _] = w.bounds("gap");
+    let alpha = w.update(|w, _| {
+        crate::ui::testing::shapes(w)
+            .into_iter()
+            .find(|q| {
+                q.bounds.origin.x.0 == x
+                    && q.bounds.origin.y.0 == y
+                    && q.bounds.size.width.0 == width
+            })
+            .unwrap()
+            .background
+            .as_solid()
+            .unwrap()
+            .a
+    });
+    assert!((alpha - 0.42 * 0.42).abs() < 0.001, "{alpha}");
 }
 
 #[test]

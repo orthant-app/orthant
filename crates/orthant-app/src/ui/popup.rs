@@ -10,7 +10,7 @@ use gpui::{
     IntoElement, RenderOnce, Role, Subscription, Window, canvas, div, point, prelude::*, px, size,
 };
 use orthant_core::screens::{LanguageEntry, UiEvent};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[cfg_attr(not(test), allow(dead_code))] // Used by General.
 pub(crate) fn language_list(name: &str, entries: &[LanguageEntry], send: Send) -> impl IntoElement {
@@ -34,6 +34,7 @@ struct Popup {
 
 struct State {
     focus: FocusHandle,
+    restoring: Cell<bool>,
     menu: Option<(Entity<Menu>, Subscription)>,
 }
 
@@ -72,6 +73,7 @@ impl State {
             // An outside press may already have focused the next control.
             if *event == MenuEvent::AnchorMoved {
                 if let Some(focus) = &previous {
+                    state.restoring.set(*focus == state.focus);
                     focus.focus(w, cx);
                 }
             } else if menu.focus_handle(cx).is_focused(w) || state.focus.within_focused(w, cx) {
@@ -103,10 +105,14 @@ impl RenderOnce for Popup {
             .detach();
             State {
                 focus: cx.focus_handle().tab_stop(true),
+                restoring: Cell::new(false),
                 menu: None,
             }
         });
         let focus = state.read(cx).focus.clone();
+        let restoring = state.read(cx).restoring.replace(false)
+            && focus.is_focused(w)
+            && w.last_input_was_keyboard();
         let menu = state.read(cx).menu.as_ref().map(|(m, _)| m.clone());
         let expanded = menu.is_some();
         let selected = self.entries.iter().find(|e| e.chosen);
@@ -174,6 +180,10 @@ impl RenderOnce for Popup {
             .w(px(width))
             .flex_shrink_0()
             .child(button.child(face))
+            .when(restoring, |wrapper| {
+                // Discard Control's keyboard reveal on the frame that restores focus.
+                wrapper.child(canvas(|_, w, _| w.take_autoscroll(), |_, _, _, _| {}).absolute())
+            })
             .when_some(menu, |wrapper, menu| {
                 wrapper.child(overlay(menu, count, theme.text_scale))
             })
@@ -185,7 +195,7 @@ fn overlay(menu: Entity<Menu>, count: usize, scale: f32) -> impl IntoElement {
     canvas(
         move |button, w, cx| {
             let viewport = w.viewport_size();
-            if menu.update(cx, |menu, _| menu.anchor_moved(button, viewport)) {
+            if menu.update(cx, |menu, _| menu.anchor_moved(button, w)) {
                 w.defer(cx, move |_, cx| {
                     menu.update(cx, |_, cx| cx.emit(MenuEvent::AnchorMoved));
                 });
@@ -612,6 +622,56 @@ mod tests {
         closed(&mut w);
     }
 
+    fn reveal_and_open(action: AccessibleAction) {
+        let (mut w, events) = control_page(370., |send| {
+            language_list("Language", &entries(Some(En)), send).into_any_element()
+        });
+        assert_eq!(w.bounds("language")[1], 370.);
+        w.reader_actions("Language", &[(ScrollIntoView, None), (action, None)]);
+        w.wait(Duration::from_millis(80));
+        assert!(w.bounds("language")[1] <= 170.);
+        assert_eq!(w.tree().all("MenuListOption").len(), 4);
+        assert_eq!(w.focus_label(), WORDS[1]);
+        let [_, y, _, height] = w.bounds("menu");
+        assert_eq!(y + height + 4., w.bounds("language")[1]);
+
+        wheel(&mut w, (250., 90.), 60.);
+        assert!(w.tree().all("MenuListOption").is_empty());
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_reader_can_reveal_and_expand_before_the_next_frame() {
+        reveal_and_open(Expand);
+    }
+
+    #[test]
+    fn a_reader_can_reveal_and_click_before_the_next_frame() {
+        reveal_and_open(Click);
+    }
+
+    #[test]
+    fn a_reader_can_reveal_and_open_on_the_last_entry_at_large_scale() {
+        let (mut w, _) = control_page(370., |send| {
+            language_list("Language", &entries(Some(ZhHant)), send).into_any_element()
+        });
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().text_scale = 2.25;
+            w.refresh();
+        });
+        w.reader_actions("Language", &[(ScrollIntoView, None), (Expand, None)]);
+        w.wait(Duration::from_millis(80));
+        assert_eq!(w.focus_label(), WORDS[3]);
+        let [_, y, _, height] = w.bounds("menu");
+        let bottom =
+            w.update(|_, cx| f32::from(cx.global::<Probe>().labels[WORDS[3]].1.bounds().bottom()));
+        assert!(
+            bottom <= y + height,
+            "focused row ends at {bottom}, menu ends at {}",
+            y + height
+        );
+    }
+
     #[test]
     fn the_menu_can_cover_page_text() {
         let (mut w, _) = page(Some(En));
@@ -751,6 +811,26 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_open_then_wheel_returns_focus_without_undoing_the_scroll() {
+        let (mut w, events) = page(Some(En));
+        w.press("tab space");
+        assert_eq!(w.focus_label(), WORDS[1]);
+        wheel(&mut w, (250., 90.), -150.);
+        closed(&mut w);
+        assert_eq!(w.bounds("language")[1], -150.);
+        assert!(events.borrow().is_empty());
+
+        w.press("tab");
+        w.wait(Duration::from_millis(80));
+        assert_eq!(w.focus_label(), "Other");
+        assert!(w.bounds("other")[1] >= 0.);
+        w.press("shift-tab");
+        w.wait(Duration::from_millis(80));
+        closed(&mut w);
+        assert_eq!(w.bounds("language")[1], 0.);
+    }
+
+    #[test]
     fn resizing_closes_the_list() {
         let (mut w, events) = page(Some(En));
         w.press("tab space");
@@ -788,8 +868,8 @@ mod tests {
     }
 
     #[test]
-    fn wheel_inside_the_list_clears_a_displaced_highlight() {
-        let (mut w, _) = page(Some(En));
+    fn wheel_inside_the_list_keeps_the_focused_entry_highlighted() {
+        let (mut w, events) = page(Some(En));
         w.resize((360., 152.));
         w.update(|w, cx| {
             cx.global_mut::<Theme>().text_scale = 2.25;
@@ -805,25 +885,52 @@ mod tests {
         w.mouse(Mouse::Move, at);
         w.wait(Duration::from_millis(80));
         assert_eq!(top(&mut w), before, "hover scrolled the list");
-        let highlighted = |w: &mut TestWindow| {
+        let accent_tops = |w: &mut TestWindow| {
             w.update(|w, cx| {
-                w.painted_quads()
+                let mut rows = w
+                    .painted_quads()
                     .iter()
-                    .any(|q| q.background.as_solid() == Some(color(Theme::get(cx).tokens.accent)))
+                    .filter(|q| {
+                        q.background.as_solid() == Some(color(Theme::get(cx).tokens.accent))
+                    })
+                    .map(|q| q.bounds.top().0 / w.scale_factor())
+                    .collect::<Vec<_>>();
+                rows.dedup();
+                rows
             })
         };
-        assert!(highlighted(&mut w));
+        assert_eq!(accent_tops(&mut w), [top(&mut w)]);
         wheel(&mut w, at, -30.);
         assert!(top(&mut w) < before - 20.);
         assert_eq!(w.tree().all("MenuListOption").len(), 4);
         assert_eq!(w.bounds("language")[1], 0.);
-        assert!(!highlighted(&mut w));
+        assert_eq!(w.focus_label(), WORDS[0]);
+        assert_eq!(
+            accent_tops(&mut w),
+            [top(&mut w)],
+            "the clipped row lost its accent"
+        );
+        wheel(&mut w, at, -60.);
+        assert!(top(&mut w) + 40. < w.bounds("menu")[1]);
+        assert_eq!(w.focus_label(), WORDS[0]);
+        assert!(
+            accent_tops(&mut w).is_empty(),
+            "another row took the accent"
+        );
+        wheel(&mut w, at, 60.);
+        assert_eq!(
+            accent_tops(&mut w),
+            [top(&mut w)],
+            "the row came back without its accent"
+        );
         let scrolled = top(&mut w);
         w.mouse(Mouse::Move, (24., 64.));
         w.wait(Duration::from_millis(80));
         assert_eq!(top(&mut w), scrolled, "hover revealed a clipped entry");
         assert_eq!(w.focus_label(), WORDS[0]);
-        assert!(highlighted(&mut w));
+        assert_eq!(accent_tops(&mut w), [top(&mut w)]);
+        w.press("enter");
+        assert_eq!(*events.borrow(), [PickLanguage(None)]);
     }
 
     #[test]
@@ -849,6 +956,59 @@ mod tests {
     }
 
     #[test]
+    fn a_press_over_the_hidden_half_of_the_button_reaches_the_control_above() {
+        use crate::ui::ScrollArea;
+
+        struct Page {
+            pane: Entity<ScrollArea>,
+            send: Send,
+        }
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let send = self.send.clone();
+                let content = div().h(px(400.)).child(language_list(
+                    "Language",
+                    &entries(Some(En)),
+                    send.clone(),
+                ));
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(push_button(
+                        "next",
+                        "Next",
+                        Rc::new(move |_, cx| send(UiEvent::Tab(Tab::About), cx)),
+                    ))
+                    .child(ScrollArea::show(&self.pane, content.into_any_element()))
+            }
+        }
+        let events = Events::default();
+        let out = events.clone();
+        let mut w = TestWindow::open((360., 200.), move |_, cx| Page {
+            pane: cx.new(|cx| ScrollArea::new("page", cx)),
+            send: Rc::new(move |event, _| out.borrow_mut().push(event)),
+        });
+        wheel(&mut w, (250., 90.), -15.);
+        assert_eq!(w.bounds("language")[1], 15.);
+        w.click((10., 38.));
+        assert_eq!(w.tree().all("MenuListOption").len(), 4);
+        w.mouse(Mouse::Down, (10., 22.));
+        w.wait(Duration::from_millis(80));
+        w.mouse(Mouse::Up, (10., 22.));
+        assert_eq!(*events.borrow(), [UiEvent::Tab(Tab::About)]);
+        assert!(w.tree().all("MenuListOption").is_empty());
+        assert_eq!(w.focus_label(), "Next");
+        assert_eq!(
+            w.update(|w, cx| {
+                let page = w.root::<Page>().flatten().unwrap();
+                page.read(cx).pane.read(cx).offset()
+            }),
+            px(-15.)
+        );
+    }
+
+    #[test]
     fn a_second_press_with_frames_only_closes() {
         let (mut w, events) = page(Some(En));
         open(&mut w);
@@ -870,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_window_clears_hover() {
+    fn leaving_the_window_keeps_the_focused_entry_highlighted() {
         for exit in [true, false] {
             let (mut w, _) = page(Some(En));
             open(&mut w);
@@ -892,7 +1052,7 @@ mod tests {
                 w.deactivate();
                 w.update(|w, _| w.refresh());
             }
-            assert!(!highlighted(&mut w));
+            assert!(highlighted(&mut w), "lost accent on exit={exit}");
         }
     }
 }

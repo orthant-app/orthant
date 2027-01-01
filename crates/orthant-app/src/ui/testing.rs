@@ -376,11 +376,22 @@ impl TestWindow {
         action: AccessibleAction,
         data: Option<accesskit::ActionData>,
     ) {
+        self.reader_actions(label, &[(action, data)]);
+    }
+
+    // Deliver a batch before GPUI can redraw between actions.
+    pub fn reader_actions(
+        &mut self,
+        label: &str,
+        actions: &[(AccessibleAction, Option<accesskit::ActionData>)],
+    ) {
         self.update(|w, cx| {
-            let handler = cx.global::<Probe>().actions[&(label.to_owned().into(), action)]
-                .upgrade()
-                .expect("listener dropped");
-            handler(data.as_ref(), w, cx);
+            for (action, data) in actions {
+                let handler = cx.global::<Probe>().actions[&(label.to_owned().into(), *action)]
+                    .upgrade()
+                    .expect("listener dropped");
+                handler(data.as_ref(), w, cx);
+            }
         });
     }
 

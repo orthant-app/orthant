@@ -3,7 +3,6 @@ use super::{
     icons::{Icon, icon},
     text::{line_height, text},
     theme::{Theme, color},
-    tooltip::{pointer_inside, track_pointer},
 };
 use gpui::{
     AccessibleAction, App, Bounds, BoxShadow, Context, EventEmitter, FocusHandle, Focusable,
@@ -31,23 +30,16 @@ pub(crate) enum MenuEvent {
     AnchorMoved,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Highlight {
-    Focus,
-    Pointer(Pixels),
-    Hidden,
-}
-
 pub(crate) struct Menu {
     focus: FocusHandle,
     kind: MenuKind,
     entries: Vec<MenuEntry>,
     width: Option<f32>,
     active: Option<usize>,
-    highlight: Highlight,
     pane: Option<gpui::Entity<ScrollArea>>,
     reveal: Option<usize>,
     anchor: Option<(Bounds<Pixels>, Size<Pixels>)>,
+    visible_button: Bounds<Pixels>,
 }
 
 impl Menu {
@@ -67,10 +59,10 @@ impl Menu {
             entries,
             width,
             active,
-            highlight: Highlight::Focus,
             pane: None,
             reveal: None,
             anchor: None,
+            visible_button: Bounds::default(),
         }
     }
 
@@ -80,18 +72,25 @@ impl Menu {
 
     pub fn scrollable(mut self, cx: &mut Context<Self>) -> Self {
         self.pane = Some(cx.new(|cx| ScrollArea::new("menu-scroll", cx)));
-        self.reveal = self.active;
         self
     }
 
-    pub(super) fn anchor_moved(&mut self, button: Bounds<Pixels>, viewport: Size<Pixels>) -> bool {
-        *self.anchor.get_or_insert((button, viewport)) != (button, viewport)
-    }
-
-    fn offset(&self, cx: &App) -> Pixels {
-        self.pane
-            .as_ref()
-            .map_or(px(0.), |pane| pane.read(cx).offset())
+    pub(super) fn anchor_moved(&mut self, button: Bounds<Pixels>, w: &mut Window) -> bool {
+        self.visible_button = button.intersect(&w.content_mask().bounds);
+        let position = (button, w.viewport_size());
+        if let Some(anchor) = self.anchor {
+            return anchor != position;
+        }
+        // Keep the focused menu mounted, but wait to anchor it until
+        // the enclosing pane has applied the pending reveal.
+        if let Some(target) = w.take_autoscroll() {
+            w.request_autoscroll(target);
+            w.request_animation_frame();
+        } else {
+            self.anchor = Some(position);
+            self.reveal = self.active;
+        }
+        false
     }
 
     fn pick(&self, index: usize, cx: &mut Context<Self>) {
@@ -116,7 +115,6 @@ impl Menu {
                     if self.pane.is_some() {
                         self.reveal = self.active;
                     }
-                    self.highlight = Highlight::Focus;
                     cx.notify();
                 }
             }
@@ -141,7 +139,7 @@ impl Focusable for Menu {
 }
 
 impl Render for Menu {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::get(cx);
         let t = theme.tokens;
         let (role, row_role) = match self.kind {
@@ -149,12 +147,6 @@ impl Render for Menu {
             MenuKind::Choices => (Role::MenuListPopup, Role::MenuListOption),
         };
         let choices = matches!(self.kind, MenuKind::Choices);
-        // Exit and scrolling can end hover without moving keyboard focus.
-        if let Highlight::Pointer(offset) = self.highlight
-            && (!pointer_inside(window, cx) || self.offset(cx) != offset)
-        {
-            self.highlight = Highlight::Hidden;
-        }
         let reveal = self.reveal.take();
         let menu = div()
             .id("menu")
@@ -181,30 +173,16 @@ impl Render for Menu {
             .on_mouse_down_out(cx.listener(|menu, event: &gpui::MouseDownEvent, _, cx| {
                 // The opening button would reopen on release after a redraw.
                 if matches!(menu.kind, MenuKind::Commands)
-                    || menu
-                        .anchor
-                        .is_some_and(|(button, _)| button.contains(&event.position))
+                    || menu.visible_button.contains(&event.position)
                 {
                     cx.stop_propagation();
                 }
                 cx.emit(MenuEvent::Close);
             }));
         let mut rows = Vec::new();
-        if choices {
-            rows.push(
-                gpui::canvas(|_, _, _| (), |_, _, w, _| track_pointer(w))
-                    .absolute()
-                    .into_any_element(),
-            );
-        }
         for (i, entry) in self.entries.iter().enumerate() {
             let active = Some(i) == self.active;
-            let highlighted = active && self.highlight != Highlight::Hidden;
-            let ink = if highlighted {
-                t.on_accent
-            } else {
-                t.label_primary
-            };
+            let ink = if active { t.on_accent } else { t.label_primary };
             let lang = entry.lang.or(choices.then_some(theme.lang));
             #[cfg(test)]
             let nodes = cx
@@ -220,8 +198,9 @@ impl Render for Menu {
                 .px(px(6.))
                 .rounded(px(4.))
                 .min_h(px(Self::row_height(theme.text_scale)))
-                .when(highlighted, |row| row.bg(color(t.accent)))
-                .when(active, |row| row.aria_active_descendant())
+                .when(active, |row| {
+                    row.bg(color(t.accent)).aria_active_descendant()
+                })
                 .when(reveal == Some(i), |row| {
                     row.child(
                         gpui::canvas(|bounds, w, _| w.request_autoscroll(bounds), |_, _, _, _| {})
@@ -268,14 +247,8 @@ impl Render for Menu {
                     super::testing::listen(cx, entry.text.clone(), AccessibleAction::Click, pick);
                 row = row
                     .on_mouse_move(cx.listener(move |menu, _, _, cx| {
-                        let highlight = if choices {
-                            Highlight::Pointer(menu.offset(cx))
-                        } else {
-                            Highlight::Focus
-                        };
-                        if menu.active != Some(i) || menu.highlight != highlight {
+                        if menu.active != Some(i) {
                             menu.active = Some(i);
-                            menu.highlight = highlight;
                             cx.notify();
                         }
                     }))

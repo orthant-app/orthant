@@ -82,6 +82,8 @@ impl RenderOnce for Face {
                     .min_h(px(32.))
                     .min_w(px(56.))
                     .px(px(padding))
+                    // 1.2.0 uses 16 across and 14 vertically on the permission
+                    // onboarding screen, 20 across and 12 on the ready screen.
                     // Compact density takes 8 points off each vertical inset.
                     .py(px(if padding == 16. { 14. } else { 12. } - 8.))
                     .bg(accent)

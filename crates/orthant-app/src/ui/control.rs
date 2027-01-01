@@ -843,6 +843,82 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_window_releases_the_bar() {
+        check_bar_exit(mouse_exit);
+    }
+
+    fn mouse_exit(w: &mut TestWindow) {
+        w.update(|w, cx| {
+            w.dispatch_event(PlatformInput::MouseExited(Default::default()), cx);
+        });
+    }
+
+    // GPUI's test platform has no hover callback driver. On Mac the
+    // window's active flag is also its hover flag.
+    #[cfg(target_os = "macos")]
+    fn lose_window_hover(w: &mut TestWindow) {
+        let position = w.update(|w, _| w.mouse_position());
+        w.deactivate();
+        w.update(|w, _| {
+            assert!(!w.is_window_hovered());
+        });
+        // Activation resets the test pointer to zero. Restore the cached
+        // position without a move or an exit, as on a Windows redraw.
+        w.mouse(Mouse::Up, (position.x.into(), position.y.into()));
+        w.update(|w, _| w.refresh());
+    }
+
+    fn redraw_without_moving(w: &mut TestWindow) {
+        if !w.update(|w, _| w.is_window_active()) {
+            let position = w.update(|w, _| w.mouse_position());
+            w.update(|w, _| w.activate_window());
+            w.mouse(Mouse::Up, (position.x.into(), position.y.into()));
+        }
+        w.update(|w, _| w.refresh());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn losing_window_hover_releases_the_bar_without_an_exit_event() {
+        check_bar_exit(lose_window_hover);
+    }
+
+    fn check_bar_exit(leave: fn(&mut TestWindow)) {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.mouse(Mouse::Move, (314., 40.));
+        w.wait(Duration::from_millis(1000));
+        assert_eq!(bar(&mut w).unwrap().background.as_solid().unwrap().a, 0.50);
+        leave(&mut w);
+        assert_eq!(bar(&mut w).unwrap().background.as_solid().unwrap().a, 0.10);
+        redraw_without_moving(&mut w);
+        w.wait(Duration::from_millis(599));
+        assert_eq!(bar(&mut w).unwrap().background.as_solid().unwrap().a, 0.10);
+        w.wait(Duration::from_millis(320));
+        assert!(bar(&mut w).is_none());
+        w.update(|w, _| w.refresh());
+        assert!(bar(&mut w).is_none());
+        w.mouse(Mouse::Move, (314., 40.));
+        assert_eq!(bar(&mut w).unwrap().background.as_solid().unwrap().a, 0.50);
+    }
+
+    #[test]
+    fn leaving_the_window_during_a_drag_keeps_the_bar_until_release() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.mouse(Mouse::Down, (314., 40.));
+        mouse_exit(&mut w);
+        let before = w.bounds("last")[1];
+        w.mouse(Mouse::Move, (330., 80.));
+        w.wait(Duration::from_millis(1000));
+        assert!(w.bounds("last")[1] < before);
+        assert_eq!(bar(&mut w).unwrap().background.as_solid().unwrap().a, 0.60);
+        w.mouse(Mouse::Up, (330., 80.));
+        w.wait(Duration::from_millis(1000));
+        assert!(bar(&mut w).is_none());
+    }
+
+    #[test]
     fn hover_holds_the_bar_then_starts_a_fresh_wait() {
         let mut w = scrolling(counter().1, counter().1);
         wheel(&mut w);
@@ -857,6 +933,88 @@ mod tests {
         assert!((alpha - 0.05).abs() < 0.006, "{alpha}");
         w.wait(Duration::from_millis(170));
         assert!(bar(&mut w).is_none());
+    }
+
+    #[test]
+    fn the_whole_strip_recovers_and_holds_the_bar() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.wait(Duration::from_millis(1000));
+        assert!(bar(&mut w).is_none());
+        w.mouse(Mouse::Move, (314., 145.));
+        assert!(bar(&mut w).is_some(), "below the thumb");
+        for x in [309., 319.] {
+            w.mouse(Mouse::Move, (x, 145.));
+            w.wait(Duration::from_millis(1000));
+            assert!(bar(&mut w).is_some(), "track margin at {x}");
+            assert_eq!(w.update(|w, cx| w.simulate_next_frame(cx)), 0);
+        }
+        w.mouse(Mouse::Move, (280., 145.));
+        w.wait(Duration::from_millis(1000));
+        assert!(bar(&mut w).is_none());
+    }
+
+    #[test]
+    fn a_faded_bar_has_extra_room_for_hover() {
+        let mut w = scrolling(counter().1, counter().1);
+        wheel(&mut w);
+        w.wait(Duration::from_millis(1000));
+        w.mouse(Mouse::Move, (289., 145.));
+        assert!(bar(&mut w).is_none());
+        w.mouse(Mouse::Move, (291., 145.));
+        assert!(bar(&mut w).is_some(), "within 24 points of the thumb axis");
+    }
+
+    fn under_bar() -> (TestWindow, Rc<Cell<usize>>) {
+        let (count, press) = counter();
+        let mut w = page(move |panes| {
+            ScrollArea::show(
+                &panes[0],
+                div()
+                    .w_full()
+                    .h(px(640.))
+                    .child(
+                        div().absolute().right(px(0.)).top(px(120.)).child(
+                            control("edge", Role::Button, "Edge", press.clone())
+                                .hover(|s| s.bg(color(0xFF112233)))
+                                .child(div().w(px(40.)).h(px(160.))),
+                        ),
+                    )
+                    .into_any_element(),
+            )
+        });
+        wheel(&mut w);
+        w.wait(Duration::from_millis(1000));
+        assert!(bar(&mut w).is_none());
+        (w, count)
+    }
+
+    #[test]
+    fn a_faded_thumb_passes_clicks_through() {
+        let (mut w, count) = under_bar();
+        w.click((314., 40.));
+        assert_eq!(count.get(), 1, "the hidden thumb took the click");
+    }
+
+    #[test]
+    fn only_the_visible_thumb_blocks_hover_and_clicks() {
+        let (mut w, count) = under_bar();
+        let hovered = |w: &mut TestWindow| {
+            w.update(|w, _| {
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.background.as_solid() == Some(color(0xFF112233)))
+            })
+        };
+        w.mouse(Mouse::Move, (314., 140.));
+        assert!(bar(&mut w).is_some(), "track under the pointer");
+        assert!(hovered(&mut w));
+        w.click((314., 140.));
+        assert_eq!(count.get(), 1);
+        w.mouse(Mouse::Move, (314., 40.));
+        assert!(!hovered(&mut w));
+        w.click((314., 40.));
+        assert_eq!(count.get(), 1);
     }
 
     #[test]
@@ -985,6 +1143,36 @@ mod tests {
         let tree = w.tree();
         assert_eq!(tree.find("Button", "One").description, "Hint More help");
         assert!(tree.find("Button", "Reset").description.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_window_hides_the_tooltip() {
+        check_tooltip_exit(mouse_exit);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn losing_window_hover_hides_the_tooltip_without_an_exit_event() {
+        check_tooltip_exit(lose_window_hover);
+    }
+
+    fn check_tooltip_exit(leave: fn(&mut TestWindow)) {
+        let mut w = page(|_| tooltip("Open settings", button("Link", counter().1)));
+        let visible = |w: &mut TestWindow| {
+            w.update(|w, _| {
+                crate::ui::testing::shapes(w)
+                    .iter()
+                    .any(|q| q.background.as_solid() == Some(color(0xFF616161).alpha(0.9)))
+            })
+        };
+        w.mouse(Mouse::Move, (5., 5.));
+        assert!(visible(&mut w));
+        leave(&mut w);
+        assert!(!visible(&mut w));
+        redraw_without_moving(&mut w);
+        assert!(!visible(&mut w));
+        w.mouse(Mouse::Move, (5., 5.));
+        assert!(visible(&mut w));
     }
 
     #[test]

@@ -4,9 +4,52 @@ use super::{
 };
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Global, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseMoveEvent, Pixels,
-    SharedString, Window, div, point, prelude::*, px,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseExitEvent, MouseMoveEvent,
+    Pixels, SharedString, Window, WindowId, div, point, prelude::*, px,
 };
+
+// GPUI keeps the last position after exit. Only a new move can restore hover.
+#[derive(Default)]
+struct Pointer(Option<WindowId>);
+impl Global for Pointer {}
+
+pub(super) fn pointer_inside(w: &Window, cx: &mut App) -> bool {
+    let pointer = cx.default_global::<Pointer>();
+    if pointer.0 != Some(w.window_handle().window_id()) {
+        return false;
+    }
+    // GPUI's Windows test window always reports false and has no hover
+    // simulator. On Mac, activation drives this flag even in tests.
+    #[cfg(all(test, target_os = "windows"))]
+    let hovered = w.is_window_active();
+    #[cfg(not(all(test, target_os = "windows")))]
+    let hovered = w.is_window_hovered();
+    if !hovered {
+        pointer.0 = None;
+    }
+    hovered
+}
+
+pub(super) fn track_pointer(w: &mut Window) {
+    w.on_mouse_event(|_: &MouseExitEvent, phase, w, cx| {
+        if phase.capture()
+            && cx.default_global::<Pointer>().0 == Some(w.window_handle().window_id())
+        {
+            cx.global_mut::<Pointer>().0 = None;
+            w.refresh();
+        }
+    });
+    w.on_mouse_event(|event: &MouseMoveEvent, phase, w, cx| {
+        if phase.capture()
+            && Bounds::new(Default::default(), w.viewport_size()).contains(&event.position)
+        {
+            let id = w.window_handle().window_id();
+            if cx.default_global::<Pointer>().0.replace(id) != Some(id) {
+                w.refresh();
+            }
+        }
+    });
+}
 
 #[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn tooltip(words: impl Into<SharedString>, child: AnyElement) -> AnyElement {
@@ -67,7 +110,8 @@ impl Element for Tooltip {
     ) -> Self::PrepaintState {
         self.child.prepaint(window, cx);
         let hit = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let visible = !window.last_input_was_keyboard()
+        let visible = pointer_inside(window, cx)
+            && !window.last_input_was_keyboard()
             && bounds
                 .intersect(&hit.content_mask.bounds)
                 .contains(&window.mouse_position());
@@ -116,6 +160,7 @@ impl Element for Tooltip {
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
+        track_pointer(window);
         let (hit, visible) = state.clone();
         window.on_mouse_event(move |_: &MouseMoveEvent, phase, w, _| {
             if phase.bubble() && hit.is_hovered(w) != visible {

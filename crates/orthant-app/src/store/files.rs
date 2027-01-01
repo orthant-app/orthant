@@ -1,6 +1,7 @@
 //! Keep an open handle to the validated parent, even across a lazy first save.
 use super::{check_file, confirmed_missing, folded, invalid, is_link};
 use crate::platform::storage::{Directory, same_file};
+use orthant_core::log::Sink;
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -18,6 +19,9 @@ pub(super) enum Step {
     Compare,
     Check,
     Replace,
+    MoveOut,
+    SwapBack,
+    NameDisplaced,
 }
 
 #[cfg(test)]
@@ -30,6 +34,8 @@ pub(super) struct GuardedFile {
     handle: File,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
+    #[cfg(test)]
+    pub(super) failures: Vec<Step>,
 }
 
 impl GuardedFile {
@@ -43,6 +49,8 @@ impl GuardedFile {
                         path,
                         #[cfg(test)]
                         fault: None,
+                        #[cfg(test)]
+                        failures: Vec::new(),
                     });
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -147,23 +155,19 @@ impl GuardedFile {
         {
             fault(&self.path)?;
         }
+        if self.failures.contains(&step) {
+            return Err(io::Error::other("injected"));
+        }
         Ok(())
     }
 
-    pub(super) fn keep(
-        &mut self,
-        bytes: Vec<u8>,
-        sequence: u64,
+    fn claim_backup<T>(
+        &self,
         reserved: &[PathBuf],
-    ) -> Result<(Snapshot, Option<String>), WriteError> {
-        let Some(old) = self.read_state().map_err(WriteError::Read)? else {
-            return self.atomic_write(bytes, None, sequence).map(|s| (s, None));
-        };
-        let dir = self.directory().map_err(WriteError::Read)?;
-        #[cfg(test)]
-        self.inject(Step::Create)?;
+        mut claim: impl FnMut(&OsStr) -> io::Result<T>,
+    ) -> io::Result<(String, T)> {
         let mut n = 1;
-        let (name, mut copy) = loop {
+        loop {
             let name = if n == 1 {
                 "state.old.json".into()
             } else {
@@ -173,14 +177,32 @@ impl GuardedFile {
                 n += 1;
                 continue;
             }
-            match dir.create_temp(OsStr::new(&name)) {
-                Ok(file) => break (name, file),
+            match claim(OsStr::new(&name)) {
+                Ok(file) => return Ok((name, file)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
+        }
+    }
+
+    pub(super) fn keep(
+        &mut self,
+        bytes: Vec<u8>,
+        sequence: u64,
+        reserved: &[PathBuf],
+        sink: &mut dyn Sink,
+    ) -> Result<Snapshot, WriteError> {
+        let Some(old) = self.read_state().map_err(WriteError::Read)? else {
+            return self.atomic_write(bytes, None, sequence);
         };
+        let dir = self.directory().map_err(WriteError::Read)?;
+        #[cfg(test)]
+        self.inject(Step::Create)?;
+        let (name, mut copy) = self.claim_backup(reserved, |leaf| dir.create_temp(leaf))?;
         let leaf = OsStr::new(&name);
-        let result = (|| {
+        let temp = temp_name(sequence);
+        let staged = OsStr::new(&temp);
+        let prepare = (|| {
             #[cfg(test)]
             self.inject(Step::Write)?;
             copy.write_all(&old.bytes)?;
@@ -193,12 +215,129 @@ impl GuardedFile {
             #[cfg(test)]
             self.inject(Step::Compare)?;
             verify_copy(check, &copy, &old.bytes)?;
-            self.write(&dir, bytes, Some(&old), sequence, Some((leaf, &copy)))
+            self.stage(&dir, bytes, Some(&old), &temp)
         })();
-        if result.is_err() {
+        let candidate = prepare.inspect_err(|_| remove_ours(&dir, leaf, &copy))?;
+        let exchange = self.exchange(&dir, &temp).map_err(|error| {
+            remove_ours(&dir, staged, &candidate.file);
             remove_ours(&dir, leaf, &copy);
+            self.check_destination(Some(&old))
+                .err()
+                .unwrap_or(WriteError::Write(error))
+        })?;
+
+        let displaced = if let Some(stuck) = exchange {
+            // Windows may have moved the old file without installing ours.
+            if !stuck.installed() {
+                remove_ours(&dir, staged, &candidate.file);
+            }
+            stuck
+        } else {
+            // There is no conditional rename. Inspect what was actually
+            // displaced before discarding it, even on a byte-for-byte swap.
+            let check_displaced = |expected: &Snapshot| match dir
+                .read(staged)
+                .and_then(|file| expected.matches(file))
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(WriteError::Changed),
+                Err(error) => Err(WriteError::Read(error)),
+            };
+            let checked = check_displaced(&old).and_then(|()| {
+                verify_copy(dir.read(leaf)?, &copy, &old.bytes).map_err(WriteError::Write)
+            });
+            let Err(error) = checked else {
+                remove_ours(&dir, staged, &old.file);
+                log_kept(sink, name);
+                return Ok(candidate);
+            };
+
+            let undo = (|| {
+                #[cfg(test)]
+                self.inject(Step::SwapBack)?;
+                self.check_destination(Some(&candidate))?;
+                self.exchange(&dir, &temp).map_err(WriteError::Write)
+            })();
+            match undo {
+                Ok(None) if check_displaced(&candidate).is_ok() => {
+                    remove_ours(&dir, staged, &candidate.file);
+                    remove_ours(&dir, leaf, &copy);
+                    return Err(error);
+                }
+                Ok(Some(stuck)) => {
+                    // A second interrupted replacement can leave both files out of place.
+                    if !stuck.installed() {
+                        self.preserve(&dir, &temp, Displaced::Temp, reserved, sink);
+                    }
+                    stuck
+                }
+                Ok(None) | Err(_) => Displaced::Temp,
+            }
+        };
+
+        // The original could not be put back. Keep both versions and
+        // report the outcome the next save will actually see.
+        log_kept(sink, name);
+        self.preserve(&dir, &temp, displaced, reserved, sink);
+        self.check_destination(Some(&candidate))?;
+        Ok(candidate)
+    }
+
+    // A failed exchange leaves both names intact. A stranded file needs
+    // recovery even when state.json already contains the new settings.
+    fn exchange(&self, dir: &Directory, temp: &str) -> io::Result<Option<Displaced>> {
+        #[cfg(windows)]
+        {
+            let scratch = scratch_name(temp);
+            let stuck = dir.exchange(
+                OsStr::new(temp),
+                OsStr::new(&scratch),
+                #[cfg(test)]
+                || self.inject(Step::MoveOut),
+            )?;
+            Ok(stuck.map(Displaced::Scratch))
         }
-        result.map(|snapshot| (snapshot, Some(name)))
+        #[cfg(target_os = "macos")]
+        {
+            dir.exchange(OsStr::new(temp))?;
+            #[cfg(test)]
+            if self.inject(Step::MoveOut).is_err() {
+                return Ok(Some(Displaced::Temp));
+            }
+            Ok(None)
+        }
+    }
+
+    fn preserve(
+        &self,
+        dir: &Directory,
+        temp: &str,
+        displaced: Displaced,
+        reserved: &[PathBuf],
+        sink: &mut dyn Sink,
+    ) {
+        let result = self.claim_backup(reserved, |to| {
+            #[cfg(test)]
+            self.inject(Step::NameDisplaced)?;
+            match &displaced {
+                Displaced::Temp => dir.move_new(OsStr::new(temp), to),
+                #[cfg(windows)]
+                Displaced::Scratch(stuck) => stuck.move_new(dir, to),
+            }
+        });
+        let name = match result {
+            Ok((name, ())) => name,
+            Err(_) => match &displaced {
+                Displaced::Temp => temp.to_owned(),
+                #[cfg(windows)]
+                Displaced::Scratch(stuck) => stuck.previous.display().to_string(),
+            },
+        };
+        #[cfg(windows)]
+        if let Displaced::Scratch(stuck) = displaced {
+            stuck.finish();
+        }
+        log_kept(sink, name);
     }
 
     pub(super) fn atomic_write(
@@ -209,79 +348,81 @@ impl GuardedFile {
     ) -> Result<Snapshot, WriteError> {
         let dir = self.ensure_parent()?;
         self.check_destination(previous)?;
-        self.write(&dir, bytes, previous, sequence, None)
+        let name = temp_name(sequence);
+        let candidate = self.stage(&dir, bytes, previous, &name)?;
+        let temp = OsStr::new(&name);
+        if let Err(error) = dir.commit(temp, previous.is_some()) {
+            remove_ours(&dir, temp, &candidate.file);
+            self.check_destination(previous)?;
+            return Err(error.into());
+        }
+        Ok(candidate)
     }
 
-    fn write(
+    fn stage(
         &self,
         dir: &Directory,
         bytes: Vec<u8>,
         previous: Option<&Snapshot>,
-        sequence: u64,
-        backup: Option<(&OsStr, &File)>,
+        name: &str,
     ) -> Result<Snapshot, WriteError> {
-        let name = format!("state.json.tmp.{}.{sequence}", std::process::id());
-        let temp = OsStr::new(&name);
+        let temp = OsStr::new(name);
         let mut file = dir.create_temp(temp)?;
-        let stage = (|| {
+        let stage = (|| -> Result<Snapshot, WriteError> {
             file.write_all(&bytes)?;
             file.flush()?;
             file.sync_all()?;
             let candidate = dir.read(temp)?;
             check_open_file(&candidate)?;
             if !same_file(&file, &candidate)? {
-                return Err(invalid("temporary state file changed"));
+                return Err(invalid("temporary state file changed").into());
             }
             #[cfg(windows)]
             let candidate = crate::platform::storage::identity_handle(
                 &self.path.with_file_name(temp),
                 &candidate,
             )?;
-            Ok(Snapshot {
-                file: candidate,
-                bytes,
-            })
-        })();
-        let candidate = stage.inspect_err(|_| remove_ours(dir, temp, &file))?;
-        drop(file);
-        let result = (|| {
             #[cfg(test)]
             self.inject(Step::Check)?;
             self.check_destination(previous)?;
             #[cfg(test)]
             self.inject(Step::Replace)?;
-            if let (Some(old), Some((leaf, copy))) = (previous, backup) {
-                dir.exchange(temp).map_err(|error| {
-                    self.check_destination(previous)
-                        .err()
-                        .unwrap_or(WriteError::Write(error))
-                })?;
-                // There is no conditional rename. Inspect what was actually
-                // displaced before discarding it, even on a byte-for-byte swap.
-                let checked = match dir.read(temp).and_then(|file| old.matches(file)) {
-                    Ok(true) => dir
-                        .read(leaf)
-                        .and_then(|file| verify_copy(file, copy, &old.bytes))
-                        .map_err(WriteError::Write),
-                    Ok(false) => Err(WriteError::Changed),
-                    Err(error) => Err(WriteError::Read(error)),
-                };
-                if let Err(error) = checked {
-                    if self.check_destination(Some(&candidate)).is_ok() {
-                        dir.exchange(temp)?;
-                    }
-                    return Err(error);
-                }
-                remove_ours(dir, temp, &old.file);
-            } else if let Err(error) = dir.commit(temp, previous.is_some()) {
-                self.check_destination(previous)?;
-                return Err(error.into());
-            }
-            Ok(())
+            Ok(Snapshot {
+                file: candidate,
+                bytes,
+            })
         })();
-        result.inspect_err(|_| remove_ours(dir, temp, &candidate.file))?;
-        Ok(candidate)
+        stage.inspect_err(|_| remove_ours(dir, temp, &file))
     }
+}
+
+enum Displaced {
+    Temp,
+    #[cfg(windows)]
+    Scratch(crate::platform::storage::Stranded),
+}
+
+impl Displaced {
+    fn installed(&self) -> bool {
+        match self {
+            Self::Temp => true,
+            #[cfg(windows)]
+            Self::Scratch(stuck) => stuck.installed,
+        }
+    }
+}
+
+fn log_kept(sink: &mut dyn Sink, name: String) {
+    sink.line("store: kept", &[("file", name)]);
+}
+
+fn temp_name(sequence: u64) -> String {
+    format!("state.json.tmp.{}.{sequence}", std::process::id())
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn scratch_name(temp: &str) -> String {
+    format!("{temp}.swap")
 }
 
 fn verify_copy(mut file: File, copy: &File, expected: &[u8]) -> io::Result<()> {

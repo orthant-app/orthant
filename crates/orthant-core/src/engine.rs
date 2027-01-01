@@ -339,6 +339,9 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         if self.notice != notice {
             self.notice = notice;
             self.announce_notice = notice.is_some();
+            if notice.is_none() {
+                self.settings_after_grant = false;
+            }
             let name = notice.map_or("none", |n| n.problem.name());
             sink.line("store:", &[("notice", name.into())]);
         }
@@ -437,7 +440,8 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
                     }
                     Ok(Reread::Nothing) => {
                         host.adopt_reread();
-                        self.dirty = self.unsaved();
+                        // A refused save can also carry first-launch records.
+                        self.dirty |= self.unsaved();
                         self.set_notice(None, sink);
                         self.flush(host, sink);
                     }
@@ -637,10 +641,10 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             if trusted {
                 if self.settings_after_grant {
                     self.settings_after_grant = false;
-                    self.show(Shown::Settings(Tab::General), host, sink);
-                    return;
-                }
-                if !self.state.onboarding.onboarded {
+                    if !matches!(self.shown, Some(Shown::Settings(_))) {
+                        self.show(Shown::Settings(Tab::General), host, sink);
+                    }
+                } else if !self.state.onboarding.onboarded {
                     self.show(Shown::Ready, host, sink);
                 }
                 if self.shown.is_some() {
@@ -1334,6 +1338,16 @@ mod tests {
     }
 
     impl Rig {
+        fn untrusted_problem(problem: StoreProblem) -> Self {
+            let mut r = Rig::new(Mac);
+            r.host.trusted = false;
+            r.engine.launch.problem = Some(problem);
+            r.host.save_problem = Some(problem);
+            r.start();
+            assert_eq!(r.shown(), Some(Shown::Permission));
+            r
+        }
+
         fn problem(problem: StoreProblem) -> Self {
             let mut r = Rig::new(Mac);
             r.engine.state.onboarding.onboarded = true;
@@ -1500,13 +1514,27 @@ mod tests {
                     assert!(r.host.saved.is_empty());
                     assert_eq!(r.message(), None);
 
-                    let mut r = setup();
-                    r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
-                    r.answer(action);
-                    r.host.reread = Some(Err(problem));
-                    r.answer(UseSaved);
-                    r.check_notice(problem, Offer, true);
-                    assert_eq!(r.general().rows.value, 7);
+                    for second in [Ok(Reread::Nothing), Err(problem), Err(other)] {
+                        let mut r = setup();
+                        let edited = r.engine.state.clone();
+                        r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+                        r.answer(action);
+                        r.check_notice(problem, AskUseSaved, false);
+                        r.host.reread = Some(second.clone());
+                        r.host.calls.clear();
+                        r.answer(UseSaved);
+                        if let Err(error) = second {
+                            r.check_notice(error, Offer, error == problem);
+                            assert!(r.host.saved.is_empty());
+                            assert!(r.host.calls.starts_with(&["read", "adopt"]));
+                        } else {
+                            assert_eq!(r.message(), None);
+                            assert_eq!(r.host.saved, std::slice::from_ref(&edited));
+                            assert!(r.host.calls.starts_with(&["read", "adopt", "save"]));
+                        }
+                        assert_eq!(r.engine.state, edited);
+                        assert_eq!(r.general().rows.value, 7);
+                    }
                 }
             }
             for problem in [Changed, ImportFailed, Damaged, Newer] {
@@ -1604,11 +1632,94 @@ mod tests {
                 } else {
                     assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
                     assert!(r.engine.state.onboarding.onboarded);
-                    assert_eq!(r.host.said, [r.message().unwrap()]);
+                    let mut expected = vec![r.message().unwrap()];
+                    if !trusted {
+                        expected.push("Permission granted\nOrthantDev is ready");
+                    }
+                    assert_eq!(r.host.said, expected);
                 }
                 r.check_notice(problem, NoticeStep::Offer, false);
             }
         }
+    }
+
+    #[test]
+    fn a_resolved_load_problem_never_reopens_settings_on_grant() {
+        use NoticeAction::*;
+        use StoreProblem::*;
+        for action in [TryAgain, ImportAgain, UseSaved, Keep, AskKeep] {
+            for permission in [false, true] {
+                let mut r = Rig::untrusted_problem(match action {
+                    ImportAgain | Keep => ImportFailed,
+                    AskKeep => Damaged,
+                    _ => CannotOpen,
+                });
+                r.tray(TrayAction::Settings);
+                r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+                match action {
+                    TryAgain => {}
+                    ImportAgain => r.host.reread = Some(Ok(Reread::Imported(r.recovered()))),
+                    UseSaved => {
+                        r.step(Number::Rows, true);
+                        r.answer(TryAgain);
+                        r.check_notice(CannotOpen, NoticeStep::AskUseSaved, false);
+                    }
+                    Keep => r.answer(AskKeep),
+                    AskKeep => r.host.reread = Some(Ok(Reread::Nothing)),
+                    Cancel => unreachable!(),
+                }
+                r.answer(action);
+                assert_eq!(r.message(), None);
+                if permission {
+                    // An unrelated later failure must not revive the launch request.
+                    r.host.save_problem = Some(SaveFailed);
+                    r.step(Number::Rows, true);
+                    r.event(NativeEvent::SaveDue);
+                    r.check_notice(SaveFailed, NoticeStep::Offer, false);
+                    r.tray(TrayAction::EnableAccessibility);
+                } else {
+                    r.close();
+                }
+                r.host.said.clear();
+                r.host.trusted = true;
+                r.event(NativeEvent::AccessibilityPollTick);
+                assert_eq!(r.shown(), None, "{action:?} {permission}");
+                assert_eq!(r.host.said.len(), usize::from(permission));
+            }
+        }
+    }
+
+    #[test]
+    fn finding_nothing_saves_only_what_is_owed() {
+        use StoreProblem::CannotOpen;
+        for prompted in [false, true] {
+            let mut r = Rig::untrusted_problem(CannotOpen);
+            if prompted {
+                r.ui(UiEvent::OpenAccessibility);
+            }
+            r.tray(TrayAction::Settings);
+            let records = r.engine.state.onboarding;
+            assert!(records.onboarding_started);
+            assert_eq!(records.accessibility_prompted, prompted);
+            assert_eq!(r.host.saved.len(), 1 + usize::from(prompted));
+            r.host.saved.clear();
+            r.host.reread = Some(Ok(Reread::Nothing));
+            r.answer(NoticeAction::TryAgain);
+            assert_eq!(r.message(), None);
+            assert_eq!(r.host.saved, [r.engine.state.clone()]);
+            assert_eq!(r.host.saved[0].onboarding, records);
+            r.close();
+            r.event(NativeEvent::QuitRequested);
+            assert_eq!(r.host.saved.len(), 1);
+        }
+
+        let mut r = Rig::problem(CannotOpen);
+        r.host.reread = Some(Ok(Reread::Nothing));
+        r.answer(NoticeAction::TryAgain);
+        assert_eq!(r.message(), None);
+        r.close();
+        r.event(NativeEvent::QuitRequested);
+        assert!(r.host.saved.is_empty());
     }
 
     #[test]
@@ -2248,6 +2359,21 @@ mod tests {
 
     #[test]
     fn a_grant_is_announced() {
+        for tab in [Tab::About, Tab::General] {
+            let mut r = Rig::untrusted_problem(StoreProblem::Damaged);
+            r.tray(TrayAction::Settings);
+            r.ui(UiEvent::Tab(tab));
+            assert_eq!(r.host.said, [r.message().unwrap()]);
+            let showing = r.host.window.as_ref().unwrap().showing;
+            r.host.said.clear();
+            r.host.trusted = true;
+            r.event(NativeEvent::AccessibilityPollTick);
+            r.event(NativeEvent::AccessibilityPollTick);
+            assert_eq!(r.shown(), Some(Shown::Settings(tab)));
+            assert_eq!(r.host.window.as_ref().unwrap().showing, showing);
+            assert_eq!(r.host.said, ["Permission granted\nOrthantDev is ready"]);
+        }
+
         for onboarded in [false, true] {
             for before in [
                 Some(Shown::Permission),

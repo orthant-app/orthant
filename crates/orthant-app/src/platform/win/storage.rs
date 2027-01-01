@@ -50,6 +50,26 @@ pub(crate) struct Directory {
     _parents: Vec<File>,
 }
 
+// ReplaceFile has moved the destination but the backup could not leave
+// the private directory. Keep that directory pinned until recovery finishes.
+pub(crate) struct Stranded {
+    pub(crate) installed: bool,
+    pub(crate) previous: PathBuf,
+    scratch: Directory,
+}
+
+impl Stranded {
+    pub(crate) fn move_new(&self, dir: &Directory, to: &OsStr) -> io::Result<()> {
+        move_new(&self.scratch.path.join("previous"), &dir.path.join(to))
+    }
+
+    pub(crate) fn finish(self) {
+        let path = self.scratch.path.clone();
+        drop(self);
+        let _ = fs::remove_dir(path);
+    }
+}
+
 impl Directory {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         // Exclude delete sharing on every component for the operation. This
@@ -108,15 +128,25 @@ impl Directory {
         move_new(&from, &to)
     }
 
-    // Reserve a private namespace for the backup. ReplaceFile may overwrite
-    // an existing backup, so never pass it an unreserved sibling name.
-    pub(crate) fn exchange(&self, temp: &OsStr) -> io::Result<()> {
+    pub(crate) fn move_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        move_new(&self.path.join(from), &self.path.join(to))
+    }
+
+    // ReplaceFileW uses two renames. A crash between them leaves state.json
+    // missing, with its contents in the checked copy and the private backup.
+    pub(crate) fn exchange(
+        &self,
+        temp: &OsStr,
+        scratch_name: &OsStr,
+        #[cfg(test)] before_move: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Option<Stranded>> {
         let state = self.path.join("state.json");
         let replacement = self.path.join(temp);
-        let scratch = replacement.with_extension("swap");
+        // ReplaceFile may overwrite an existing backup.
+        let scratch = self.path.join(scratch_name);
         fs::create_dir(&scratch)?;
         let result = (|| {
-            let _guard = Self::open(&scratch)?;
+            let guard = Self::open(&scratch)?;
             let backup = scratch.join("previous");
             let to = wide(&state);
             let from = wide(&replacement);
@@ -133,20 +163,34 @@ impl Directory {
                     None,
                 )
             };
+            let installed = replaced.is_ok();
             if let Err(error) = replaced {
                 // A partial failure can leave the original at the backup
                 // path. Never overwrite a newly arrived file to restore it.
                 if error.code()
-                    == windows::Win32::Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.to_hresult()
+                    != windows::Win32::Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2.to_hresult()
+                    || move_new(&backup, &state).is_ok()
                 {
-                    let _ = move_new(&backup, &state);
+                    return Err(io::Error::other(error));
                 }
-                return Err(io::Error::other(error));
+            } else {
+                #[cfg(test)]
+                let moved = before_move().and_then(|()| move_new(&backup, &replacement));
+                #[cfg(not(test))]
+                let moved = move_new(&backup, &replacement);
+                if moved.is_ok() {
+                    return Ok(None);
+                }
             }
-            move_new(&backup, &replacement)
+            Ok(Some(Stranded {
+                installed,
+                previous: Path::new(scratch_name).join("previous"),
+                scratch: guard,
+            }))
         })();
-        // A nonempty scratch directory holds the only displaced file.
-        let _ = fs::remove_dir(scratch);
+        if !matches!(result, Ok(Some(_))) {
+            let _ = fs::remove_dir(scratch);
+        }
         result
     }
 
@@ -167,5 +211,14 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
             MOVE_FILE_FLAGS(0),
         )
     }
-    .map_err(io::Error::other)
+    .map_err(|error| {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        if error.code() == ERROR_ALREADY_EXISTS.to_hresult()
+            || error.code() == ERROR_FILE_EXISTS.to_hresult()
+        {
+            io::ErrorKind::AlreadyExists.into()
+        } else {
+            io::Error::other(error)
+        }
+    })
 }

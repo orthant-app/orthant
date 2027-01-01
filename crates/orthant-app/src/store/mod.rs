@@ -535,15 +535,12 @@ impl Store {
             .and_then(|bytes| {
                 self.paths
                     .state_file
-                    .keep(bytes, sequence, &self.paths.reserved)
+                    .keep(bytes, sequence, &self.paths.reserved, sink)
             });
         match result {
-            Ok((snapshot, copy)) => {
+            Ok(snapshot) => {
                 self.snapshot = Some(snapshot);
                 self.problem = None;
-                if let Some(name) = copy {
-                    sink.line("store: kept", &[("file", name)]);
-                }
                 Ok(())
             }
             Err(error) => {
@@ -1398,6 +1395,213 @@ mod tests {
         );
         assert_eq!(store.problem(), Some(StoreProblem::CannotOpen));
         assert!(store.state_file().is_dir());
+    }
+
+    #[test]
+    fn a_failed_swap_back_keeps_both_versions() {
+        check_stranded_file(files::Step::SwapBack, false);
+    }
+
+    #[test]
+    fn a_failed_move_out_keeps_both_versions() {
+        check_stranded_file(files::Step::MoveOut, false);
+    }
+
+    #[test]
+    fn an_unmovable_file_is_named_in_the_log_and_never_reused() {
+        check_stranded_file(files::Step::MoveOut, true);
+        check_stranded_file(files::Step::SwapBack, true);
+    }
+
+    fn check_stranded_file(step: files::Step, cannot_name: bool) {
+        use files::Step::*;
+        let fixture = Fixture::new();
+        let mut store = damaged(&fixture);
+        let dir = fixture.0.join("dev");
+        fs::write(dir.join("state.old-2.json"), "occupied").unwrap();
+        store.paths.state_file.fault = Some((Replace, |path| fs::write(path, "last write")));
+        store.paths.state_file.failures.push(step);
+        let mut displaced = PathBuf::from("state.old-3.json");
+        if cannot_name {
+            store.paths.state_file.failures.push(NameDisplaced);
+            let temp = format!("state.json.tmp.{}.0", std::process::id());
+            displaced = if cfg!(windows) && step == MoveOut {
+                PathBuf::from(format!("{temp}.swap")).join("previous")
+            } else {
+                temp.into()
+            };
+        }
+        let mut log = vec![];
+        let state = custom_state();
+        let new = serde_json::to_vec(&encode_state(&state)).unwrap();
+        let answer = store.keep(&state, &mut log);
+        assert_eq!(fs::read(store.state_file()).unwrap(), new);
+        assert_eq!(answer, Ok(()), "{step:?} {cannot_name}");
+        assert_eq!(store.problem(), None);
+        let check_files = || {
+            assert_eq!(fs::read(dir.join("state.old.json")).unwrap(), b"damaged");
+            assert_eq!(fs::read(dir.join("state.old-2.json")).unwrap(), b"occupied");
+            assert_eq!(fs::read(dir.join(&displaced)).unwrap(), b"last write");
+        };
+        assert_eq!(
+            log,
+            [
+                "[orthant] store: kept file=state.old.json".to_string(),
+                format!("[orthant] store: kept file={}", displaced.display()),
+            ]
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        check_files();
+        let (reopened, loaded, report) = fixture.load(None, &mut vec![]);
+        assert_eq!(report, LoadReport::Loaded);
+        assert_eq!(reopened.problem(), None);
+        assert_eq!(loaded, state);
+        store.paths.state_file.fault = None;
+        store.paths.state_file.failures.clear();
+        let mut next = state.clone();
+        next.settings.grid_rows = 8;
+        assert_eq!(store.save(&next, &mut vec![]), Ok(true));
+        assert_eq!(store.keep(&state, &mut vec![]), Ok(()));
+        assert_eq!(fixture.load(None, &mut vec![]).1, state);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+        check_files();
+    }
+
+    #[test]
+    fn temporary_names_from_an_earlier_run_never_block_the_next_attempt() {
+        let fixture = Fixture::new();
+        let mut store = damaged(&fixture);
+        let dir = fixture.0.join("dev");
+        let prefix = format!("state.json.tmp.{}", std::process::id());
+        let temp = dir.join(format!("{prefix}.0"));
+        let scratch = dir.join(files::scratch_name(&format!("{prefix}.0")));
+        fs::write(&temp, "unfinished").unwrap();
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("previous"), "previous").unwrap();
+        let mut log = vec![];
+        assert_eq!(
+            store.keep(&custom_state(), &mut log),
+            Err(StoreProblem::Damaged)
+        );
+        assert_eq!(store.problem(), Some(StoreProblem::Damaged));
+        assert_eq!(fs::read(store.state_file()).unwrap(), b"damaged");
+        assert!(log.is_empty());
+        assert!(
+            !dir.join(files::scratch_name(&format!("{prefix}.1")))
+                .exists()
+        );
+        assert_eq!(store.keep(&custom_state(), &mut log), Ok(()));
+        assert_eq!(store.problem(), None);
+        assert_eq!(fixture.load(None, &mut vec![]).1, custom_state());
+        assert_eq!(fs::read(temp).unwrap(), b"unfinished");
+        assert_eq!(fs::read(scratch.join("previous")).unwrap(), b"previous");
+        assert_eq!(fs::read(dir.join("state.old.json")).unwrap(), b"damaged");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 4);
+        assert_eq!(log, ["[orthant] store: kept file=state.old.json"]);
+    }
+
+    #[test]
+    fn a_failed_move_reports_what_now_occupies_the_destination() {
+        use StoreProblem::*;
+        for problem in [Changed, CannotOpen] {
+            let fixture = Fixture::new();
+            let mut store = damaged(&fixture);
+            let dir = fixture.0.join("dev");
+            store.paths.state_file.fault = Some((
+                files::Step::MoveOut,
+                if problem == Changed {
+                    |path| fs::write(path, r#"{"schemaVersion":2}"#)
+                } else {
+                    |path| {
+                        fs::remove_file(path)?;
+                        fs::create_dir(path)
+                    }
+                },
+            ));
+            store.paths.state_file.failures.push(files::Step::MoveOut);
+            let mut log = vec![];
+            assert_eq!(store.keep(&custom_state(), &mut log), Err(problem));
+            assert_eq!(store.problem(), Some(problem));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+            assert_eq!(fs::read(dir.join("state.old.json")).unwrap(), b"damaged");
+            assert_eq!(fs::read(dir.join("state.old-2.json")).unwrap(), b"damaged");
+            assert_eq!(
+                log,
+                [
+                    "[orthant] store: kept file=state.old.json",
+                    "[orthant] store: kept file=state.old-2.json",
+                ]
+            );
+            let (reopened, _, report) = fixture.load(None, &mut vec![]);
+            assert_eq!(report, LoadReport::WriteProtected);
+            if problem == Changed {
+                assert_eq!(
+                    fs::read(store.state_file()).unwrap(),
+                    br#"{"schemaVersion":2}"#
+                );
+                assert_eq!(reopened.problem(), Some(Newer));
+            } else {
+                assert!(store.state_file().is_dir());
+                assert_eq!(reopened.problem(), Some(CannotOpen));
+                fs::remove_dir(store.state_file()).unwrap();
+                fs::write(store.state_file(), "restored").unwrap();
+            }
+            store.paths.state_file.fault = None;
+            store.paths.state_file.failures.clear();
+            assert_eq!(store.keep(&custom_state(), &mut vec![]), Ok(()));
+            assert_eq!(fixture.load(None, &mut vec![]).1, custom_state());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_editor_denying_delete_sharing_prevents_keep_until_closed() {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt, sync::Mutex};
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        static EDITOR: Mutex<Option<fs::File>> = Mutex::new(None);
+        fn edit(path: &Path) -> io::Result<()> {
+            let mut file = fs::File::options()
+                .write(true)
+                .truncate(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+                .open(path)?;
+            file.write_all(b"last write")?;
+            *EDITOR.lock().unwrap() = Some(file);
+            Ok(())
+        }
+
+        for late in [true, false] {
+            let fixture = Fixture::new();
+            let mut store = damaged(&fixture);
+            let problem = if late {
+                store.paths.state_file.fault = Some((files::Step::Replace, edit));
+                StoreProblem::Changed
+            } else {
+                edit(store.state_file()).unwrap();
+                StoreProblem::Damaged
+            };
+            let dir = fixture.0.join("dev");
+            let mut log = vec![];
+            let answer = store.keep(&custom_state(), &mut log);
+            let editor = EDITOR.lock().unwrap().take().unwrap();
+            assert_eq!(answer, Err(problem));
+            assert_eq!(store.problem(), Some(problem));
+            assert_eq!(fs::read(store.state_file()).unwrap(), b"last write");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            assert!(log.is_empty());
+            let (reopened, _, report) = fixture.load(None, &mut vec![]);
+            assert_eq!(report, LoadReport::WriteProtected);
+            assert_eq!(reopened.problem(), Some(StoreProblem::Damaged));
+            drop(editor);
+            store.paths.state_file.fault = None;
+            assert_eq!(store.keep(&custom_state(), &mut log), Ok(()));
+            assert_eq!(store.problem(), None);
+            assert_eq!(fs::read(dir.join("state.old.json")).unwrap(), b"last write");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+            assert_eq!(log, ["[orthant] store: kept file=state.old.json"]);
+            assert_eq!(fixture.load(None, &mut vec![]).1, custom_state());
+        }
     }
 
     #[test]

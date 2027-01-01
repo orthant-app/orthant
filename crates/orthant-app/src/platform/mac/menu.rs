@@ -76,7 +76,7 @@ mod tests {
         testing::{Mouse, TestWindow},
         text_field::TextField,
     };
-    use gpui::{Action, AsKeystroke, ClipboardItem, Focusable, Keystroke};
+    use gpui::{Action, AsKeystroke, ClipboardItem, EntityInputHandler, Focusable, Keystroke};
     use orthant_core::languages::Lang;
 
     const EN: Strings = Strings {
@@ -201,5 +201,63 @@ mod tests {
         available(&mut view, false);
         run(&mut view, *cut);
         assert_eq!(text(&mut view), "abc");
+    }
+
+    fn bound_field() -> TestWindow {
+        TestWindow::open((420., 260.), |w, cx| {
+            bind(cx, async_channel::unbounded().0);
+            let field = TextField::new("", "Name", EN, cx);
+            field.focus_handle(cx).focus(w, cx);
+            field
+        })
+    }
+
+    #[test]
+    fn bound_paste_and_undo_act_once() {
+        let mut view = bound_field();
+        view.type_text("a");
+        view.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("x".into())));
+        view.press("cmd-v");
+        assert_eq!(view.tree().find("TextInput", "Name").value, "ax");
+        view.press("cmd-z");
+        assert_eq!(view.tree().find("TextInput", "Name").value, "a");
+    }
+
+    #[test]
+    fn cut_finishes_composition_before_editing_from_menu_or_key() {
+        for from_menu in [true, false] {
+            let mut view = bound_field();
+            let field = view.update(|w, cx| {
+                let field = w.root::<TextField>().unwrap().unwrap();
+                field.update(cx, |f, cx| {
+                    f.replace_and_mark_text_in_range(None, "ni", Some(0..2), w, cx);
+                    assert_eq!(f.marked_text_range(w, cx), Some(0..2));
+                });
+                field
+            });
+            if from_menu {
+                let MenuItem::Action { name, action, .. } = &menus(EN)[1].items[2] else {
+                    panic!("expected Cut");
+                };
+                assert_eq!(name.as_ref(), "Cut");
+                view.update(|w, cx| w.dispatch_action(action.boxed_clone(), cx));
+            } else {
+                view.press("cmd-x");
+            }
+            view.update(|w, cx| {
+                field.update(cx, |f, cx| {
+                    assert!(f.marked_text_range(w, cx).is_none());
+                    assert!(f.accepts_text_input(w, cx));
+                    assert_eq!(f.text(), "");
+                    assert_eq!(
+                        cx.read_from_clipboard().unwrap().text().as_deref(),
+                        Some("ni")
+                    );
+                });
+            });
+            // Undo restores the completed text only if Cut was a separate edit.
+            view.press("cmd-z");
+            assert_eq!(view.tree().find("TextInput", "Name").value, "ni");
+        }
     }
 }

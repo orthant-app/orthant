@@ -170,6 +170,7 @@ pub enum NativeEvent {
     KeyboardLayoutChanged,
     AppearanceChanged,
     AccessibilityPollTick,
+    Reopen,
     QuitRequested,
     /// A registered chord, by its id.
     Hotkey {

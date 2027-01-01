@@ -6,9 +6,9 @@
 //! `OnDisplayChange` (`windows_overlay_set.cpp:771`). A panel's own
 //! `WM_DPICHANGED` is the panel subclass's (`subclass.rs`).
 //!
-//! The app has no main window, and its hotkey window is message-only, which
+//! The settings window is created on demand. The hotkey window is message-only, which
 //! no broadcast reaches. So [`DisplayWatch`] is a window of the app's own
-//! for these broadcasts and the installer's registered quit request:
+//! for these broadcasts, the installer's quit request and second launches:
 //! top-level, never shown, not GPUI's and not an
 //! overlay panel, so it is no override of anything and is in every mode.
 //! It also forwards any `WM_INPUTLANGCHANGE` it receives. A layout change in
@@ -41,7 +41,11 @@ pub use win32::DisplayWatch;
 mod win32 {
     use super::super::event_window::EventWindow;
     use super::reason_for;
-    use crate::platform::NativeEvent;
+    use crate::platform::{
+        NativeEvent,
+        single_instance::{WATCH_CLASS, reopen_message},
+    };
+    use orthant_core::identity::AppIdentity;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -49,7 +53,7 @@ mod win32 {
         RegisterClassW, RegisterWindowMessageW, WM_INPUTLANGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::{HSTRING, w};
+    use windows::core::HSTRING;
 
     type Events = async_channel::Sender<NativeEvent>;
 
@@ -66,6 +70,9 @@ mod win32 {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if EventWindow::request_reopen(hwnd, msg) {
+            return LRESULT(0);
+        }
         if EventWindow::request_quit(hwnd, msg, || {
             // SAFETY: this watch and the tray menu share the UI thread.
             // EndMenu only dismisses the calling thread's active menu.
@@ -84,11 +91,37 @@ mod win32 {
     }
 
     impl DisplayWatch {
+        pub fn for_identity(events: Events, identity: &AppIdentity) -> Result<Self, String> {
+            Self::create(
+                events,
+                WATCH_CLASS,
+                identity.display_name,
+                identity.win_quit_message,
+            )
+        }
+
+        #[cfg(test)]
         pub fn new(events: Events, quit_message: &str) -> Result<Self, String> {
-            let class = w!("OrthantDisplays");
+            Self::create(events, WATCH_CLASS, quit_message, quit_message)
+        }
+
+        pub(super) fn create(
+            events: Events,
+            class: &str,
+            name: &str,
+            quit_message: &str,
+        ) -> Result<Self, String> {
+            let class = HSTRING::from(class);
             // SAFETY: names are NUL-terminated and the hidden window is
             // owned by EventWindow on this thread, including on filter error.
             unsafe {
+                let reopen_msg = reopen_message(name);
+                if reopen_msg == 0 {
+                    return Err(format!(
+                        "RegisterWindowMessageW: {}",
+                        windows::core::Error::from_thread()
+                    ));
+                }
                 let quit_msg = RegisterWindowMessageW(&HSTRING::from(quit_message));
                 if quit_msg == 0 {
                     return Err(format!(
@@ -101,7 +134,7 @@ mod win32 {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(watch_proc),
                     hInstance: hinstance.into(),
-                    lpszClassName: class,
+                    lpszClassName: windows::core::PCWSTR(class.as_ptr()),
                     ..Default::default()
                 };
                 // 0 when already registered (a second watch), which is fine.
@@ -110,8 +143,8 @@ mod win32 {
                 // never activated, never on the taskbar.
                 let hwnd = CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    class,
-                    w!(""),
+                    &class,
+                    &HSTRING::from(name),
                     WS_POPUP,
                     0,
                     0,
@@ -123,10 +156,12 @@ mod win32 {
                     None,
                 )
                 .map_err(|e| format!("CreateWindowExW: {e}"))?;
-                let window = EventWindow::new(hwnd, events, quit_msg);
-                // A normal installer can ask an elevated agent to exit.
-                ChangeWindowMessageFilterEx(hwnd, quit_msg, MSGFLT_ALLOW, None)
-                    .map_err(|e| format!("ChangeWindowMessageFilterEx: {e}"))?;
+                let window = EventWindow::with_messages(hwnd, events, quit_msg, reopen_msg);
+                // An ordinary installer or second launch can reach an elevated agent.
+                for message in [quit_msg, reopen_msg] {
+                    ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, None)
+                        .map_err(|e| format!("ChangeWindowMessageFilterEx: {e}"))?;
+                }
                 Ok(DisplayWatch { _window: window })
             }
         }
@@ -140,6 +175,63 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_second_copy_asks_only_its_own_kind() {
+        use crate::platform::{NativeEvent, single_instance::ask_to_reopen};
+        use orthant_core::identity::AppIdentity;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterWindowMessageW, SendMessageW,
+        };
+        use windows::core::HSTRING;
+
+        let identity = AppIdentity {
+            display_name: format!("OrthantWatchTest-{}", std::process::id()).leak(),
+            ..AppIdentity::dev()
+        };
+        let (tx, rx) = async_channel::unbounded();
+        let watch = DisplayWatch::for_identity(tx.clone(), &identity).unwrap();
+        let other = DisplayWatch::new(tx.clone(), "OrthantWatchOtherQuit").unwrap();
+        // This process owns the decoy. Its unique test title cannot match a running app.
+        let legacy = DisplayWatch::create(
+            tx,
+            "FLUTTER_RUNNER_WIN32_WINDOW",
+            identity.display_name,
+            "OrthantTestLegacyQuit",
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(
+            crate::second_copy(&identity, &mut lines),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(lines, ["[orthant] instance: already-running"]);
+        assert!(
+            rx.is_empty(),
+            "posting must not enter the watch synchronously"
+        );
+        // SAFETY: read only this thread's queue, dispatch only to our own watch.
+        unsafe {
+            let id = RegisterWindowMessageW(&HSTRING::from(format!(
+                "{}ReopenRequest",
+                identity.display_name
+            )));
+            assert_ne!(id, 0);
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, None, id, id, PM_REMOVE).as_bool());
+            assert_eq!(msg.hwnd, watch.hwnd());
+            DispatchMessageW(&msg);
+            assert!(matches!(rx.try_recv(), Ok(NativeEvent::Reopen)));
+            assert!(!PeekMessageW(&mut msg, None, id, id, PM_REMOVE).as_bool());
+            SendMessageW(other.hwnd(), id, None, None);
+            assert!(rx.is_empty(), "wrong registered name");
+            drop(watch);
+            assert!(!ask_to_reopen(&identity));
+            assert!(!PeekMessageW(&mut msg, Some(other.hwnd()), id, id, PM_REMOVE).as_bool());
+            assert!(!PeekMessageW(&mut msg, Some(legacy.hwnd()), id, id, PM_REMOVE).as_bool());
+        }
+    }
 
     #[test]
     fn the_two_broadcasts_end_a_session_and_nothing_else_does() {

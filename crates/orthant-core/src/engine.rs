@@ -717,6 +717,25 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             NativeEvent::Hotkey { id, pressed } => self.shortcut(id, pressed, sink),
             NativeEvent::Ui(event) => self.ui_event(event, host, sink),
             NativeEvent::LoginStatus(status) => self.login = Some(status),
+            NativeEvent::Reopen => {
+                if let Some(shown) = self.shown {
+                    self.show(shown, host, sink);
+                } else {
+                    if self.platform == PlatformKind::Mac {
+                        self.refresh_permission(host, sink);
+                        self.sync_tray(host);
+                    }
+                    // A new grant can already have shown Ready or the load notice.
+                    if self.shown.is_none() {
+                        let shown = if self.permission_granted {
+                            Shown::Settings(Tab::General)
+                        } else {
+                            Shown::Permission
+                        };
+                        self.show(shown, host, sink);
+                    }
+                }
+            }
             NativeEvent::SaveDue => self.flush(host, sink),
             NativeEvent::Placed { session, outcome } => {
                 if let Some(pending) = self.pending_direct.filter(|p| p.id == session) {
@@ -2594,6 +2613,97 @@ mod tests {
             assert_eq!(r.host.beeps, 1);
             r.press(2);
             assert_eq!(r.host.placements.len(), 2);
+        }
+    }
+
+    #[test]
+    fn reopening() {
+        fn forward(r: &mut Rig, expected: Shown) {
+            let before = r.host.window.as_ref().unwrap().showing;
+            r.host.calls.clear();
+            r.event(NativeEvent::Reopen);
+            assert_eq!(r.shown(), Some(expected));
+            assert_eq!(r.host.window.as_ref().unwrap().showing, before + 1);
+            assert_eq!(r.host.calls.first().copied(), Some("show"));
+            r.ui(UiEvent::Closed(before));
+            assert_eq!(r.shown(), Some(expected));
+        }
+
+        for platform in [Mac, Windows] {
+            let mut r = Rig::settings(platform);
+            r.ui(UiEvent::Tab(Tab::About));
+            forward(&mut r, Shown::Settings(Tab::About));
+            r.close();
+            r.event(NativeEvent::Reopen);
+            assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+
+            let mut ready = Rig::new(platform);
+            ready.engine.state.onboarding.onboarding_started = true;
+            ready.start();
+            forward(&mut ready, Shown::Ready);
+            assert!(!ready.engine.state.onboarding.onboarded);
+            assert!(ready.host.saved.is_empty());
+        }
+        let mut r = Rig::new(Mac);
+        r.host.trusted = false;
+        r.start();
+        r.close();
+        r.event(NativeEvent::Reopen);
+        assert_eq!(r.shown(), Some(Shown::Permission));
+        forward(&mut r, Shown::Permission);
+        r.tray(TrayAction::About);
+        forward(&mut r, Shown::Settings(Tab::About));
+
+        let mut r = Rig::settings(Mac);
+        r.close();
+        r.host.trusted = false;
+        r.event(NativeEvent::Reopen);
+        assert_eq!(r.shown(), Some(Shown::Permission));
+        assert_eq!(r.host.polling.last(), Some(&true));
+        r.close();
+        r.host.trusted = true;
+        r.event(NativeEvent::Reopen);
+        assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+
+        let mut r = Rig::problem(StoreProblem::ImportFailed);
+        r.close();
+        r.event(NativeEvent::Reopen);
+        assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+        r.check_notice(StoreProblem::ImportFailed, NoticeStep::Offer, false);
+        r.answer(NoticeAction::AskKeep);
+        forward(&mut r, Shown::Settings(Tab::General));
+        r.check_notice(StoreProblem::ImportFailed, NoticeStep::AskKeep, false);
+        assert!(r.host.kept.is_empty());
+    }
+
+    #[test]
+    fn a_key_layout_change_reaches_the_window() {
+        let mut r = Rig::settings(Windows);
+        assert_eq!(r.general().open_grid.name, "Win+Alt+Shift+G");
+        for (event, label) in [
+            (NativeEvent::KeyboardLayoutChanged, "Ж"),
+            (NativeEvent::Ui(UiEvent::Active), "X"),
+        ] {
+            r.host.labels.insert(u64::from(b'g'), label.into());
+            r.event(event);
+            let chord = &r.general().open_grid;
+            assert_eq!(chord.keys.last().unwrap(), label);
+            assert_eq!(chord.name, format!("Win+Alt+Shift+{label}"));
+        }
+
+        let mut r = Rig::new(Mac);
+        r.engine.state.onboarding.onboarding_started = true;
+        r.host.labels.insert(hid::G.into(), "R".into());
+        r.start();
+        for label in ["R", "О"] {
+            if label != "R" {
+                r.host.labels.insert(hid::G.into(), label.into());
+                r.event(NativeEvent::KeyboardLayoutChanged);
+            }
+            let Screen::Ready(ready) = &r.host.window.as_ref().unwrap().screen else {
+                panic!("Ready must stay visible");
+            };
+            assert_eq!(ready.grid.chords[0].keys, ["⌃", "⌥", "⇧", label]);
         }
     }
 

@@ -16,6 +16,7 @@ mod hotkeys;
 mod keyboard_layout;
 pub(crate) mod languages;
 mod login_item;
+pub(crate) mod menu;
 mod monitors;
 mod panel;
 pub(crate) mod window;
@@ -256,6 +257,8 @@ pub(crate) fn start(
         cx,
         &events,
     );
+    menu::bind(cx, events.clone());
+    menu::install(cx, engine.strings());
     cx.set_global(MacOverlay {
         engine,
         shell,
@@ -299,7 +302,11 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
             fading: &overlay.fading,
             setup: PanelSetup::default(),
         };
+        let previous = overlay.engine.strings();
         f(&mut overlay.engine, &mut host);
+        if overlay.engine.strings() != previous {
+            menu::install(host.cx, overlay.engine.strings());
+        }
         Theme::set_language(host.cx, overlay.engine.strings().lang);
         overlay
             .engine
@@ -311,6 +318,12 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
     });
     finish_update::<MacOverlay>(cx, events, quit);
     opens
+}
+
+pub fn reopen(cx: &mut App) {
+    if let Some(overlay) = cx.try_global::<MacOverlay>() {
+        let _ = overlay.events.try_send(NativeEvent::Reopen);
+    }
 }
 
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {

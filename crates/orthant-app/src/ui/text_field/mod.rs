@@ -288,7 +288,13 @@ impl TextField {
                     });
                 }
             }
-            _ => self.after_composition(window, cx, move |f, w, cx| f.perform(edit, w, cx)),
+            _ => self.command(edit, window, cx),
+        }
+    }
+
+    fn command(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_none() {
+            self.after_composition(window, cx, move |f, w, cx| f.perform(edit, w, cx));
         }
     }
 
@@ -536,6 +542,13 @@ impl Render for TextField {
                     .with_priority(1),
                 )
             });
+        #[cfg(target_os = "macos")]
+        let field = field.when(self.menu.is_none(), |field| {
+            use crate::platform::mac::menu::FieldEdit;
+            field.on_action(cx.listener(|field, edit: &FieldEdit, window, cx| {
+                field.command(edit.0, window, cx);
+            }))
+        });
         self.accessible(field, window, cx)
     }
 }

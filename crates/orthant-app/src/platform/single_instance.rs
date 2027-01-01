@@ -74,6 +74,49 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(super) const WATCH_CLASS: &str = "OrthantDisplays";
+
+#[cfg(target_os = "windows")]
+pub(super) fn reopen_message(name: &str) -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    use windows::core::HSTRING;
+
+    // SAFETY: the registered name is NUL-terminated and copied by Windows.
+    unsafe { RegisterWindowMessageW(&HSTRING::from(format!("{name}ReopenRequest"))) }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn ask_to_reopen(identity: &AppIdentity) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+    };
+    use windows::core::HSTRING;
+
+    let message = reopen_message(identity.display_name);
+    if message == 0 {
+        return false;
+    }
+    // SAFETY: both names are terminated. Post only to the matching watch,
+    // without pointers or waiting for its UI thread to run.
+    unsafe {
+        let Ok(hwnd) = FindWindowW(
+            &HSTRING::from(WATCH_CLASS),
+            &HSTRING::from(identity.display_name),
+        ) else {
+            return false;
+        };
+        let mut pid = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 {
+            return false;
+        }
+        // A denied foreground grant still lets us ask for the window.
+        let _ = AllowSetForegroundWindow(pid);
+        PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -126,6 +126,9 @@ impl Native for MacWindow {
         // SAFETY: main thread, shared NSApplication and retained NSWindow.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if msg_send![app, isHidden] {
+                let _: () = msg_send![app, unhide: ptr::null_mut::<AnyObject>()];
+            }
             let _: () = msg_send![app, activateIgnoringOtherApps: true];
             let _: () =
                 msg_send![self.native.raw(), makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];

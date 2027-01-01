@@ -15,7 +15,7 @@ use orthant_core::a11y::{self, AnnouncePath};
 use orthant_core::identity::AppIdentity;
 use orthant_core::timing;
 
-fn main() {
+fn main() -> std::process::ExitCode {
     timing::init();
     // Alone, and before `Flags::parse`, which refuses every flag it does not
     // know: asks macOS to prompt for the Accessibility grant, once, says
@@ -44,10 +44,7 @@ fn main() {
     };
     let _instance_guard = match orthant_app::acquire_instance(identity, &mut paths) {
         Ok(Some(guard)) => guard,
-        Ok(None) => {
-            log::line("instance: already-running", &[]);
-            return;
-        }
+        Ok(None) => return orthant_app::second_copy(&identity, &mut log::Stdout),
         Err(error) => {
             log::line("instance: failed", &[("error", error)]);
             std::process::exit(1);
@@ -85,6 +82,9 @@ fn main() {
     #[cfg(target_os = "macos")]
     let app = app.with_windowing(gpui::WindowingRequest::Headless);
 
+    #[cfg(target_os = "macos")]
+    app.on_reopen(orthant_app::reopen);
+
     app.run(move |cx: &mut App| {
         overlay::init(cx);
         #[cfg(target_os = "macos")]
@@ -95,6 +95,7 @@ fn main() {
             std::process::exit(3);
         }
     });
+    std::process::ExitCode::SUCCESS
 }
 
 fn startup_options(

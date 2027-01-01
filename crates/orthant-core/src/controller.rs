@@ -721,6 +721,7 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             | NativeEvent::KeyboardLayoutChanged
             | NativeEvent::AppearanceChanged
             | NativeEvent::AccessibilityPollTick
+            | NativeEvent::Reopen
             | NativeEvent::QuitRequested => {}
             NativeEvent::Hotkey { id, pressed } if id == HotkeyId::SUMMON => {
                 self.summon_hotkey(

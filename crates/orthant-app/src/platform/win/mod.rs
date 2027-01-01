@@ -44,6 +44,7 @@ mod event_window {
     struct Route {
         sender: Sender<NativeEvent>,
         quit_msg: u32,
+        reopen_msg: u32,
         menu: Cell<MenuState>,
     }
 
@@ -66,9 +67,18 @@ mod event_window {
     }
     impl EventWindow {
         pub(super) fn new(hwnd: HWND, sender: Sender<NativeEvent>, quit_msg: u32) -> Self {
+            Self::with_messages(hwnd, sender, quit_msg, 0)
+        }
+        pub(super) fn with_messages(
+            hwnd: HWND,
+            sender: Sender<NativeEvent>,
+            quit_msg: u32,
+            reopen_msg: u32,
+        ) -> Self {
             let route = Rc::new(Route {
                 sender,
                 quit_msg,
+                reopen_msg,
                 menu: Cell::new(MenuState::Idle),
             });
             ROUTES.with_borrow_mut(|routes| routes.insert(hwnd.0 as usize, route));
@@ -76,6 +86,13 @@ mod event_window {
         }
         pub(super) fn handle(&self) -> HWND {
             self.hwnd
+        }
+        pub(super) fn request_reopen(hwnd: HWND, msg: u32) -> bool {
+            let Some(route) = Self::route(hwnd).filter(|r| msg != 0 && r.reopen_msg == msg) else {
+                return false;
+            };
+            let _ = route.sender.try_send(NativeEvent::Reopen);
+            true
         }
         pub(super) fn request_quit(hwnd: HWND, msg: u32, end_menu: impl FnOnce()) -> bool {
             let Some(route) = Self::route(hwnd).filter(|r| msg != 0 && r.quit_msg == msg) else {
@@ -236,7 +253,14 @@ mod host {
             }
         };
         let keys = WinHotkeys::new(host.registrar(), Stdout);
-        let displays = match DisplayWatch::new(events.clone(), identity.win_quit_message) {
+        // WM_INPUTLANGCHANGE goes to the focused window, which can be
+        // GPUI's Settings window instead of the hidden display watch.
+        let layout_events = events.clone();
+        cx.on_keyboard_layout_change(move |_| {
+            let _ = layout_events.try_send(NativeEvent::KeyboardLayoutChanged);
+        })
+        .detach();
+        let displays = match DisplayWatch::for_identity(events.clone(), &identity) {
             Ok(watch) => Some(watch),
             Err(error) => {
                 log::line("displays: watch failed", &[("error", error)]);

@@ -156,6 +156,10 @@ impl Render for Root {
         let Some(content) = &self.content else {
             return root;
         };
+        #[cfg(target_os = "macos")]
+        let root = root.on_action(|_: &crate::platform::mac::menu::Close, window, cx| {
+            request_close(window, cx);
+        });
         let page = match content {
             Content::Screen(_) => self.screens.clone().into_any_element(),
             Content::Dev(index) => dev_page::page(
@@ -194,6 +198,15 @@ impl Render for Root {
     }
 }
 
+fn request_close(window: &Window, cx: &App) {
+    // A Show may already be queued ahead of this close.
+    let showing = window
+        .root::<Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).showing());
+    enqueue(cx, Request::Close(showing));
+}
+
 struct Live {
     handle: WindowHandle<Root>,
     native: Rc<dyn Native>,
@@ -211,12 +224,7 @@ impl Live {
         let handle = match cx
             .open_window(options, |window, cx| {
                 window.on_window_should_close(cx, |window, cx| {
-                    // A Show may already be queued ahead of this close.
-                    let showing = window
-                        .root::<Root>()
-                        .flatten()
-                        .and_then(|root| root.read(cx).showing());
-                    enqueue(cx, Request::Close(showing));
+                    request_close(window, cx);
                     false
                 });
                 cx.new(|cx| {
@@ -596,6 +604,75 @@ mod tests {
             calls.names(),
             ["conceal", "reveal", "forward", "forward", "forward"]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn menu_items_do_what_the_tray_does(cx: &mut TestAppContext) {
+        use crate::platform::{NativeEvent, mac::menu};
+        use orthant_core::{languages::Lang, screens::Tab, strings::Strings, tray::TrayAction};
+        let (tx, rx) = async_channel::unbounded();
+        let calls = Calls::default();
+        cx.set_global(calls.clone());
+        cx.set_global(Theme::default());
+        cx.update(|cx| {
+            menu::bind(cx, tx.clone());
+            install(
+                cx,
+                Setup {
+                    platform: PlatformKind::Mac,
+                    options: |_| WindowOptions::default(),
+                    adopt: |w, cx| Rc::new(Recorder(w.to_async(cx))),
+                },
+                Rc::new(move |event, _| tx.try_send(NativeEvent::Ui(event)).unwrap()),
+            );
+        });
+        let bar = menu::menus(Strings {
+            lang: Lang::En,
+            app: "OrthantDev",
+        });
+        assert_eq!(bar.len(), 3);
+        let choose = |cx: &TestAppContext, menu: usize, index: usize| {
+            let gpui::MenuItem::Action { action, .. } = &bar[menu].items[index] else {
+                panic!("command")
+            };
+            cx.update(|cx| cx.dispatch_action(action.as_ref()));
+            cx.run_until_parked();
+        };
+        for (index, expected) in [
+            (0, TrayAction::About),
+            (1, TrayAction::Settings),
+            (5, TrayAction::Quit),
+        ] {
+            choose(cx, 0, index);
+            assert!(
+                matches!(rx.try_recv(), Ok(NativeEvent::TrayAction(action)) if action == expected)
+            );
+            assert!(rx.is_empty());
+        }
+        send(cx, |cx| {
+            show(
+                cx,
+                Content::Screen(Box::new(crate::ui::screens::view(
+                    PlatformKind::Mac,
+                    Lang::En,
+                    Tab::General,
+                    |facts| facts.showing = 73,
+                ))),
+            )
+        });
+        let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+        view.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        while rx.try_recv().is_ok() {}
+        choose(cx, 2, 0);
+        assert_eq!(calls.names().last().unwrap(), "hide");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(NativeEvent::Ui(UiEvent::Closed(73)))
+        ));
+        assert!(rx.is_empty());
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

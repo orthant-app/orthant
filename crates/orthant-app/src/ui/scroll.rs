@@ -62,6 +62,10 @@ impl ScrollArea {
         Pane(this.clone(), child).into_any_element()
     }
 
+    pub(super) fn offset(&self) -> Pixels {
+        self.scroll.offset().y
+    }
+
     fn move_to(&self, y: Pixels) -> bool {
         let y = y.clamp(-self.scroll.max_offset().y, px(0.));
         if y != self.scroll.offset().y {

@@ -66,8 +66,18 @@ impl State {
             .collect();
         let menu = cx.new(|cx| Menu::new(MenuKind::Choices, items, None, cx).scrollable(cx));
         let entries = entries.to_vec();
-        let subscription = cx.subscribe_in(&menu, w, move |state, _, event, w, cx| {
-            state.close(w, cx);
+        let previous = w.focused(cx);
+        let subscription = cx.subscribe_in(&menu, w, move |state, menu, event, w, cx| {
+            state.menu = None;
+            // An outside press may already have focused the next control.
+            if *event == MenuEvent::AnchorMoved {
+                if let Some(focus) = &previous {
+                    focus.focus(w, cx);
+                }
+            } else if menu.focus_handle(cx).is_focused(w) || state.focus.within_focused(w, cx) {
+                state.focus.focus(w, cx);
+            }
+            cx.notify();
             if let MenuEvent::Pick(i) = *event
                 && !entries[i].chosen
             {
@@ -175,6 +185,12 @@ fn overlay(menu: Entity<Menu>, count: usize, scale: f32) -> impl IntoElement {
     canvas(
         move |button, w, cx| {
             let viewport = w.viewport_size();
+            if menu.update(cx, |menu, _| menu.anchor_moved(button, viewport)) {
+                w.defer(cx, move |_, cx| {
+                    menu.update(cx, |_, cx| cx.emit(MenuEvent::AnchorMoved));
+                });
+                return;
+            }
             let wanted = px(10. + count as f32 * Menu::row_height(scale));
             let below = viewport.height - button.bottom() - px(4.);
             let above = button.top() - px(4.);
@@ -216,14 +232,14 @@ fn overlay(menu: Entity<Menu>, count: usize, scale: f32) -> impl IntoElement {
 mod tests {
     use super::*;
     use crate::ui::{
-        fit,
+        fit, push_button,
         testing::{Events, Mouse, Probe, TestWindow, control_page, shapes},
         theme::{Theme, color},
     };
     use gpui::{AccessibleAction::*, PlatformInput};
     use orthant_core::{
         languages::Lang::{self, *},
-        screens::UiEvent::PickLanguage,
+        screens::{Tab, UiEvent::PickLanguage},
     };
     use std::time::Duration;
     const BUTTON: (f32, f32) = (10., 15.);
@@ -588,6 +604,8 @@ mod tests {
         });
         w.resize((360., 140.));
         w.reader("Language", Expand, None);
+        w.wait(Duration::from_millis(80));
+        assert_eq!(w.focus_label(), WORDS[0]);
         let [_, top, _, height] = w.bounds("menu");
         assert!(top >= 0. && height > 0. && top + height <= 140.);
         w.reader("Language", Collapse, None);
@@ -639,6 +657,216 @@ mod tests {
         w.mouse(Mouse::Up, (10., 197.));
         assert_eq!(w.tree().all("MenuListOption").len(), 4);
         assert_eq!(w.bounds("language")[1], 178.);
+    }
+
+    fn hover_last() -> (TestWindow, Events) {
+        let (mut w, events) = page(Some(En));
+        open(&mut w);
+        w.mouse(Mouse::Move, (22., 125.));
+        (w, events)
+    }
+
+    #[test]
+    fn return_picks_the_highlighted_entry() {
+        let (mut w, events) = hover_last();
+        w.press("enter");
+        assert_eq!(*events.borrow(), [PickLanguage(Some(ZhHant))]);
+        closed(&mut w);
+    }
+
+    #[test]
+    fn space_picks_the_highlighted_entry() {
+        let (mut w, events) = hover_last();
+        w.press("space");
+        assert_eq!(*events.borrow(), [PickLanguage(Some(ZhHant))]);
+        closed(&mut w);
+    }
+
+    #[test]
+    fn up_starts_at_the_highlighted_entry() {
+        let (mut w, _) = hover_last();
+        w.press("up");
+        assert_eq!(w.focus_label(), WORDS[2]);
+    }
+
+    #[test]
+    fn down_starts_at_the_highlighted_entry() {
+        let (mut w, _) = hover_last();
+        w.press("down");
+        assert_eq!(w.focus_label(), WORDS[0]);
+    }
+
+    #[test]
+    fn a_reader_follows_the_highlight() {
+        let (mut w, _) = hover_last();
+        assert_eq!(w.focus_label(), WORDS[3]);
+        assert_eq!(
+            w.tree().find("MenuListOption", "English").selected,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn leaving_the_list_keeps_entry_focus() {
+        let (mut w, _) = hover_last();
+        w.mouse(Mouse::Move, (240., 120.));
+        assert_eq!(w.focus_label(), WORDS[3]);
+        w.press("up");
+        assert_eq!(w.focus_label(), WORDS[2]);
+    }
+
+    #[test]
+    fn leaving_the_window_keeps_entry_focus() {
+        let (mut w, events) = hover_last();
+        w.update(|w, cx| {
+            w.dispatch_event(PlatformInput::MouseExited(Default::default()), cx);
+        });
+        assert_eq!(w.focus_label(), WORDS[3]);
+        w.press("enter");
+        assert_eq!(*events.borrow(), [PickLanguage(Some(ZhHant))]);
+    }
+
+    fn wheel(w: &mut TestWindow, at: (f32, f32), dy: f32) {
+        w.update(|w, cx| {
+            w.dispatch_event(
+                PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: point(px(at.0), px(at.1)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        });
+        w.wait(Duration::from_millis(80));
+    }
+
+    #[test]
+    fn scrolling_the_page_closes_the_list() {
+        let (mut w, events) = page(Some(En));
+        open(&mut w);
+        wheel(&mut w, (250., 90.), -150.);
+        assert!(w.bounds("language")[1] < -30.);
+        closed(&mut w);
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn resizing_closes_the_list() {
+        let (mut w, events) = page(Some(En));
+        w.press("tab space");
+        assert_eq!(w.focus_label(), WORDS[1]);
+        w.resize((400., 200.));
+        w.wait(Duration::from_millis(80));
+        closed(&mut w);
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn resize_restores_focus_from_before_a_reader_expanded_the_list() {
+        let (mut w, _) = page(Some(En));
+        w.press("tab tab");
+        assert_eq!(w.focus_label(), "Other");
+        w.reader("Language", Expand, None);
+        assert_eq!(w.focus_label(), WORDS[1]);
+        w.resize((360., 190.));
+        w.wait(Duration::from_millis(80));
+        assert_eq!(w.focus_label(), "Other");
+        assert!(w.tree().all("MenuListOption").is_empty());
+    }
+
+    #[test]
+    fn revealing_the_button_by_keyboard_keeps_the_list_open() {
+        let (mut w, _) = control_page(370., |send| {
+            language_list("Language", &entries(Some(En)), send).into_any_element()
+        });
+        w.press("tab space");
+        w.wait(Duration::from_millis(80));
+        assert!(w.bounds("language")[1] <= 170.);
+        assert_eq!(w.focus_label(), WORDS[1]);
+        w.press("escape");
+        closed(&mut w);
+    }
+
+    #[test]
+    fn wheel_inside_the_list_clears_a_displaced_highlight() {
+        let (mut w, _) = page(Some(En));
+        w.resize((360., 152.));
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().text_scale = 2.25;
+            w.refresh();
+        });
+        open(&mut w);
+        w.wait(Duration::from_millis(80));
+        let top = |w: &mut TestWindow| {
+            w.update(|_, cx| f32::from(cx.global::<Probe>().labels["System"].1.bounds().top()))
+        };
+        let before = top(&mut w);
+        let at = (24., before + 10.);
+        w.mouse(Mouse::Move, at);
+        w.wait(Duration::from_millis(80));
+        assert_eq!(top(&mut w), before, "hover scrolled the list");
+        let highlighted = |w: &mut TestWindow| {
+            w.update(|w, cx| {
+                w.painted_quads()
+                    .iter()
+                    .any(|q| q.background.as_solid() == Some(color(Theme::get(cx).tokens.accent)))
+            })
+        };
+        assert!(highlighted(&mut w));
+        wheel(&mut w, at, -30.);
+        assert!(top(&mut w) < before - 20.);
+        assert_eq!(w.tree().all("MenuListOption").len(), 4);
+        assert_eq!(w.bounds("language")[1], 0.);
+        assert!(!highlighted(&mut w));
+        let scrolled = top(&mut w);
+        w.mouse(Mouse::Move, (24., 64.));
+        w.wait(Duration::from_millis(80));
+        assert_eq!(top(&mut w), scrolled, "hover revealed a clipped entry");
+        assert_eq!(w.focus_label(), WORDS[0]);
+        assert!(highlighted(&mut w));
+    }
+
+    #[test]
+    fn an_outside_press_reaches_the_other_control() {
+        let (mut w, events) = control_page(0., |send| {
+            div()
+                .flex()
+                .child(language_list("Language", &entries(Some(En)), send.clone()))
+                .child(push_button(
+                    "next",
+                    "Next",
+                    Rc::new(move |_, cx| send(UiEvent::Tab(Tab::About), cx)),
+                ))
+                .into_any_element()
+        });
+        open(&mut w);
+        w.mouse(Mouse::Down, (165., 15.));
+        w.wait(Duration::from_millis(80));
+        w.mouse(Mouse::Up, (165., 15.));
+        assert_eq!(*events.borrow(), [UiEvent::Tab(Tab::About)]);
+        assert!(w.tree().all("MenuListOption").is_empty());
+        assert_eq!(w.focus_label(), "Next");
+    }
+
+    #[test]
+    fn a_second_press_with_frames_only_closes() {
+        let (mut w, events) = page(Some(En));
+        open(&mut w);
+        w.mouse(Mouse::Down, BUTTON);
+        w.wait(Duration::from_millis(80));
+        w.mouse(Mouse::Up, BUTTON);
+        closed(&mut w);
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn hiding_the_window_closes_the_list() {
+        let (mut w, events) = page(Some(En));
+        open(&mut w);
+        w.visibility(gpui::WindowVisibility::Hidden);
+        w.visibility(gpui::WindowVisibility::Visible);
+        closed(&mut w);
+        assert!(events.borrow().is_empty());
     }
 
     #[test]

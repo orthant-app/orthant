@@ -6,8 +6,9 @@ use super::{
     tooltip::{pointer_inside, track_pointer},
 };
 use gpui::{
-    AccessibleAction, App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, Render, Role, SharedString, Window, div, prelude::*, px,
+    AccessibleAction, App, Bounds, BoxShadow, Context, EventEmitter, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, Pixels, Render, Role, SharedString, Size, Window, div, prelude::*,
+    px,
 };
 use orthant_core::languages::Lang;
 
@@ -27,6 +28,14 @@ pub(crate) struct MenuEntry {
 pub(crate) enum MenuEvent {
     Pick(usize),
     Close,
+    AnchorMoved,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Highlight {
+    Focus,
+    Pointer(Pixels),
+    Hidden,
 }
 
 pub(crate) struct Menu {
@@ -35,9 +44,10 @@ pub(crate) struct Menu {
     entries: Vec<MenuEntry>,
     width: Option<f32>,
     active: Option<usize>,
-    hover: Option<usize>,
+    highlight: Highlight,
     pane: Option<gpui::Entity<ScrollArea>>,
     reveal: Option<usize>,
+    anchor: Option<(Bounds<Pixels>, Size<Pixels>)>,
 }
 
 impl Menu {
@@ -57,9 +67,10 @@ impl Menu {
             entries,
             width,
             active,
-            hover: None,
+            highlight: Highlight::Focus,
             pane: None,
             reveal: None,
+            anchor: None,
         }
     }
 
@@ -71,6 +82,16 @@ impl Menu {
         self.pane = Some(cx.new(|cx| ScrollArea::new("menu-scroll", cx)));
         self.reveal = self.active;
         self
+    }
+
+    pub(super) fn anchor_moved(&mut self, button: Bounds<Pixels>, viewport: Size<Pixels>) -> bool {
+        *self.anchor.get_or_insert((button, viewport)) != (button, viewport)
+    }
+
+    fn offset(&self, cx: &App) -> Pixels {
+        self.pane
+            .as_ref()
+            .map_or(px(0.), |pane| pane.read(cx).offset())
     }
 
     fn pick(&self, index: usize, cx: &mut Context<Self>) {
@@ -95,7 +116,7 @@ impl Menu {
                     if self.pane.is_some() {
                         self.reveal = self.active;
                     }
-                    self.hover = None;
+                    self.highlight = Highlight::Focus;
                     cx.notify();
                 }
             }
@@ -128,8 +149,11 @@ impl Render for Menu {
             MenuKind::Choices => (Role::MenuListPopup, Role::MenuListOption),
         };
         let choices = matches!(self.kind, MenuKind::Choices);
-        if choices && !pointer_inside(window, cx) {
-            self.hover = None;
+        // Exit and scrolling can end hover without moving keyboard focus.
+        if let Highlight::Pointer(offset) = self.highlight
+            && (!pointer_inside(window, cx) || self.offset(cx) != offset)
+        {
+            self.highlight = Highlight::Hidden;
         }
         let reveal = self.reveal.take();
         let menu = div()
@@ -154,8 +178,15 @@ impl Render for Menu {
             ])
             .on_key_down(cx.listener(Self::key))
             .on_key_up(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
+            .on_mouse_down_out(cx.listener(|menu, event: &gpui::MouseDownEvent, _, cx| {
+                // The opening button would reopen on release after a redraw.
+                if matches!(menu.kind, MenuKind::Commands)
+                    || menu
+                        .anchor
+                        .is_some_and(|(button, _)| button.contains(&event.position))
+                {
+                    cx.stop_propagation();
+                }
                 cx.emit(MenuEvent::Close);
             }));
         let mut rows = Vec::new();
@@ -168,7 +199,7 @@ impl Render for Menu {
         }
         for (i, entry) in self.entries.iter().enumerate() {
             let active = Some(i) == self.active;
-            let highlighted = self.hover.map_or(active, |index| index == i);
+            let highlighted = active && self.highlight != Highlight::Hidden;
             let ink = if highlighted {
                 t.on_accent
             } else {
@@ -237,13 +268,14 @@ impl Render for Menu {
                     super::testing::listen(cx, entry.text.clone(), AccessibleAction::Click, pick);
                 row = row
                     .on_mouse_move(cx.listener(move |menu, _, _, cx| {
-                        let target = if choices {
-                            &mut menu.hover
+                        let highlight = if choices {
+                            Highlight::Pointer(menu.offset(cx))
                         } else {
-                            &mut menu.active
+                            Highlight::Focus
                         };
-                        if *target != Some(i) {
-                            *target = Some(i);
+                        if menu.active != Some(i) || menu.highlight != highlight {
+                            menu.active = Some(i);
+                            menu.highlight = highlight;
                             cx.notify();
                         }
                     }))
@@ -251,19 +283,12 @@ impl Render for Menu {
                     .on_a11y_action(AccessibleAction::Click, pick);
                 if choices {
                     let menu = cx.entity();
-                    row = row
-                        .on_hover(cx.listener(move |menu, over: &bool, _, cx| {
-                            if !*over && menu.hover == Some(i) {
-                                menu.hover = None;
-                                cx.notify();
-                            }
-                        }))
-                        .on_a11y_action(AccessibleAction::ScrollIntoView, move |_, _, cx| {
-                            menu.update(cx, |menu, cx| {
-                                menu.reveal = Some(i);
-                                cx.notify();
-                            });
+                    row = row.on_a11y_action(AccessibleAction::ScrollIntoView, move |_, _, cx| {
+                        menu.update(cx, |menu, cx| {
+                            menu.reveal = Some(i);
+                            cx.notify();
                         });
+                    });
                 }
             }
             let label = text(entry.text.clone(), 12.5)
@@ -326,6 +351,25 @@ mod tests {
                 MenuEvent::Close
             ]
         );
+    }
+
+    #[test]
+    fn a_command_menu_consumes_an_outside_press() {
+        let mut view = TestWindow::open((300., 300.), |window, cx| {
+            let menu = Menu::new(MenuKind::Commands, vec![], Some(150.), cx);
+            menu.focus.focus(window, cx);
+            menu
+        });
+        let result = view.update(|w, cx| {
+            w.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: gpui::point(px(280.), px(280.)),
+                    ..Default::default()
+                }),
+                cx,
+            )
+        });
+        assert!(!result.propagate);
     }
 
     #[test]

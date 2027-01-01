@@ -9,7 +9,10 @@ use gpui::{
     AccessibleAction, App, BoxShadow, IntoElement, MouseButton, MouseMoveEvent, RenderOnce, Role,
     Task, Window, accesskit, canvas, div, prelude::*, px,
 };
-use orthant_core::screens::{Number, StepperView, UiEvent};
+use orthant_core::{
+    identity::PlatformKind,
+    screens::{Number, StepperView, UiEvent},
+};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 #[cfg_attr(not(test), allow(dead_code))] // Used by General.
@@ -19,6 +22,18 @@ pub(crate) fn stepper(view: &StepperView, send: Send) -> impl IntoElement {
 
 #[derive(IntoElement)]
 struct Stepper(StepperView, Send);
+
+fn plain_number(text: &str, unit: Option<&str>) -> Option<f64> {
+    let text = text.trim();
+    let digits = unit
+        .and_then(|unit| text.strip_suffix(unit))
+        .unwrap_or(text)
+        .trim_end();
+    if digits.contains(['e', 'E']) {
+        return None;
+    }
+    digits.parse::<f64>().ok().filter(|value| value.is_finite())
+}
 
 impl RenderOnce for Stepper {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -70,12 +85,16 @@ impl RenderOnce for Stepper {
         for (action, enabled) in [
             (Increment, raise),
             (Decrement, lower),
-            (SetValue, view.enabled),
+            (
+                SetValue,
+                view.enabled && theme.platform == PlatformKind::Windows,
+            ),
         ] {
             if !enabled {
                 continue;
             }
             let send = send.clone();
+            let unit = view.unit.clone();
             let handler =
                 move |data: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
                     let event = match (action, data) {
@@ -84,6 +103,12 @@ impl RenderOnce for Stepper {
                                 number,
                                 value: *value,
                             }
+                        }
+                        (SetValue, Some(accesskit::ActionData::Value(text))) => {
+                            let Some(value) = plain_number(text, unit.as_deref()) else {
+                                return;
+                            };
+                            UiEvent::SetNumber { number, value }
                         }
                         (Increment | Decrement, _) => UiEvent::Step {
                             number,
@@ -115,6 +140,7 @@ impl RenderOnce for Stepper {
             send: send.clone(),
         };
         let box_face = div()
+            .cursor_default()
             .flex()
             .rounded(px(6.))
             .border_1()
@@ -212,13 +238,25 @@ impl RenderOnce for Arrow {
     fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
         let symbol = if self.up { Icon::Up } else { Icon::Down };
         let ink = arrow_ink(&Theme::get(cx).tokens, self.enabled);
+        let glyph = icon(symbol, 15., ink);
+        #[cfg(test)]
+        let glyph = {
+            let mut glyph = glyph.into_any_element();
+            let probe = cx.default_global::<super::testing::Probe>();
+            probe.arrows[usize::from(!self.up)] = glyph
+                .downcast_mut::<gpui::Svg>()
+                .unwrap()
+                .text_style()
+                .color;
+            glyph
+        };
         let button = div()
             .flex_1()
             .flex()
             .items_center()
             .justify_center()
             .min_h(px(0.))
-            .child(icon(symbol, 15., ink));
+            .child(glyph);
         if !self.enabled {
             return button;
         }
@@ -248,6 +286,7 @@ impl RenderOnce for Arrow {
             up: self.up,
         };
         button
+            .cursor_pointer()
             .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                 super::tooltip::pointer_entered(w, cx);
                 down.update(cx, |state, cx| {
@@ -456,6 +495,127 @@ mod tests {
     }
 
     #[test]
+    fn holding_steps_the_current_number_until_the_limit() {
+        let value = Rc::new(Cell::new(6));
+        let current = value.clone();
+        let (mut w, events) = control_page(0., move |send| {
+            let current = current.clone();
+            stepper(
+                &StepperView {
+                    value: current.get(),
+                    ..columns()
+                },
+                Rc::new(move |event, cx| {
+                    current.set(current.get() + 1);
+                    send(event, cx);
+                    cx.refresh_windows();
+                }),
+            )
+            .into_any_element()
+        });
+        w.mouse(Mouse::Down, UP);
+        for next in 7..=12 {
+            w.wait(Duration::from_millis(if next == 7 { 500 } else { 100 }));
+            assert_eq!(
+                w.tree().find("SpinButton", "Columns").number,
+                Some(next.into())
+            );
+        }
+        w.wait(Duration::from_secs(1));
+        w.mouse(Mouse::Up, UP);
+        assert_eq!(*events.borrow(), [RAISE; 6]);
+        assert_eq!(value.get(), 12);
+    }
+
+    #[test]
+    fn only_the_arrow_at_its_limit_is_dimmed() {
+        let t = Theme::default().tokens;
+        let live = Some(color(t.label_primary));
+        let dim = Some(color(t.label_tertiary));
+        for (value, expected) in [(12, [dim, live]), (2, [live, dim])] {
+            let (mut w, _) = page(StepperView { value, ..columns() });
+            assert_eq!(w.update(|_, cx| cx.global::<Probe>().arrows), expected);
+        }
+    }
+
+    #[test]
+    fn only_pressable_arrows_get_the_hand_cursor() {
+        for (value, up, down) in [(12, false, true), (2, true, false), (6, true, true)] {
+            let (mut w, _) = page(StepperView { value, ..columns() });
+            for (at, hand) in [((74., 12.), false), (UP, up), (DOWN, down)] {
+                w.mouse(Mouse::Move, at);
+                assert_eq!(
+                    w.cursor() == Some(gpui::CursorStyle::PointingHand),
+                    hand,
+                    "{value} {at:?}"
+                );
+            }
+        }
+    }
+
+    fn platform(w: &mut TestWindow, platform: PlatformKind) {
+        w.update(|w, cx| {
+            cx.global_mut::<Theme>().platform = platform;
+            w.refresh();
+        });
+    }
+
+    #[test]
+    fn only_windows_offers_set_value() {
+        let (mut w, _) = page(gap());
+        for os in [PlatformKind::Mac, PlatformKind::Windows] {
+            platform(&mut w, os);
+            let tree = w.tree();
+            let node = tree.find("SpinButton", "Size");
+            assert_eq!(
+                node.actions.contains(&"SetValue".into()),
+                os == PlatformKind::Windows
+            );
+            assert!(node.actions.contains(&"Increment".into()));
+            assert!(node.actions.contains(&"Decrement".into()));
+        }
+    }
+
+    #[test]
+    fn windows_accepts_plain_numbers_with_or_without_the_unit() {
+        for view in [gap(), columns()] {
+            let (mut w, events) = page(view.clone());
+            platform(&mut w, PlatformKind::Windows);
+            let mut expected = Vec::new();
+            for (text, value) in [
+                (" 7.625 ", 7.625),
+                ("9", 9.),
+                ("-0.5", -0.5),
+                ("8 pt", 8.),
+                ("6.125pt", 6.125),
+            ] {
+                w.reader(
+                    &view.caption,
+                    SetValue,
+                    Some(ActionData::Value(text.into())),
+                );
+                if !text.ends_with("pt") || view.unit.is_some() {
+                    expected.push(UiEvent::SetNumber {
+                        number: view.number,
+                        value,
+                    });
+                }
+                assert_eq!(*events.borrow(), expected, "{text}");
+            }
+            for text in [
+                "", "pt", "9 px", "3 pt pt", "2 3", "1e2", "NaN", "inf", "7.2.1", "pt 2",
+            ] {
+                w.reader(
+                    &view.caption,
+                    SetValue,
+                    Some(ActionData::Value(text.into())),
+                );
+                assert_eq!(*events.borrow(), expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn up_and_down_step() {
         let (mut w, events) = page(columns());
         w.press("tab up up down");
@@ -503,14 +663,15 @@ mod tests {
                     (Some(view.min.into()), Some(view.max.into()), Some(1.))
                 );
             });
-            for (action, data) in [
-                (Increment, None),
-                (Decrement, None),
-                (SetValue, Some(ActionData::NumericValue(7.625))),
-            ] {
+            for action in [Increment, Decrement] {
                 assert!(node.actions.contains(&format!("{action:?}")));
-                w.reader(caption, action, data);
+                w.reader(caption, action, None);
             }
+            platform(&mut w, PlatformKind::Windows);
+            let tree = w.tree();
+            let node = tree.find("SpinButton", caption);
+            assert!(node.actions.contains(&"SetValue".into()));
+            w.reader(caption, SetValue, Some(ActionData::NumericValue(7.625)));
             let number = view.number;
             assert_eq!(
                 *events.borrow(),

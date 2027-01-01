@@ -140,12 +140,6 @@ impl RenderOnce for Control {
             (AccessibleAction::Click, click),
             (AccessibleAction::ScrollIntoView, reveal),
         ] {
-            #[cfg(test)]
-            if cx.has_global::<tests::Readers>() {
-                cx.global_mut::<tests::Readers>()
-                    .handlers
-                    .insert((self.name.clone(), action), Rc::downgrade(&handler));
-            }
             let handler = move |_: Option<&accesskit::ActionData>, w: &mut Window, cx: &mut App| {
                 handler(w, cx)
             };
@@ -153,14 +147,6 @@ impl RenderOnce for Control {
             let handler = super::testing::listen(cx, self.name.clone(), action, handler);
             body = body.on_a11y_action(action, handler);
         }
-        #[cfg(test)]
-        let disabled = cx.has_global::<tests::Readers>().then(|| {
-            let flag = Rc::new(Cell::new(false));
-            cx.global_mut::<tests::Readers>()
-                .disabled
-                .insert(self.name.clone(), flag.clone());
-            flag
-        });
         #[cfg(test)]
         let nodes = cx
             .try_global::<super::testing::Probe>()
@@ -181,10 +167,6 @@ impl RenderOnce for Control {
                     nodes
                         .borrow_mut()
                         .insert(label.to_owned().into(), node.clone());
-                }
-                #[cfg(test)]
-                if let Some(flag) = disabled {
-                    flag.set(node.is_disabled());
                 }
             })
             .debug_selector(move || self.id.to_string())
@@ -256,39 +238,19 @@ mod tests {
     use super::*;
     use crate::ui::{
         ScrollArea, checkbox, link, main_button, push_button, tab_bar,
-        testing::{Mouse, TestWindow},
+        testing::{Mouse, Probe, TestWindow},
         theme::{MAC_LIGHT, Theme, WINDOWS_LIGHT, color, tokens},
         tooltip,
     };
     use gpui::{
-        AccessibleAction, Context, Entity, FocusHandle, Global, Keystroke, PlatformInput, Render,
+        AccessibleAction, Context, Entity, FocusHandle, Keystroke, PlatformInput, Render,
         ScrollDelta, ScrollEvent, point, px,
     };
     use orthant_core::screens::{CheckView, Tab, TabView};
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
         time::Duration,
     };
-
-    // GPUI's test platform can't dispatch reader actions and its JSON omits disabled.
-    // Only the installed listener should keep the callback alive.
-    type Reader = std::rc::Weak<dyn Fn(&mut Window, &mut App)>;
-    #[derive(Default)]
-    pub(super) struct Readers {
-        pub handlers: HashMap<(SharedString, AccessibleAction), Reader>,
-        pub disabled: HashMap<SharedString, Rc<Cell<bool>>>,
-    }
-    impl Global for Readers {}
-
-    fn reader(w: &mut TestWindow, label: &str, action: AccessibleAction) {
-        w.update(|window, cx| {
-            let handler = cx.global::<Readers>().handlers[&(label.to_owned().into(), action)]
-                .upgrade()
-                .expect("listener dropped its callback");
-            handler(window, cx);
-        });
-    }
 
     struct Page<F> {
         root: FocusHandle,
@@ -311,7 +273,7 @@ mod tests {
         TestWindow::open((320., 160.), |window, cx| {
             let root = crate::window::root_focus(window, cx);
             root.focus(window, cx);
-            cx.set_global(Readers::default());
+            cx.set_global(Probe::default());
             Page {
                 root,
                 draw,
@@ -544,7 +506,7 @@ mod tests {
                 .iter()
                 .any(|n| n.label == "Last" && n.actions.contains(&"Click".into()))
         );
-        reader(&mut w, "Last", AccessibleAction::Click);
+        w.reader("Last", AccessibleAction::Click, None);
         assert_eq!((first.get(), last.get()), (0, 1));
         assert!(w.bounds("last")[1] > 160.);
     }
@@ -596,8 +558,8 @@ mod tests {
         let tree = w.tree();
         let node = tree.find("Button", "Off");
         assert!(!node.actions.iter().any(|a| a == "Click" || a == "Focus"));
-        assert!(w.update(|_, cx| cx.global::<Readers>().disabled["Off"].get()));
-        reader(&mut w, "Off", AccessibleAction::Click);
+        assert!(w.update(|_, cx| cx.global::<Probe>().nodes.borrow()["Off"].is_disabled()));
+        w.reader("Off", AccessibleAction::Click, None);
         assert_eq!((dead.get(), live.get()), (0, 1));
     }
 
@@ -673,7 +635,7 @@ mod tests {
                 .actions
                 .contains(&"ScrollIntoView".into())
         );
-        reader(&mut w, "First", AccessibleAction::ScrollIntoView);
+        w.reader("First", AccessibleAction::ScrollIntoView, None);
         w.wait(Duration::from_millis(32));
         assert!(w.bounds("last")[1] > 160.);
         w.press("enter");
@@ -706,7 +668,7 @@ mod tests {
                 label,
             );
             assert!(node.actions.contains(&"Click".into()));
-            reader(&mut w, label, AccessibleAction::Click);
+            w.reader(label, AccessibleAction::Click, None);
             assert_eq!(count.get(), 1);
         }
     }
@@ -811,7 +773,7 @@ mod tests {
             assert_eq!(node.selected, Some(selected));
             assert!(node.actions.contains(&"Click".into()));
         }
-        reader(&mut w, "General tab", AccessibleAction::Click);
+        w.reader("General tab", AccessibleAction::Click, None);
         assert_eq!(sent.borrow()[3], UiEvent::Tab(Tab::General));
         let [x, y, _, height] = w.bounds("about");
         assert_eq!((y, height), (17., 30.));

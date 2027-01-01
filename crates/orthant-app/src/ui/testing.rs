@@ -349,6 +349,7 @@ type Action = dyn Fn(Option<&accesskit::ActionData>, &mut Window, &mut App);
 pub(super) struct Probe {
     actions: HashMap<(SharedString, AccessibleAction), Weak<Action>>,
     pub nodes: Rc<RefCell<HashMap<SharedString, accesskit::Node>>>,
+    pub arrows: [Option<gpui::Hsla>; 2],
     pub labels: HashMap<SharedString, (Vec<gpui::TextRun>, gpui::TextLayout)>,
 }
 impl Global for Probe {}
@@ -381,6 +382,12 @@ impl TestWindow {
                 .expect("listener dropped");
             handler(data.as_ref(), w, cx);
         });
+    }
+
+    pub fn cursor(&self) -> Option<gpui::CursorStyle> {
+        self.cx.read(|cx| {
+            serde_json::from_value(cx.debug_state()["windows"][0]["cursor_style"].clone()).unwrap()
+        })
     }
 
     pub fn focus_label(&mut self) -> String {

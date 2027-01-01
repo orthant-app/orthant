@@ -1,54 +1,21 @@
-use super::*;
+use super::{about, test_support::*};
 use crate::ui::{
     fit,
     testing::{Events, Probe, TestWindow, picture},
-    theme::{Theme, color, tokens},
+    theme::{Theme, tokens},
 };
-use gpui::{FocusHandle, PlatformInput, point, px};
+use gpui::{IntoElement, div, prelude::*, px};
 use orthant_core::{
-    bindings::default_bindings,
-    identity::{
-        HotkeyProfile,
-        PlatformKind::{self, Mac, Windows},
-    },
+    identity::PlatformKind::{self, Mac, Windows},
     languages::Lang::{self, *},
     login_item::LoginItemStatus::*,
     screens::*,
     settings::Settings,
     strings::Strings,
 };
-use std::{rc::Rc, time::Duration};
+use std::time::Duration;
 
 const SIZE: (f32, f32) = (560., 588.);
-
-pub(crate) fn view(
-    platform: PlatformKind,
-    lang: Lang,
-    tab: Tab,
-    change: impl FnOnce(&mut Facts<'_>),
-) -> WindowView {
-    let mut facts = Facts {
-        strings: Strings {
-            lang,
-            app: "Orthant",
-        },
-        platform,
-        mac_version: Some(27),
-        version: "1.0.0 (2)",
-        shown: Shown::Settings(tab),
-        showing: 1,
-        granted: true,
-        settings: &Settings::default(),
-        language_choice: (lang != En).then(|| lang.tag()),
-        login: Some(Enabled),
-        notice: None,
-        bindings: &default_bindings(platform, HotkeyProfile::Prod),
-        unavailable: &Default::default(),
-        labels: &Default::default(),
-    };
-    change(&mut facts);
-    describe(&facts)
-}
 
 fn general(platform: PlatformKind, lang: Lang) -> WindowView {
     view(platform, lang, Tab::General, |_| {})
@@ -63,94 +30,6 @@ fn fields(view: &mut WindowView) -> &mut GeneralView {
         panic!()
     };
     g
-}
-
-struct Page {
-    focus: FocusHandle,
-    screens: Entity<Screens>,
-}
-
-impl Render for Page {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(color(Theme::get(cx).tokens.window_background))
-            .track_focus(&self.focus)
-            .on_key_down(crate::ui::traverse)
-            .child(self.screens.clone())
-    }
-}
-
-fn page(
-    w: &mut Window,
-    cx: &mut Context<Page>,
-    view: WindowView,
-    theme: Theme,
-    events: Events,
-) -> Page {
-    cx.set_global(theme);
-    cx.set_global(Probe::default());
-    let focus = crate::window::root_focus(w, cx);
-    focus.focus(w, cx);
-    let screens = cx.new(|cx| {
-        let mut s = Screens::new(Rc::new(move |e, _| events.borrow_mut().push(e)), cx);
-        s.set(view, cx);
-        s
-    });
-    Page { focus, screens }
-}
-
-fn open(view: WindowView, scale: f32, size: (f32, f32)) -> (TestWindow, Events) {
-    let events = Events::default();
-    let out = events.clone();
-    let w = TestWindow::open(size, move |w, cx| {
-        page(
-            w,
-            cx,
-            view,
-            Theme {
-                text_scale: scale,
-                ..Theme::default()
-            },
-            out,
-        )
-    });
-    (w, events)
-}
-
-fn update<R>(w: &mut TestWindow, f: impl FnOnce(&mut Screens, &mut Context<Screens>) -> R) -> R {
-    w.update(|w, cx| {
-        w.root::<Page>()
-            .unwrap()
-            .unwrap()
-            .read(cx)
-            .screens
-            .clone()
-            .update(cx, f)
-    })
-}
-
-fn set(w: &mut TestWindow, view: WindowView) {
-    w.update(|_, cx| cx.global_mut::<Probe>().labels.clear());
-    update(w, |s, cx| s.set(view, cx));
-}
-
-fn drawn(w: &mut TestWindow, word: &str) -> bool {
-    w.update(|_, cx| cx.global::<Probe>().labels.contains_key(word))
-}
-
-fn label(w: &mut TestWindow, word: &str) -> [f32; 4] {
-    w.update(|_, cx| {
-        let b = cx.global::<Probe>().labels[word].1.bounds();
-        [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from)
-    })
-}
-
-fn near<const N: usize>(got: [f32; N], want: [f32; N]) {
-    assert!(
-        got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.5),
-        "{got:?} expected {want:?}"
-    );
 }
 
 #[test]
@@ -236,11 +115,6 @@ fn general_is_where_1_2_0_has_it() {
         let [x, y, width, h] = w.bounds("reset");
         near([x + width, y, h], [536., 542., 30.]);
     }
-}
-
-fn click(w: &mut TestWindow, id: &'static str) {
-    let [x, y, width, h] = w.bounds(id);
-    w.click((x + width / 2., y + h / 2.));
 }
 
 fn arrow(w: &mut TestWindow, id: &'static str, up: bool) {
@@ -770,17 +644,7 @@ fn tabs_keep_the_language() {
 }
 
 fn wheel(w: &mut TestWindow, dy: f32) {
-    w.update(|w, cx| {
-        w.dispatch_event(
-            PlatformInput::Scroll(gpui::ScrollEvent {
-                position: point(px(260.), px(148.)),
-                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
-                ..Default::default()
-            }),
-            cx,
-        );
-    });
-    w.wait(Duration::from_millis(80));
+    wheel_at(w, 148., dy);
 }
 
 #[test]
@@ -975,20 +839,32 @@ fn the_first_picture_has_the_icon() {
 
 #[test]
 fn pictures() {
+    let mut missing_renderer = false;
     for lang in Lang::ALL {
         let name = if lang == ZhHantHk {
             "zh-HK"
         } else {
             lang.tag()
         };
-        for (tab, pane) in [(Tab::General, "general"), (Tab::About, "about")] {
-            let v = view(Mac, lang, tab, |f| f.version = "1.1.1 (11)");
+        for (shown, pane, sample) in [
+            (Shown::Settings(Tab::General), "general", "O"),
+            (Shown::Settings(Tab::About), "about", "Orthant"),
+            (Shown::Permission, "permission", "permission-sheet"),
+            (Shown::Ready, "ready", "ready-grid"),
+        ] {
+            let v = view(Mac, lang, Tab::General, |f| {
+                f.shown = shown;
+                f.granted = shown != Shown::Permission;
+                f.version = "1.1.1 (11)";
+            });
             let (mut w, _) = open(v.clone(), 1., SIZE);
-            assert!(drawn(
-                &mut w,
-                if tab == Tab::General { "O" } else { "Orthant" }
-            ));
-            let one_x = (lang == En && tab == Tab::About).then_some((false, "light-1x", 1.));
+            if matches!(shown, Shown::Settings(_)) {
+                assert!(drawn(&mut w, sample));
+            } else {
+                assert!(w.bounds(sample)[2] > 0.);
+            }
+            let one_x = (lang == En && shown == Shown::Settings(Tab::About))
+                .then_some((false, "light-1x", 1.));
             for (dark, look, scale) in [(false, "light", 2.), (true, "dark", 2.)]
                 .into_iter()
                 .chain(one_x)
@@ -1005,16 +881,17 @@ fn pictures() {
                 let Some(pic) = picture(SIZE, scale, move |w, cx| {
                     page(w, cx, v, theme, Events::default())
                 }) else {
-                    assert!(
-                        std::env::var_os("ORTHANT_PICTURES").is_none(),
-                        "no compatible Metal device for settings pictures"
-                    );
-                    return;
+                    missing_renderer = true;
+                    continue;
                 };
                 pic.save(&format!("{name}-{pane}-{look}"));
             }
         }
     }
+    assert!(
+        !missing_renderer || std::env::var_os("ORTHANT_PICTURES").is_none(),
+        "no compatible Metal device for screen pictures"
+    );
 }
 
 #[test]

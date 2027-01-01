@@ -1,6 +1,6 @@
 use crate::ui::{text::text, theme::Theme};
 use gpui::{
-    App, FontWeight, Image, ImageFormat, IntoElement, RenderImage, div, img, prelude::*, px,
+    App, Div, FontWeight, Image, ImageFormat, IntoElement, RenderImage, div, img, prelude::*, px,
 };
 use orthant_core::screens::AboutView;
 use std::sync::{Arc, OnceLock};
@@ -69,11 +69,15 @@ pub(super) fn halve(pixels: &[u8], side: usize) -> Vec<u8> {
     out
 }
 
-pub(super) fn pane(view: &AboutView, icon: Arc<RenderImage>, cx: &App) -> impl IntoElement {
+pub(super) fn pane(
+    view: &AboutView,
+    icon: Arc<RenderImage>,
+    notice: Option<Div>,
+    cx: &App,
+) -> impl IntoElement {
     let secondary = Theme::get(cx).tokens.label_secondary;
-    div()
+    let details = div()
         .w_full()
-        .min_h_full()
         .flex()
         .flex_col()
         .justify_center()
@@ -111,5 +115,16 @@ pub(super) fn pane(view: &AboutView, icon: Arc<RenderImage>, cx: &App) -> impl I
                     .color(secondary)
                     .centered(),
             ),
-        )
+        );
+    if let Some(notice) = notice {
+        div()
+            .w_full()
+            .min_h_full()
+            .flex()
+            .flex_col()
+            .child(notice)
+            .child(details.flex_1())
+    } else {
+        details.min_h_full()
+    }
 }

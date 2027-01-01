@@ -1,17 +1,11 @@
+use super::press;
 use crate::ui::{
-    Press, ScrollArea, Send, checkbox, grid_preview, keycaps, language_list, link, push_button,
-    stepper,
+    ScrollArea, Send, checkbox, grid_preview, keycaps, language_list, link, push_button, stepper,
     text::{Text, font, text},
     theme::{Theme, color},
 };
 use gpui::{App, Div, Entity, FontWeight, IntoElement, TextRun, Window, div, prelude::*, px};
 use orthant_core::screens::{AccessibilityView, GeneralView, LoginView, UiEvent};
-use std::rc::Rc;
-
-fn press(send: &Send, event: UiEvent) -> Press {
-    let send = send.clone();
-    Rc::new(move |_, cx| send(event, cx))
-}
 
 fn column() -> Div {
     div().flex().flex_col().items_start()
@@ -205,6 +199,7 @@ pub(super) fn pane(
     view: &GeneralView,
     scroll: &Entity<ScrollArea>,
     send: &Send,
+    notice: Option<Div>,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
@@ -260,6 +255,11 @@ pub(super) fn pane(
                 send.clone(),
             )),
         ));
+    let fields = if let Some(notice) = notice {
+        div().w_full().child(notice).child(fields)
+    } else {
+        fields
+    };
     let footer = div()
         .flex()
         .justify_end()

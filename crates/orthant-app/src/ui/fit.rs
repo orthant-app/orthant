@@ -24,6 +24,7 @@ enum Kind {
 struct Item {
     name: SharedString,
     bounds: Bounds<Pixels>,
+    lines: Vec<Bounds<Pixels>>,
     clip: Bounds<Pixels>,
     pane: Option<Bounds<Pixels>>,
     kind: Kind,
@@ -120,13 +121,13 @@ impl Element for Measured {
         let start = cx.try_global::<Frame>().map(|f| f.items.len());
         self.child.prepaint(w, cx);
         let Some(first_child) = start else { return };
-        let (bounds, cut) = if let Some((layout, centered)) = &self.layout {
+        let (bounds, cut, lines) = if let Some((layout, centered)) = &self.layout {
             if self.name.is_empty() {
                 return;
             }
             text_bounds(&self.name, layout, *centered, allocated)
         } else {
-            (allocated, false)
+            (allocated, false, Vec::new())
         };
         let items = &mut cx.global_mut::<Frame>().items;
         let overlay = self.kind == Kind::Overlay;
@@ -139,6 +140,7 @@ impl Element for Measured {
             overlay,
             name: self.name.clone(),
             bounds,
+            lines,
             clip: w.content_mask().bounds,
             pane: None,
             kind: self.kind,
@@ -166,13 +168,23 @@ fn text_bounds(
     layout: &TextLayout,
     centered: bool,
     allocated: Bounds<Pixels>,
-) -> (Bounds<Pixels>, bool) {
+) -> (Bounds<Pixels>, bool, Vec<Bounds<Pixels>>) {
     let mut bounds = layout.bounds();
     let mut width = px(0.);
     let mut height = px(0.);
+    let mut lines = Vec::new();
+    let line_height = layout.line_height();
     for line in layout.line_layouts() {
         width = width.max(line.width());
-        height += line.size(layout.line_height()).height;
+        for span in super::text::visual_widths(&line) {
+            let mut origin = bounds.origin;
+            origin.y += height;
+            if centered {
+                origin.x += (bounds.size.width - span) / 2.;
+            }
+            lines.push(Bounds::new(origin, gpui::size(span, line_height)));
+            height += line_height;
+        }
     }
     // Text may insert a presentation selector to keep key symbols monochrome.
     let cut = layout.text().replace('\u{fe0e}', "") != name.replace('\u{fe0e}', "")
@@ -183,7 +195,7 @@ fn text_bounds(
     }
     bounds.size.width = width;
     bounds.size.height = height;
-    (bounds, cut)
+    (bounds, cut, lines)
 }
 
 pub(super) fn begin_scroll(cx: &mut App) {
@@ -287,13 +299,17 @@ pub(crate) fn problems(window: &mut TestWindow) -> Vec<String> {
             }
             // Within a pane compare even off-screen lines. Across panes,
             // only items actually visible through both viewports can collide.
-            let mut overlap = b.intersect(&other.bounds);
-            if item.pane != other.pane {
-                for viewport in [item.pane, other.pane].into_iter().flatten() {
-                    overlap = overlap.intersect(&viewport);
-                }
-            }
-            if overlap.size.width > px(0.5) && overlap.size.height > px(0.5) {
+            if occupied(item).iter().any(|a| {
+                occupied(other).iter().any(|b| {
+                    let mut overlap = a.intersect(b);
+                    if item.pane != other.pane {
+                        for viewport in [item.pane, other.pane].into_iter().flatten() {
+                            overlap = overlap.intersect(&viewport);
+                        }
+                    }
+                    overlap.size.width > px(0.5) && overlap.size.height > px(0.5)
+                })
+            }) {
                 issues.push(format!(
                     "overlap {:?} and {:?} at {:?} and {b:?}",
                     other.name, item.name, other.bounds
@@ -302,6 +318,14 @@ pub(crate) fn problems(window: &mut TestWindow) -> Vec<String> {
         }
     }
     issues
+}
+
+fn occupied(item: &Item) -> &[Bounds<Pixels>] {
+    if item.lines.is_empty() {
+        std::slice::from_ref(&item.bounds)
+    } else {
+        &item.lines
+    }
 }
 
 pub(crate) fn every_case(check: impl Fn(Lang, f32, (f32, f32))) {

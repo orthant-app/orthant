@@ -11,6 +11,7 @@ pub(crate) struct Text {
     content: SharedString,
     read: Option<&'static str>,
     size: f32,
+    scale: f32,
     color: Option<u32>,
     weight: FontWeight,
     factor: f32,
@@ -26,6 +27,7 @@ pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
         content: content.into(),
         read: None,
         size,
+        scale: 1.,
         color: None,
         weight: FontWeight::NORMAL,
         factor: 1.43,
@@ -87,30 +89,74 @@ impl Text {
         }
     }
 
-    fn label(self, window: &mut Window, cx: &mut App) -> (gpui::Div, StyledText) {
-        let theme = Theme::get(cx);
+    fn style(&self, theme: &Theme) -> TextStyle {
         let mut font = self.resolved_font(theme);
         if self.tabular {
             font.features = gpui::FontFeatures(vec![("tnum".into(), 1)].into());
         }
         let color = super::theme::color(self.color.unwrap_or(theme.tokens.label_primary));
-        let size = self.size * theme.text_scale;
-        let style = TextStyle {
-            font_family: font.family.clone(),
-            font_features: font.features.clone(),
-            font_fallbacks: font.fallbacks.clone(),
+        let size = self.size * theme.text_scale * self.scale;
+        TextStyle {
+            font_family: font.family,
+            font_features: font.features,
+            font_fallbacks: font.fallbacks,
             font_weight: font.weight,
             color,
             font_size: px(size).into(),
             ..TextStyle::default()
-        };
+        }
+    }
+
+    pub(super) fn scaled(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    pub(super) fn metrics(
+        &self,
+        width: Option<gpui::Pixels>,
+        window: &Window,
+        cx: &App,
+    ) -> TextMetrics {
+        let theme = Theme::get(cx);
+        let style = self.style(theme);
+        let keycap = keycap_font(theme.platform, self.lang.unwrap_or(theme.lang));
+        let (content, runs) = symbol_runs(&self.content, &style, &keycap, window);
+        let size = px(self.size * theme.text_scale * self.scale);
+        let line_height = px(line_height(self.size, self.factor, theme.text_scale) * self.scale);
+        let lines = window
+            .text_system()
+            .shape_text(content, size, &runs, width, None)
+            .expect("text shapes for measurement");
+        let mut height = px(0.);
+        let mut last_width = px(0.);
+        for line in lines {
+            let layout = &*line;
+            height += layout.size(line_height).height;
+            last_width = visual_widths(layout).last().unwrap_or_default();
+        }
+        TextMetrics {
+            last_width,
+            height,
+            line_height,
+        }
+    }
+
+    fn label(self, window: &mut Window, cx: &mut App) -> (gpui::Div, StyledText) {
+        let theme = Theme::get(cx);
+        let style = self.style(theme);
+        let font = style.font();
+        let color = style.color;
+        let size = self.size * theme.text_scale * self.scale;
         let keycap = keycap_font(theme.platform, self.lang.unwrap_or(theme.lang));
         let (content, runs) = symbol_runs(&self.content, &style, &keycap, window);
         let mut label = div()
             .font(font)
             .text_color(color)
             .text_size(px(size))
-            .line_height(px(line_height(self.size, self.factor, theme.text_scale)));
+            .line_height(px(
+                line_height(self.size, self.factor, theme.text_scale) * self.scale
+            ));
         if self.one_line {
             label = label.whitespace_nowrap().text_ellipsis().min_w(px(0.));
         }
@@ -128,6 +174,26 @@ impl Text {
         }
         (label, text)
     }
+}
+
+// GPUI reports the wrapping width for the whole paragraph. The glyph
+// positions give the width of each painted line within that space.
+pub(super) fn visual_widths(
+    line: &gpui::WrappedLineLayout,
+) -> impl Iterator<Item = gpui::Pixels> + '_ {
+    line.wrap_boundaries()
+        .iter()
+        .map(|b| line.runs()[b.run_ix].glyphs[b.glyph_ix].position.x)
+        .chain(std::iter::once(line.unwrapped_layout.width))
+        .scan(px(0.), |start, end| {
+            Some(end - std::mem::replace(start, end))
+        })
+}
+
+pub(super) struct TextMetrics {
+    pub last_width: gpui::Pixels,
+    pub height: gpui::Pixels,
+    pub line_height: gpui::Pixels,
 }
 
 impl RenderOnce for Text {

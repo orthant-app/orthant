@@ -138,7 +138,11 @@ impl Render for Root {
         let root = div()
             .size_full()
             .track_focus(&self.focus)
-            .on_key_down(crate::ui::traverse);
+            .on_key_down(crate::ui::traverse)
+            .on_key_down(Screens::default_button(
+                self.screens.clone(),
+                self.focus.clone(),
+            ));
         let Some(content) = &self.content else {
             return root;
         };
@@ -576,6 +580,64 @@ mod tests {
                     top,
                     "{id} after hide={hide_window}"
                 );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn returning_to_onboarding_starts_at_the_top(cx: &mut TestAppContext) {
+        use gpui::{PlatformInput, ScrollDelta, ScrollEvent, point, px, size};
+        use orthant_core::{
+            languages::Lang,
+            screens::{Shown, Tab},
+        };
+
+        setup(cx);
+        let screen = |shown, showing| {
+            Content::Screen(Box::new(crate::ui::screens::view(
+                PlatformKind::Mac,
+                Lang::En,
+                Tab::General,
+                |f| {
+                    f.shown = shown;
+                    f.showing = showing;
+                    f.granted = false;
+                },
+            )))
+        };
+        send(cx, |cx| show(cx, screen(Shown::Permission, 1)));
+        let mut window = VisualTestContext::from_window(cx.windows()[0], cx);
+        window.simulate_resize(size(px(560.), px(130.)));
+        frame(cx);
+        for (shown, selector) in [
+            (Shown::Permission, "permission-art"),
+            (Shown::Ready, "ready-grid"),
+        ] {
+            for hide_window in [true, false] {
+                send(cx, |cx| show(cx, screen(shown, 2)));
+                let top = window.debug_bounds(selector).unwrap().top();
+                window.update(|w, cx| {
+                    w.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(260.), px(100.)),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-65.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+                frame(cx);
+                let moved = window.debug_bounds(selector).unwrap().top();
+                assert!(moved < top, "{selector} did not scroll");
+                send(cx, |cx| show(cx, screen(shown, 3)));
+                assert_eq!(window.debug_bounds(selector).unwrap().top(), moved);
+                if hide_window {
+                    send(cx, hide);
+                } else {
+                    send(cx, |cx| show(cx, screen(Shown::Settings(Tab::About), 4)));
+                }
+                send(cx, |cx| show(cx, screen(shown, 5)));
+                assert_eq!(window.debug_bounds(selector).unwrap().top(), top);
             }
         }
     }

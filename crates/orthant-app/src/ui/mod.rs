@@ -11,7 +11,9 @@ mod buttons;
 mod control;
 #[cfg(test)]
 pub(crate) mod fit;
+mod popup;
 mod scroll;
+mod stepper;
 mod tabs;
 mod tooltip;
 
@@ -20,7 +22,9 @@ mod tooltip;
 pub(crate) use {
     buttons::{checkbox, link, main_button, push_button},
     control::{Control, Press, Send, control, traverse},
+    popup::language_list,
     scroll::ScrollArea,
+    stepper::stepper,
     tabs::tab_bar,
     tooltip::tooltip,
 };

@@ -1,13 +1,18 @@
 //! Window tests use GPUI's test platform, including its simulated clock.
 use gpui::{
-    App, AppContext, Context, HeadlessAppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    PlatformTextSystem, Render, TestAppContext, TestDispatcher, VisualTestContext, Window, point,
-    px, size,
+    AccessibleAction, AnyElement, App, AppContext, Context, Global, HeadlessAppContext, KeyUpEvent,
+    Keystroke, Modifiers, MouseButton, PlatformTextSystem, Render, SharedString, TestAppContext,
+    TestDispatcher, VisualTestContext, Window, accesskit, div, point, px, size,
 };
+use orthant_core::screens::UiEvent;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
 
 pub(crate) fn real_text() -> Arc<dyn PlatformTextSystem> {
     static SYSTEM: OnceLock<Arc<dyn PlatformTextSystem>> = OnceLock::new();
@@ -335,6 +340,111 @@ pub(crate) fn shapes(window: &Window) -> Vec<gpui::Quad> {
             q
         })
         .collect()
+}
+
+// The test platform doesn't deliver reader actions or serialize every node property.
+type Action = dyn Fn(Option<&accesskit::ActionData>, &mut Window, &mut App);
+
+#[derive(Default)]
+pub(super) struct Probe {
+    actions: HashMap<(SharedString, AccessibleAction), Weak<Action>>,
+    pub nodes: Rc<RefCell<HashMap<SharedString, accesskit::Node>>>,
+    pub labels: HashMap<SharedString, (Vec<gpui::TextRun>, gpui::TextLayout)>,
+}
+impl Global for Probe {}
+
+pub(super) fn listen(
+    cx: &mut App,
+    label: SharedString,
+    action: AccessibleAction,
+    handler: impl Fn(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
+) -> impl Fn(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static {
+    let handler: Rc<Action> = Rc::new(handler);
+    if cx.has_global::<Probe>() {
+        cx.global_mut::<Probe>()
+            .actions
+            .insert((label, action), Rc::downgrade(&handler));
+    }
+    move |data, w, cx| handler(data, w, cx)
+}
+
+impl TestWindow {
+    pub fn reader(
+        &mut self,
+        label: &str,
+        action: AccessibleAction,
+        data: Option<accesskit::ActionData>,
+    ) {
+        self.update(|w, cx| {
+            let handler = cx.global::<Probe>().actions[&(label.to_owned().into(), action)]
+                .upgrade()
+                .expect("listener dropped");
+            handler(data.as_ref(), w, cx);
+        });
+    }
+
+    pub fn focus_label(&mut self) -> String {
+        self.update(|w, _| {
+            let json = w.debug_a11y_tree_json().unwrap();
+            let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let id = tree["active_descendant_focus"]
+                .as_str()
+                .or_else(|| tree["gpui_focus"].as_str())
+                .unwrap_or_default();
+            tree["nodes"][id]["aria"]["label"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    }
+}
+
+pub(super) type Events = Rc<RefCell<Vec<UiEvent>>>;
+
+pub(super) fn control_page(
+    top: f32,
+    draw: impl Fn(super::Send) -> AnyElement + 'static,
+) -> (TestWindow, Events) {
+    use gpui::prelude::*;
+    struct Page {
+        root: gpui::FocusHandle,
+        pane: gpui::Entity<super::ScrollArea>,
+        content: Box<dyn Fn() -> AnyElement>,
+    }
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .track_focus(&self.root)
+                .on_key_down(super::traverse)
+                .size_full()
+                .child(super::ScrollArea::show(&self.pane, (self.content)()))
+        }
+    }
+    let events = Events::default();
+    let out = events.clone();
+    let send: super::Send = Rc::new(move |event, _| out.borrow_mut().push(event));
+    let window = TestWindow::open((360., 200.), move |w, cx| {
+        let root = crate::window::root_focus(w, cx);
+        root.focus(w, cx);
+        cx.set_global(Probe::default());
+        Page {
+            root,
+            pane: cx.new(|cx| super::ScrollArea::new("pane", cx)),
+            content: Box::new(move || {
+                div()
+                    .h(px(440.))
+                    .w_full()
+                    .pt(px(top))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(draw(send.clone()))
+                    .child(super::push_button("other", "Other", Rc::new(|_, _| {})))
+                    .into_any_element()
+            }),
+        }
+    });
+    (window, events)
 }
 
 mod tests {

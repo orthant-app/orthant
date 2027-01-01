@@ -17,6 +17,7 @@ type Customize = Box<dyn FnOnce(&mut accesskit::Node)>;
 pub(crate) struct Control {
     id: ElementId,
     body: Div,
+    focus: Option<FocusHandle>,
     name: SharedString,
     press: Press,
     enabled: bool,
@@ -36,6 +37,7 @@ pub(crate) fn control(
     Control {
         id: id.into(),
         body: div(),
+        focus: None,
         name: name.into(),
         press,
         enabled: true,
@@ -49,6 +51,12 @@ pub(crate) fn control(
 
 #[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 impl Control {
+    // A pop-up needs the button's handle to return focus after dismissal.
+    pub(super) fn focus_handle(mut self, focus: FocusHandle) -> Self {
+        self.focus = Some(focus);
+        self
+    }
+
     pub fn hint(mut self, words: impl Into<SharedString>) -> Self {
         self.hint = Some(words.into());
         self
@@ -91,7 +99,9 @@ struct State {
 impl RenderOnce for Control {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, cx| State {
-            focus: cx.focus_handle().tab_stop(true),
+            focus: self
+                .focus
+                .unwrap_or_else(|| cx.focus_handle().tab_stop(true)),
             focused: Cell::new(false),
             reveal: Cell::new(false),
         });
@@ -136,7 +146,12 @@ impl RenderOnce for Control {
                     .handlers
                     .insert((self.name.clone(), action), Rc::downgrade(&handler));
             }
-            body = body.on_a11y_action(action, move |_, w, cx| handler(w, cx));
+            let handler = move |_: Option<&accesskit::ActionData>, w: &mut Window, cx: &mut App| {
+                handler(w, cx)
+            };
+            #[cfg(test)]
+            let handler = super::testing::listen(cx, self.name.clone(), action, handler);
+            body = body.on_a11y_action(action, handler);
         }
         #[cfg(test)]
         let disabled = cx.has_global::<tests::Readers>().then(|| {
@@ -146,6 +161,10 @@ impl RenderOnce for Control {
                 .insert(self.name.clone(), flag.clone());
             flag
         });
+        #[cfg(test)]
+        let nodes = cx
+            .try_global::<super::testing::Probe>()
+            .map(|p| p.nodes.clone());
         let body = body
             .a11y_synthetic_children(move |builder| {
                 let node = builder.parent_node();
@@ -156,6 +175,12 @@ impl RenderOnce for Control {
                 if !enabled {
                     node.set_disabled();
                     node.remove_action(AccessibleAction::Click);
+                }
+                #[cfg(test)]
+                if let (Some(nodes), Some(label)) = (nodes, node.label()) {
+                    nodes
+                        .borrow_mut()
+                        .insert(label.to_owned().into(), node.clone());
                 }
                 #[cfg(test)]
                 if let Some(flag) = disabled {

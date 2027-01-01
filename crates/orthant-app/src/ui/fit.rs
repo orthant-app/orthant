@@ -18,6 +18,7 @@ enum Kind {
     Text,
     Control,
     Fixed,
+    Overlay,
 }
 
 struct Item {
@@ -28,6 +29,7 @@ struct Item {
     kind: Kind,
     first_child: usize,
     cut: bool,
+    overlay: bool,
 }
 
 /// Wrap the finished keycap or chip, including its fixed dimensions.
@@ -36,6 +38,16 @@ pub(crate) fn fixed_box(name: impl Into<SharedString>, child: impl IntoElement) 
         name: name.into(),
         child: child.into_any_element(),
         kind: Kind::Fixed,
+        layout: None,
+    }
+    .into_any_element()
+}
+
+pub(super) fn overlay(child: impl IntoElement) -> AnyElement {
+    Measured {
+        name: "menu".into(),
+        child: child.into_any_element(),
+        kind: Kind::Overlay,
         layout: None,
     }
     .into_any_element()
@@ -116,7 +128,15 @@ impl Element for Measured {
         } else {
             (allocated, false)
         };
-        cx.global_mut::<Frame>().items.push(Item {
+        let items = &mut cx.global_mut::<Frame>().items;
+        let overlay = self.kind == Kind::Overlay;
+        if overlay {
+            for item in &mut items[first_child..] {
+                item.overlay = true;
+            }
+        }
+        items.push(Item {
+            overlay,
             name: self.name.clone(),
             bounds,
             clip: w.content_mask().bounds,
@@ -234,9 +254,18 @@ pub(crate) fn problems(window: &mut TestWindow) -> Vec<String> {
             ));
         }
         for (j, other) in frame.items[..i].iter().enumerate() {
+            if item.overlay != other.overlay {
+                continue;
+            }
             if j >= item.first_child && !(item.kind == Kind::Control && other.kind == Kind::Control)
             {
-                let inner = other.bounds;
+                // Scrolled text may extend beyond the menu. Its clip and
+                // scroll range are checked above. The viewport must fit.
+                let inner = if item.kind == Kind::Overlay {
+                    other.pane.unwrap_or(other.bounds)
+                } else {
+                    other.bounds
+                };
                 let outer = b.dilate(px(0.5));
                 if inner.left() < outer.left()
                     || inner.right() > outer.right()
@@ -353,6 +382,51 @@ mod tests {
         assert_eq!(bad.len(), 4, "{bad:?}");
         let good = problems(&mut open(false));
         assert!(good.is_empty(), "{good:?}");
+    }
+
+    #[test]
+    fn an_overlay_only_covers_the_page() {
+        let issues = inspect(|| {
+            let place = |x, y| div().absolute().left(px(x)).top(px(y));
+            div()
+                .child(place(0., 0.).child(button("Page").child(text("Behind", 12.))))
+                .child(overlay(
+                    place(0., 0.)
+                        .w(px(110.))
+                        .h(px(80.))
+                        .child(place(0., 0.).child(text("First", 12.)))
+                        .child(place(0., 2.).child(text("Second", 12.)))
+                        .child(
+                            place(10., 25.)
+                                .w(px(25.))
+                                .child(text("Truncated", 12.).one_line()),
+                        )
+                        .child(place(84., 50.).w(px(90.)).child(text("Outside list", 12.)))
+                        .child(
+                            place(221., 60.)
+                                .w(px(100.))
+                                .child(text("Outside window", 12.)),
+                        ),
+                ))
+        });
+        assert!(
+            !issues
+                .iter()
+                .any(|s| s.contains("Page") || s.contains("Behind")),
+            "{issues:?}"
+        );
+        for (kind, word) in [
+            ("overlap", "First"),
+            ("overlap", "Second"),
+            ("cut off", "Truncated"),
+            ("outside", "Outside list"),
+            ("sideways", "Outside window"),
+        ] {
+            assert!(
+                issues.iter().any(|s| s.contains(kind) && s.contains(word)),
+                "{issues:?}"
+            );
+        }
     }
 
     #[test]

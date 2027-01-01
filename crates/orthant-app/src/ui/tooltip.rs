@@ -8,7 +8,7 @@ use gpui::{
     Pixels, SharedString, Window, WindowId, div, point, prelude::*, px,
 };
 
-// GPUI keeps the last position after exit. Only a new move can restore hover.
+// GPUI keeps the last position after exit. Only a new pointer event can restore hover.
 #[derive(Default)]
 struct Pointer(Option<WindowId>);
 impl Global for Pointer {}
@@ -30,6 +30,11 @@ pub(super) fn pointer_inside(w: &Window, cx: &mut App) -> bool {
     hovered
 }
 
+pub(super) fn pointer_entered(w: &Window, cx: &mut App) -> bool {
+    let id = w.window_handle().window_id();
+    cx.default_global::<Pointer>().0.replace(id) != Some(id)
+}
+
 pub(super) fn track_pointer(w: &mut Window) {
     w.on_mouse_event(|_: &MouseExitEvent, phase, w, cx| {
         if phase.capture()
@@ -42,11 +47,9 @@ pub(super) fn track_pointer(w: &mut Window) {
     w.on_mouse_event(|event: &MouseMoveEvent, phase, w, cx| {
         if phase.capture()
             && Bounds::new(Default::default(), w.viewport_size()).contains(&event.position)
+            && pointer_entered(w, cx)
         {
-            let id = w.window_handle().window_id();
-            if cx.default_global::<Pointer>().0.replace(id) != Some(id) {
-                w.refresh();
-            }
+            w.refresh();
         }
     });
 }

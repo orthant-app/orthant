@@ -13,6 +13,7 @@ pub(crate) struct Text {
     weight: FontWeight,
     factor: f32,
     lang: Option<Lang>,
+    tabular: bool,
     one_line: bool,
     centered: bool,
 }
@@ -26,6 +27,7 @@ pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
         weight: FontWeight::NORMAL,
         factor: 1.43,
         lang: None,
+        tabular: false,
         one_line: false,
         centered: false,
     }
@@ -63,17 +65,26 @@ impl Text {
         self
     }
 
+    pub fn tabular(mut self) -> Self {
+        self.tabular = true;
+        self
+    }
+
     fn resolved_font(&self, theme: &Theme) -> Font {
         font(theme.platform, self.lang.unwrap_or(theme.lang), self.weight)
     }
 
     fn label(self, window: &mut Window, cx: &mut App) -> (gpui::Div, StyledText) {
         let theme = Theme::get(cx);
-        let font = self.resolved_font(theme);
+        let mut font = self.resolved_font(theme);
+        if self.tabular {
+            font.features = gpui::FontFeatures(vec![("tnum".into(), 1)].into());
+        }
         let color = super::theme::color(self.color.unwrap_or(theme.tokens.label_primary));
         let size = self.size * theme.text_scale;
         let style = TextStyle {
             font_family: font.family.clone(),
+            font_features: font.features.clone(),
             font_fallbacks: font.fallbacks.clone(),
             font_weight: font.weight,
             color,
@@ -93,7 +104,16 @@ impl Text {
         if self.centered {
             label = label.text_center();
         }
-        (label, StyledText::new(content).with_runs(runs))
+        #[cfg(test)]
+        let drawn = runs.clone();
+        let text = StyledText::new(content).with_runs(runs);
+        #[cfg(test)]
+        if cx.has_global::<super::testing::Probe>() {
+            cx.global_mut::<super::testing::Probe>()
+                .labels
+                .insert(self.content, (drawn, text.layout().clone()));
+        }
+        (label, text)
     }
 }
 

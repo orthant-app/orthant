@@ -1,7 +1,9 @@
 use super::{
+    ScrollArea,
     icons::{Icon, icon},
     text::{line_height, text},
     theme::{Theme, color},
+    tooltip::{pointer_inside, track_pointer},
 };
 use gpui::{
     AccessibleAction, App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, IntoElement,
@@ -11,7 +13,6 @@ use orthant_core::languages::Lang;
 
 pub(crate) enum MenuKind {
     Commands,
-    #[allow(dead_code)] // The language picker uses this.
     Choices,
 }
 
@@ -34,6 +35,9 @@ pub(crate) struct Menu {
     entries: Vec<MenuEntry>,
     width: Option<f32>,
     active: Option<usize>,
+    hover: Option<usize>,
+    pane: Option<gpui::Entity<ScrollArea>>,
+    reveal: Option<usize>,
 }
 
 impl Menu {
@@ -53,7 +57,20 @@ impl Menu {
             entries,
             width,
             active,
+            hover: None,
+            pane: None,
+            reveal: None,
         }
+    }
+
+    pub fn row_height(scale: f32) -> f32 {
+        line_height(12.5, 1.43, scale).max(24.)
+    }
+
+    pub fn scrollable(mut self, cx: &mut Context<Self>) -> Self {
+        self.pane = Some(cx.new(|cx| ScrollArea::new("menu-scroll", cx)));
+        self.reveal = self.active;
+        self
     }
 
     fn pick(&self, index: usize, cx: &mut Context<Self>) {
@@ -75,6 +92,10 @@ impl Menu {
                     self.active = (1..=count)
                         .map(|n| (current + n * step) % count)
                         .find(|&i| self.entries[i].enabled);
+                    if self.pane.is_some() {
+                        self.reveal = self.active;
+                    }
+                    self.hover = None;
                     cx.notify();
                 }
             }
@@ -99,20 +120,28 @@ impl Focusable for Menu {
 }
 
 impl Render for Menu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *Theme::get(cx);
         let t = theme.tokens;
         let (role, row_role) = match self.kind {
             MenuKind::Commands => (Role::Menu, Role::MenuItem),
             MenuKind::Choices => (Role::MenuListPopup, Role::MenuListOption),
         };
-        let mut menu = div()
+        let choices = matches!(self.kind, MenuKind::Choices);
+        if choices && !pointer_inside(window, cx) {
+            self.hover = None;
+        }
+        let reveal = self.reveal.take();
+        let menu = div()
             .id("menu")
             .debug_selector(|| "menu".into())
             .track_focus(&self.focus)
             .role(role)
             .occlude()
-            .w(px(self.width.unwrap_or(150. * theme.text_scale)))
+            .when(self.pane.is_some(), |m| m.size_full())
+            .when(self.pane.is_none(), |m| {
+                m.w(px(self.width.unwrap_or(150. * theme.text_scale)))
+            })
             .flex()
             .flex_col()
             .bg(color(t.content_background))
@@ -129,10 +158,27 @@ impl Render for Menu {
                 cx.stop_propagation();
                 cx.emit(MenuEvent::Close);
             }));
+        let mut rows = Vec::new();
+        if choices {
+            rows.push(
+                gpui::canvas(|_, _, _| (), |_, _, w, _| track_pointer(w))
+                    .absolute()
+                    .into_any_element(),
+            );
+        }
         for (i, entry) in self.entries.iter().enumerate() {
             let active = Some(i) == self.active;
-            let ink = if active { t.on_accent } else { t.label_primary };
-            let lang = entry.lang;
+            let highlighted = self.hover.map_or(active, |index| index == i);
+            let ink = if highlighted {
+                t.on_accent
+            } else {
+                t.label_primary
+            };
+            let lang = entry.lang.or(choices.then_some(theme.lang));
+            #[cfg(test)]
+            let nodes = cx
+                .try_global::<super::testing::Probe>()
+                .map(|p| p.nodes.clone());
             let enabled = entry.enabled;
             let mut row = div()
                 .id(("menu-item", i))
@@ -142,13 +188,22 @@ impl Render for Menu {
                 .items_center()
                 .px(px(6.))
                 .rounded(px(4.))
-                .min_h(px(line_height(12.5, 1.43, theme.text_scale).max(24.)))
-                .when(active, |row| {
-                    row.bg(color(t.accent)).aria_active_descendant()
+                .min_h(px(Self::row_height(theme.text_scale)))
+                .when(highlighted, |row| row.bg(color(t.accent)))
+                .when(active, |row| row.aria_active_descendant())
+                .when(reveal == Some(i), |row| {
+                    row.child(
+                        gpui::canvas(|bounds, w, _| w.request_autoscroll(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
                 })
                 .when(!enabled, |row| row.opacity(0.42))
                 .a11y_synthetic_children(move |builder| {
                     let node = builder.parent_node();
+                    if choices {
+                        node.clear_children();
+                    }
                     if let Some(lang) = lang {
                         node.set_language(lang.tag());
                     }
@@ -156,8 +211,14 @@ impl Render for Menu {
                         node.set_disabled();
                         node.remove_action(AccessibleAction::Click);
                     }
+                    #[cfg(test)]
+                    if let (Some(nodes), Some(label)) = (nodes, node.label()) {
+                        nodes
+                            .borrow_mut()
+                            .insert(label.to_owned().into(), node.clone());
+                    }
                 });
-            if matches!(self.kind, MenuKind::Choices) {
+            if choices {
                 row = row.aria_selected(entry.chosen).gap(px(6.)).child(
                     div()
                         .w(px(14.))
@@ -167,27 +228,58 @@ impl Render for Menu {
             }
             if enabled {
                 let menu = cx.entity();
+                let pick =
+                    move |_: Option<&gpui::accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                        menu.update(cx, |menu, cx| menu.pick(i, cx));
+                    };
+                #[cfg(test)]
+                let pick =
+                    super::testing::listen(cx, entry.text.clone(), AccessibleAction::Click, pick);
                 row = row
                     .on_mouse_move(cx.listener(move |menu, _, _, cx| {
-                        if menu.active != Some(i) {
-                            menu.active = Some(i);
+                        let target = if choices {
+                            &mut menu.hover
+                        } else {
+                            &mut menu.active
+                        };
+                        if *target != Some(i) {
+                            *target = Some(i);
                             cx.notify();
                         }
                     }))
                     .on_click(cx.listener(move |menu, _, _, cx| menu.pick(i, cx)))
-                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                        menu.update(cx, |menu, cx| menu.pick(i, cx))
-                    });
+                    .on_a11y_action(AccessibleAction::Click, pick);
+                if choices {
+                    let menu = cx.entity();
+                    row = row
+                        .on_hover(cx.listener(move |menu, over: &bool, _, cx| {
+                            if !*over && menu.hover == Some(i) {
+                                menu.hover = None;
+                                cx.notify();
+                            }
+                        }))
+                        .on_a11y_action(AccessibleAction::ScrollIntoView, move |_, _, cx| {
+                            menu.update(cx, |menu, cx| {
+                                menu.reveal = Some(i);
+                                cx.notify();
+                            });
+                        });
+                }
             }
-            menu = menu.child(
-                row.child(
-                    text(entry.text.clone(), 12.5)
-                        .lang(lang.unwrap_or(theme.lang))
-                        .color(ink),
-                ),
+            let label = text(entry.text.clone(), 12.5)
+                .lang(lang.unwrap_or(theme.lang))
+                .color(ink);
+            rows.push(
+                row.child(if choices { label.one_line() } else { label })
+                    .into_any_element(),
             );
         }
-        menu
+        if let Some(pane) = &self.pane {
+            let content = div().flex().flex_col().w_full().children(rows);
+            menu.child(ScrollArea::show(pane, content.into_any_element()))
+        } else {
+            menu.children(rows)
+        }
     }
 }
 

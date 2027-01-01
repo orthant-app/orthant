@@ -1,9 +1,10 @@
 //! Launch at login. Only Run belongs to us. The user's choice in
 //! StartupApproved belongs to Windows and survives edits to Run.
 
+use async_channel::Receiver;
 use orthant_core::identity::AppIdentity;
 use orthant_core::login_item::{LoginItemStatus, windows_login_item_status};
-use std::path::Path;
+use std::{path::Path, sync::mpsc, thread};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
@@ -19,9 +20,59 @@ pub(super) struct WinLoginItem {
     name: HSTRING,
 }
 
-// Settings owns these actions. Startup only reads status.
-const _: fn(&WinLoginItem, bool, &Path) -> bool = WinLoginItem::set_enabled;
-const _: fn(&WinLoginItem) -> bool = WinLoginItem::open_settings;
+type Job = Box<dyn FnOnce(&WinLoginItem) + Send>;
+
+pub(in crate::platform) struct WinLoginItemWorker {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl WinLoginItemWorker {
+    pub fn new(identity: AppIdentity) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        thread::spawn(move || {
+            let item = WinLoginItem::new(&identity);
+            for job in queue {
+                job(&item);
+            }
+        });
+        Self { jobs }
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&WinLoginItem) -> T + Send + 'static,
+    ) -> Receiver<T> {
+        let (result, reply) = async_channel::bounded(1);
+        let _ = self.jobs.send(Box::new(move |item| {
+            let _ = result.try_send(job(item));
+        }));
+        reply
+    }
+
+    pub fn status(&self) -> Receiver<LoginItemStatus> {
+        self.submit(WinLoginItem::status)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Receiver<LoginItemStatus> {
+        self.submit(move |item| {
+            let Ok(exe) = std::env::current_exe() else {
+                return LoginItemStatus::Unsupported;
+            };
+            if !item.set_enabled(enabled, &exe) {
+                crate::log::line("login-item: change failed", &[]);
+            }
+            item.status_for(&exe)
+        })
+    }
+
+    pub fn open_settings(&self) -> Receiver<()> {
+        self.submit(|item| {
+            if !item.open_settings() {
+                crate::log::line("login-item: settings failed", &[]);
+            }
+        })
+    }
+}
 
 impl WinLoginItem {
     pub fn new(identity: &AppIdentity) -> Self {

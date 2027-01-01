@@ -716,6 +716,8 @@ impl<H: Hotkeys, P, T> Controller<H, P, T> {
             NativeEvent::TrayClicked
             | NativeEvent::TrayAction(_)
             | NativeEvent::Ui(_)
+            | NativeEvent::LoginStatus(_)
+            | NativeEvent::SaveDue
             | NativeEvent::KeyboardLayoutChanged
             | NativeEvent::AppearanceChanged
             | NativeEvent::AccessibilityPollTick

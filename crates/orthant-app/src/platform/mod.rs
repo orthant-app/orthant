@@ -1,13 +1,14 @@
 //! Native window adapters and workaround metadata.
 use crate::ui::theme::{Appearance, Theme};
 use crate::{log, overlay, store::Store};
+use async_channel::{Receiver, Sender};
 use gpui::{App, Global};
 use orthant_core::engine::{AppState, HotkeySummary};
 use orthant_core::identity::{AppIdentity, PlatformKind};
-use orthant_core::languages::Lang;
 use orthant_core::log::Sink;
 use orthant_core::login_item::LoginItemStatus;
 pub(crate) use orthant_core::platform::*;
+use orthant_core::screens::WindowView;
 use orthant_core::session::DisplayId;
 use orthant_core::strings::Strings;
 use orthant_core::tray::{TrayEntry, tray_tooltip};
@@ -74,9 +75,13 @@ pub(crate) fn handle_appearance<H: Hotkeys, P, T>(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{finish_open, handle, native_left_mouse, start, track_menu};
+use mac::LoginItemWorker;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{finish_open, handle, languages, native_left_mouse, start, track_menu};
 #[cfg(target_os = "windows")]
-pub(crate) use win::{finish_open, handle, start, track_menu};
+use win::LoginItemWorker;
+#[cfg(target_os = "windows")]
+pub(crate) use win::{finish_open, handle, languages, start, track_menu};
 #[cfg(target_os = "windows")]
 pub(crate) fn native_left_mouse() -> bool {
     false
@@ -119,36 +124,85 @@ pub struct PanelSetup {
     pub reduce_motion: bool,
 }
 
+fn schedule_save(task: &mut Option<gpui::Task<()>>, events: &Sender<NativeEvent>, cx: &mut App) {
+    let events = events.clone();
+    let timer = cx
+        .background_executor()
+        .timer(std::time::Duration::from_millis(300));
+    // Replacing the task cancels the previous wait.
+    *task = Some(cx.spawn(async move |_| {
+        timer.await;
+        let _ = events.try_send(NativeEvent::SaveDue);
+    }));
+}
+
+// Await replies in submission order even if GPUI resumes after several
+// operations have already finished on the login worker.
+fn login_replies(cx: &mut App, events: Sender<NativeEvent>) -> Sender<Receiver<LoginItemStatus>> {
+    let (tx, rx) = async_channel::unbounded::<Receiver<LoginItemStatus>>();
+    cx.spawn(async move |_| {
+        while let Ok(reply) = rx.recv().await {
+            let status = reply.recv().await.unwrap_or(LoginItemStatus::Unsupported);
+            log_login_status(status);
+            if events.try_send(NativeEvent::LoginStatus(status)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    tx
+}
+
+pub(crate) fn show_screen(cx: &mut App, view: &WindowView, apply: impl FnOnce(&mut App)) {
+    apply(cx);
+    crate::window::show(cx, crate::window::Content::Screen(Box::new(view.clone())));
+}
+
 /// Resources shared by both UI-thread hosts. Only the initial menu sync
 /// creates the tray. Its native handlers are process-wide and install once.
 struct Shell {
     store: Store,
     tray: Option<AppTray>,
-    initial_identity: Option<AppIdentity>,
+    initial_identity: Option<(AppIdentity, Strings)>,
+    choice: languages::Choice,
+    login: LoginItemWorker,
+    replies: Sender<Receiver<LoginItemStatus>>,
+    save_timer: Option<gpui::Task<()>>,
+    launching_dev_page: bool,
     quit_reason: Option<&'static str>,
 }
 
 impl Shell {
-    fn new(identity: AppIdentity, store: Store) -> Self {
+    fn new(
+        identity: AppIdentity,
+        store: Store,
+        strings: Strings,
+        dev_page: bool,
+        cx: &mut App,
+        events: &Sender<NativeEvent>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        let login = LoginItemWorker::new();
+        #[cfg(target_os = "windows")]
+        let login = LoginItemWorker::new(identity);
+        let replies = login_replies(cx, events.clone());
+        let _ = replies.try_send(login.status());
         Self {
             store,
             tray: None,
-            initial_identity: Some(identity),
+            initial_identity: Some((identity, strings)),
+            choice: languages::Choice::of(&identity),
+            login,
+            replies,
+            save_timer: None,
+            launching_dev_page: dev_page,
             quit_reason: None,
         }
     }
 
     fn sync_tray(&mut self, entries: &[TrayEntry], events: &async_channel::Sender<NativeEvent>) {
-        if let Some(identity) = self.initial_identity.take() {
-            let tooltip = tray_tooltip(
-                identity,
-                PlatformKind::current(),
-                None,
-                Strings {
-                    lang: Lang::En,
-                    app: identity.display_name,
-                },
-            );
+        if let Some((identity, strings)) = self.initial_identity.take() {
+            let tooltip = tray_tooltip(identity, PlatformKind::current(), None, strings);
             match AppTray::new(&identity, entries, tooltip.as_deref(), events.clone()) {
                 Ok(tray) => self.tray = Some(tray),
                 Err(error) => log::line("tray: failed", &[("error", error)]),
@@ -160,7 +214,8 @@ impl Shell {
         }
     }
 
-    fn ready(&self, summary: HotkeySummary) {
+    fn ready(&mut self, summary: HotkeySummary) {
+        self.launching_dev_page = false;
         log::line(
             "ready",
             &[
@@ -175,6 +230,7 @@ impl Shell {
     }
 
     fn persist_state(&mut self, state: &AppState) {
+        self.save_timer = None;
         if let Err(error) = self.store.save(state, &mut log::Stdout) {
             log::line("store: save failed", &[("error", error)]);
         }
@@ -236,4 +292,51 @@ fn appearance_is_logged_at_start_and_only_on_change(cx: &mut gpui::TestAppContex
         apply_appearance_with(cx, appearance, &mut lines);
         assert_eq!(lines.len(), 2);
     });
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn only_the_last_save_timer_fires(cx: &mut gpui::TestAppContext) {
+    use std::time::Duration;
+    let (tx, rx) = async_channel::unbounded();
+    let mut task = None;
+    for _ in 0..5 {
+        cx.update(|cx| schedule_save(&mut task, &tx, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(299));
+        cx.run_until_parked();
+        assert!(rx.try_recv().is_err());
+    }
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(matches!(rx.try_recv(), Ok(NativeEvent::SaveDue)));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn login_answers_reach_the_engine_in_request_order(cx: &mut gpui::TestAppContext) {
+    use LoginItemStatus::*;
+    let (tx, rx) = async_channel::unbounded();
+    let replies = cx.update(|cx| login_replies(cx, tx));
+    let (first, a) = async_channel::bounded(1);
+    let (second, b) = async_channel::bounded(1);
+    let _ = replies.try_send(a);
+    let _ = replies.try_send(b);
+    second.try_send(Enabled).unwrap();
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    first.try_send(Disabled).unwrap();
+    cx.run_until_parked();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(NativeEvent::LoginStatus(Disabled))
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(NativeEvent::LoginStatus(Enabled))
+    ));
+    assert!(rx.try_recv().is_err());
 }

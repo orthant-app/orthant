@@ -1,4 +1,4 @@
-//! Serializes shortcut and tray commands around the shared overlay controller.
+//! Runs the app window, shortcuts and tray on one event queue.
 
 use crate::a11y::AnnouncePath;
 use crate::bindings::{Binding, combo_label_for};
@@ -14,10 +14,12 @@ use crate::controller::{
 };
 use crate::geometry::WinRect;
 use crate::identity::{AppIdentity, PlatformKind};
-use crate::languages::Lang;
+use crate::languages::{Lang, resolve};
 use crate::log::Sink;
+use crate::login_item::LoginItemStatus;
 use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, RegisterError};
 use crate::queue::{CommandQueue, QueuedCommand};
+use crate::screens::{Facts, Number, Shown, Tab, UiEvent, WindowView, describe};
 use crate::session::{DisplayId, SessionId};
 use crate::settings::{OnboardingState, Settings};
 use crate::strings::Strings;
@@ -35,7 +37,24 @@ pub struct AppState {
     pub onboarding: OnboardingState,
 }
 
+#[derive(Default)]
+pub struct Launch {
+    pub languages: Vec<String>,
+    pub language_choice: Option<String>,
+    pub mac_version: Option<u32>,
+    pub version: String,
+}
+
 pub trait EngineHost: PanelHost + WindowControl {
+    fn show_window(&mut self, view: &WindowView);
+    fn update_window(&mut self, view: &WindowView);
+    fn hide_window(&mut self);
+    fn say(&mut self, text: &str);
+    fn read_login_status(&mut self);
+    fn set_login_item(&mut self, on: bool);
+    fn open_login_settings(&mut self);
+    fn store_language(&mut self, tag: Option<&str>) -> bool;
+    fn schedule_save(&mut self);
     fn active_display(&mut self) -> Option<DisplayInfo>;
     fn is_accessibility_trusted(&mut self) -> bool;
     fn sync_tray(&mut self, entries: &[TrayEntry]);
@@ -61,6 +80,13 @@ pub struct AppEngine<H, P, T> {
     identity: AppIdentity,
     platform: PlatformKind,
     state: AppState,
+    launch: Launch,
+    lang: Lang,
+    shown: Option<Shown>,
+    showing: u64,
+    last_view: Option<WindowView>,
+    login: Option<LoginItemStatus>,
+    dirty: bool,
     controller: Controller<H, P, T>,
     queue: CommandQueue,
     pending_direct: Option<Pending>,
@@ -98,6 +124,13 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             identity,
             platform,
             state,
+            launch: Launch::default(),
+            lang: Lang::En,
+            shown: None,
+            showing: 0,
+            last_view: None,
+            login: None,
+            dirty: false,
             controller,
             queue: CommandQueue::default(),
             pending_direct: None,
@@ -110,19 +143,40 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         }
     }
 
+    pub fn with_launch(mut self, mut launch: Launch) -> Self {
+        launch.language_choice = launch.language_choice.filter(|tag| !tag.trim().is_empty());
+        self.launch = launch;
+        self.resolve_language();
+        self
+    }
+
     pub fn start<X: EngineHost<Panel = P, Target = T>>(
         &mut self,
         host: &mut X,
         sink: &mut dyn Sink,
     ) -> HotkeySummary {
+        self.log_language(sink);
         self.labels = host.read_keyboard_labels();
         self.permission_granted =
             self.platform == PlatformKind::Windows || host.is_accessibility_trusted();
-        if !self.permission_granted {
-            host.set_ax_polling(true);
-        }
         let summary = self.apply_bindings(sink);
         self.sync_tray(host);
+        if !self.permission_granted {
+            if !self.state.onboarding.onboarding_started {
+                self.state.onboarding.onboarding_started = true;
+                self.save(host);
+            }
+            self.show(Shown::Permission, host, sink);
+            host.set_ax_polling(true);
+        } else if !self.state.onboarding.onboarded {
+            if self.platform == PlatformKind::Windows
+                || self.state.onboarding.has_started_onboarding()
+            {
+                self.show(Shown::Ready, host, sink);
+            } else {
+                self.finish_onboarding(host);
+            }
+        }
         summary
     }
 
@@ -196,8 +250,194 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
 
     pub fn strings(&self) -> Strings {
         Strings {
-            lang: Lang::En,
+            lang: self.lang,
             app: self.identity.display_name,
+        }
+    }
+
+    fn resolve_language(&mut self) {
+        self.lang = resolve(
+            &self.launch.languages,
+            self.launch.language_choice.as_deref(),
+        );
+        self.controller.set_strings(self.strings());
+    }
+
+    fn log_language(&self, sink: &mut dyn Sink) {
+        sink.line(
+            "language:",
+            &[
+                (
+                    "choice",
+                    self.launch
+                        .language_choice
+                        .as_deref()
+                        .unwrap_or("system")
+                        .into(),
+                ),
+                ("shown", self.lang.tag().into()),
+            ],
+        );
+    }
+
+    fn view(&self, shown: Shown) -> WindowView {
+        describe(&Facts {
+            strings: self.strings(),
+            platform: self.platform,
+            mac_version: self.launch.mac_version,
+            version: &self.launch.version,
+            shown,
+            showing: self.showing,
+            granted: self.permission_granted,
+            settings: &self.state.settings,
+            language_choice: self.launch.language_choice.as_deref(),
+            login: self.login,
+            notice: None,
+            bindings: &self.state.bindings,
+            unavailable: &self.unavailable,
+            labels: &self.labels,
+        })
+    }
+
+    fn update_window(&mut self, host: &mut impl EngineHost) {
+        if let Some(shown) = self.shown {
+            let view = self.view(shown);
+            if self.last_view.as_ref() != Some(&view) {
+                host.update_window(&view);
+                self.last_view = Some(view);
+            }
+        }
+    }
+
+    fn save(&mut self, host: &mut impl EngineHost) {
+        host.persist_state(&self.state);
+        self.dirty = false;
+    }
+
+    fn flush(&mut self, host: &mut impl EngineHost) {
+        if self.dirty {
+            self.save(host);
+        }
+    }
+
+    fn finish_onboarding(&mut self, host: &mut impl EngineHost) {
+        self.state.onboarding.onboarded = true;
+        self.save(host);
+    }
+
+    fn show<X: EngineHost<Panel = P, Target = T>>(
+        &mut self,
+        shown: Shown,
+        host: &mut X,
+        sink: &mut dyn Sink,
+    ) {
+        // The grid holds Return, Esc and the arrows. A placement has
+        // already released them and still gets its completion.
+        self.controller.dismiss(host, DismissReason::Hide, sink);
+        if self.shown == Some(Shown::Ready) && shown != Shown::Ready {
+            self.finish_onboarding(host);
+        }
+        self.showing += 1;
+        self.shown = Some(shown);
+        let view = self.view(shown);
+        host.show_window(&view);
+        self.last_view = Some(view);
+        if matches!(shown, Shown::Settings(_)) {
+            host.read_login_status();
+        }
+    }
+
+    fn hide(&mut self, host: &mut impl EngineHost, already_hidden: bool) {
+        if self.shown == Some(Shown::Ready) {
+            self.finish_onboarding(host);
+        }
+        self.flush(host);
+        if !already_hidden {
+            host.hide_window();
+        }
+        self.shown = None;
+        self.last_view = None;
+    }
+
+    fn ui_event(&mut self, event: UiEvent, host: &mut impl EngineHost, sink: &mut dyn Sink) {
+        use Shown::{Permission, Ready, Settings};
+        let Some(shown) = self.shown else { return };
+        match (shown, event) {
+            (_, UiEvent::Closed(showing)) if showing == self.showing => self.hide(host, true),
+            (_, UiEvent::Active) => {
+                if matches!(shown, Settings(_)) {
+                    host.read_login_status();
+                }
+                if self.platform == PlatformKind::Windows {
+                    self.labels = host.read_keyboard_labels();
+                    self.sync_tray(host);
+                }
+            }
+            (Ready, UiEvent::Done) => self.hide(host, false),
+            (Permission | Settings(Tab::General), UiEvent::OpenAccessibility)
+                if !self.permission_granted =>
+            {
+                let prompted = self.state.onboarding.accessibility_prompted;
+                if !prompted {
+                    self.state.onboarding.accessibility_prompted = true;
+                    self.save(host);
+                }
+                host.request_or_open_accessibility(prompted);
+            }
+            (Settings(_), UiEvent::Tab(tab)) => self.shown = Some(Settings(tab)),
+            (Settings(Tab::General), UiEvent::ToggleLogin) => {
+                host.set_login_item(self.login != Some(LoginItemStatus::Enabled));
+            }
+            (Settings(Tab::General), UiEvent::OpenLoginSettings)
+                if self.login == Some(LoginItemStatus::RequiresApproval) =>
+            {
+                host.open_login_settings()
+            }
+            (Settings(Tab::General), UiEvent::PickLanguage(choice)) => {
+                let tag = choice.map(Lang::tag);
+                self.launch.language_choice = tag.map(str::to_owned);
+                self.resolve_language();
+                self.log_language(sink);
+                self.sync_tray(host);
+                self.update_window(host);
+                if !host.store_language(tag) {
+                    sink.line("language: not stored", &[]);
+                }
+            }
+            (Settings(Tab::General), event) => self.edit_grid(event, host),
+            _ => {}
+        }
+    }
+
+    fn edit_grid(&mut self, event: UiEvent, host: &mut impl EngineHost) {
+        let mut next = self.state.settings;
+        match event {
+            UiEvent::Step { number, .. } | UiEvent::SetNumber { number, .. } => {
+                let field = match number {
+                    Number::Columns => &mut next.grid_cols,
+                    Number::Rows => &mut next.grid_rows,
+                    Number::Gap if next.gaps => &mut next.gap_size,
+                    Number::Gap => return,
+                };
+                *field = match event {
+                    UiEvent::Step { up: true, .. } => field.saturating_add(1),
+                    UiEvent::Step { up: false, .. } => field.saturating_sub(1),
+                    UiEvent::SetNumber { value, .. } if value.is_finite() => value.round() as u32,
+                    _ => return,
+                };
+                next = next.clamped();
+            }
+            UiEvent::ToggleGaps => next.gaps = !next.gaps,
+            UiEvent::ResetGrid => next = Settings::default(),
+            _ => return,
+        }
+        if next != self.state.settings {
+            self.state.settings = next;
+            self.controller
+                .set_grid(next.grid_cols, next.grid_rows, next.effective_gap());
+            self.dirty = true;
+            self.update_window(host);
+            host.schedule_save();
         }
     }
 
@@ -227,20 +467,45 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         host.sync_tray(&entries);
     }
 
-    fn refresh_permission(&mut self, host: &mut impl EngineHost, sink: &mut dyn Sink) {
+    fn refresh_permission<X: EngineHost<Panel = P, Target = T>>(
+        &mut self,
+        host: &mut X,
+        sink: &mut dyn Sink,
+    ) {
         let trusted = host.is_accessibility_trusted();
         if self.permission_granted != trusted {
             self.permission_granted = trusted;
             host.set_ax_polling(!trusted);
             self.apply_bindings(sink);
+            if trusted {
+                if !self.state.onboarding.onboarded {
+                    self.show(Shown::Ready, host, sink);
+                }
+                if self.shown.is_some() {
+                    let strings = self.strings();
+                    host.say(&format!(
+                        "{}\n{}",
+                        strings.onboarding_granted(),
+                        strings.ready_title()
+                    ));
+                }
+                if self.shown == Some(Shown::Permission) {
+                    self.hide(host, false);
+                }
+            }
         }
     }
 
-    fn recover_if_permission_lost(&mut self, host: &mut impl EngineHost, sink: &mut dyn Sink) {
+    fn recover_if_permission_lost<X: EngineHost<Panel = P, Target = T>>(
+        &mut self,
+        host: &mut X,
+        sink: &mut dyn Sink,
+    ) {
         if self.platform == PlatformKind::Mac && self.permission_granted {
             self.refresh_permission(host, sink);
             if !self.permission_granted {
                 self.sync_tray(host);
+                self.show(Shown::Permission, host, sink);
             }
         }
     }
@@ -284,6 +549,9 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         }
         match event {
             NativeEvent::Hotkey { id, pressed } => self.shortcut(id, pressed, sink),
+            NativeEvent::Ui(event) => self.ui_event(event, host, sink),
+            NativeEvent::LoginStatus(status) => self.login = Some(status),
+            NativeEvent::SaveDue => self.flush(host),
             NativeEvent::Placed { session, outcome } => {
                 if let Some(pending) = self.pending_direct.filter(|p| p.id == session) {
                     self.pending_direct = None;
@@ -324,12 +592,14 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             NativeEvent::TrayAction(TrayAction::EnableAccessibility)
                 if self.platform == PlatformKind::Mac && !self.permission_granted =>
             {
-                let prompted = self.state.onboarding.accessibility_prompted;
-                if !prompted {
-                    self.state.onboarding.accessibility_prompted = true;
-                    host.persist_state(&self.state);
-                }
-                host.request_or_open_accessibility(prompted);
+                // Polling already runs for the entire untrusted interval.
+                self.show(Shown::Permission, host, sink);
+            }
+            NativeEvent::TrayAction(TrayAction::Settings) => {
+                self.show(Shown::Settings(Tab::General), host, sink);
+            }
+            NativeEvent::TrayAction(TrayAction::About) => {
+                self.show(Shown::Settings(Tab::About), host, sink);
             }
             NativeEvent::TrayAction(TrayAction::OpenGrid) if self.permission_granted => {
                 self.queue.push(QueuedCommand::Summon {
@@ -339,6 +609,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             }
             NativeEvent::TrayAction(TrayAction::Quit) | NativeEvent::QuitRequested => {
                 self.quitting = true;
+                self.flush(host);
                 self.suspend_hotkeys(sink);
                 if !self.permission_granted {
                     host.set_ax_polling(false);
@@ -352,10 +623,11 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
                 });
                 return;
             }
-            NativeEvent::TrayAction(_) | NativeEvent::Ui(_) => {}
+            NativeEvent::TrayAction(_) => {}
             _ => self.controller.on_event(event, host, sink),
         }
         self.drain_queue(host, now, sink);
+        self.update_window(host);
     }
 
     /// A completion can start another async open. The host must await any
@@ -517,8 +789,10 @@ mod tests {
     use crate::controller::PanelOpen;
     use crate::geometry::WinRect;
     use crate::identity::PlatformKind::{Mac, Windows};
+    use crate::login_item::LoginItemStatus;
     use crate::mods::Mods;
     use crate::platform::{Direction, HotkeyId, OverlayKey, Rect, RegisterError};
+    use crate::screens::{GeneralView, Number, Pane, Screen, Shown, Tab, UiEvent};
     use crate::target::{Captured, PlaceFailure, PlaceRefusal};
     use std::time::Duration;
 
@@ -594,6 +868,12 @@ mod tests {
         opens: Vec<SessionId>,
         grids: Vec<(u32, u32)>,
         steps: Vec<&'static str>,
+        calls: Vec<&'static str>,
+        window: Option<WindowView>,
+        said: Vec<String>,
+        login_requests: Vec<bool>,
+        language_writes: Vec<Option<String>>,
+        refuse_language: bool,
         beeps: usize,
         polling: Vec<bool>,
         prompts: Vec<bool>,
@@ -624,6 +904,7 @@ mod tests {
             }
         }
         fn close(&mut self, _: SessionId) {
+            self.calls.push("close grid");
             self.steps.push("close");
         }
         fn watch_clicks(&mut self, _: Option<u32>) {}
@@ -655,6 +936,40 @@ mod tests {
     }
 
     impl EngineHost for Host {
+        fn show_window(&mut self, view: &WindowView) {
+            self.calls.push("show");
+            self.window = Some(view.clone());
+        }
+        fn update_window(&mut self, view: &WindowView) {
+            self.calls.push("update");
+            self.window = Some(view.clone());
+        }
+        fn hide_window(&mut self) {
+            self.calls.push("hide");
+            self.window = None;
+        }
+        fn say(&mut self, text: &str) {
+            self.calls.push("say");
+            self.said.push(text.into());
+        }
+        fn read_login_status(&mut self) {
+            self.calls.push("read login");
+        }
+        fn set_login_item(&mut self, on: bool) {
+            self.calls.push("set login");
+            self.login_requests.push(on);
+        }
+        fn open_login_settings(&mut self) {
+            self.calls.push("open login");
+        }
+        fn store_language(&mut self, tag: Option<&str>) -> bool {
+            self.calls.push("language");
+            self.language_writes.push(tag.map(str::to_owned));
+            !self.refuse_language
+        }
+        fn schedule_save(&mut self) {
+            self.calls.push("schedule");
+        }
         fn active_display(&mut self) -> Option<DisplayInfo> {
             self.cursor
         }
@@ -673,6 +988,7 @@ mod tests {
             self.polling.push(enabled);
         }
         fn request_or_open_accessibility(&mut self, already_prompted: bool) -> bool {
+            self.calls.push("accessibility");
             self.prompts.push(already_prompted);
             self.trusted
         }
@@ -681,9 +997,11 @@ mod tests {
             self.labels.clone()
         }
         fn persist_state(&mut self, state: &AppState) {
+            self.calls.push("save");
             self.saved.push(state.clone());
         }
         fn request_quit(&mut self, reason: &'static str) {
+            self.calls.push("quit");
             self.steps.push("quit");
             self.quit.push(reason);
         }
@@ -786,6 +1104,1003 @@ mod tests {
 
         fn logged(&self, fragment: &str) -> bool {
             self.lines.iter().any(|line| line.contains(fragment))
+        }
+
+        fn settings(platform: PlatformKind) -> Self {
+            let mut r = Self::new(platform);
+            r.engine.state.onboarding.onboarded = true;
+            r.start();
+            r.tray(TrayAction::Settings);
+            r
+        }
+
+        fn tray(&mut self, action: TrayAction) {
+            self.event(NativeEvent::TrayAction(action));
+        }
+
+        fn ui(&mut self, event: UiEvent) {
+            self.event(NativeEvent::Ui(event));
+        }
+
+        fn step(&mut self, number: Number, up: bool) {
+            self.ui(UiEvent::Step { number, up });
+        }
+
+        fn close(&mut self) {
+            let showing = self.host.window.take().expect("window to close").showing;
+            self.ui(UiEvent::Closed(showing));
+        }
+
+        fn shown(&self) -> Option<Shown> {
+            Some(match &self.host.window.as_ref()?.screen {
+                Screen::Permission(_) => Shown::Permission,
+                Screen::Ready(_) => Shown::Ready,
+                Screen::Settings(view) => Shown::Settings(match view.pane {
+                    Pane::General(_) => Tab::General,
+                    Pane::About(_) => Tab::About,
+                }),
+            })
+        }
+
+        fn general(&self) -> &GeneralView {
+            if let Some(Screen::Settings(settings)) = self.host.window.as_ref().map(|w| &w.screen)
+                && let Pane::General(view) = &settings.pane
+            {
+                return view;
+            }
+            panic!("expected General, got {:?}", self.shown())
+        }
+    }
+
+    #[test]
+    fn an_existing_mac_grant_starts_silently_unless_ready_is_owed() {
+        let mut r = Rig::new(Mac);
+        assert_eq!(r.start().registered, 11);
+        assert_eq!(r.host.calls, ["save"]);
+        assert!(r.host.saved[0].onboarding.onboarded);
+        assert_eq!(r.shown(), None);
+
+        for prompted in [false, true] {
+            let mut r = Rig::new(Mac);
+            r.engine.state.onboarding.onboarding_started = !prompted;
+            r.engine.state.onboarding.accessibility_prompted = prompted;
+            r.start();
+            assert_eq!(r.shown(), Some(Shown::Ready));
+            assert_eq!(r.host.calls, ["show"]);
+            assert!(!r.engine.state.onboarding.onboarded);
+        }
+    }
+
+    #[test]
+    fn settings_and_about_work_without_permission() {
+        let mut r = Rig::new(Mac);
+        r.host.trusted = false;
+        r.engine.state.settings.grid_cols = 4;
+        r.engine.state.settings.grid_rows = 3;
+        r.engine = r.engine.with_launch(Launch {
+            mac_version: Some(14),
+            version: "0.0.0 (abcdef0)".into(),
+            ..Launch::default()
+        });
+        r.start();
+        r.host.calls.clear();
+        r.tray(TrayAction::Settings);
+        assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+        assert_eq!(r.host.calls, ["show", "read login"]);
+        assert_eq!(r.general().columns.value, 4);
+        assert_eq!(r.general().rows.value, 3);
+        assert_eq!(r.general().open_grid.name, "⌃⌥⇧G");
+        assert!(r.engine.controller.hotkeys().registered.is_empty());
+        r.event(NativeEvent::LoginStatus(LoginItemStatus::RequiresApproval));
+        assert_eq!(
+            r.general().login.link,
+            Some(r.engine.strings().general_open_login_items_mac13())
+        );
+        r.ui(UiEvent::OpenAccessibility);
+        assert_eq!(r.host.prompts, [false]);
+        r.host.calls.clear();
+        r.tray(TrayAction::About);
+        assert_eq!(r.host.calls, ["show", "read login"]);
+        assert_eq!(r.shown(), Some(Shown::Settings(Tab::About)));
+        let Screen::Settings(settings) = &r.host.window.as_ref().unwrap().screen else {
+            unreachable!()
+        };
+        let Pane::About(view) = &settings.pane else {
+            unreachable!()
+        };
+        assert_eq!(view.version.as_deref(), Some("Version 0.0.0 (abcdef0)"));
+        r.ui(UiEvent::Tab(Tab::General));
+        assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+        assert_eq!(r.host.calls, ["show", "read login", "update"]);
+    }
+
+    #[test]
+    fn ready_retires_once_on_done_close_or_replacement_but_not_quit() {
+        for platform in [Windows, Mac] {
+            for action in ["done", "close", "settings", "quit"] {
+                let mut r = Rig::new(platform);
+                r.engine.state.onboarding.onboarding_started = platform == Mac;
+                assert_eq!(r.start().registered, 11);
+                assert_eq!(r.shown(), Some(Shown::Ready));
+                assert_eq!(r.host.calls, ["show"]);
+                assert_eq!(r.tray_entry(TrayAction::EnableAccessibility), None);
+                assert!(!r.engine.state.onboarding.onboarded);
+                match action {
+                    "done" => {
+                        r.ui(UiEvent::Done);
+                        r.ui(UiEvent::Done);
+                        assert_eq!(r.host.calls, ["show", "save", "hide"]);
+                        assert_eq!(r.shown(), None);
+                        if platform == Mac {
+                            r.host.trusted = false;
+                            r.event(NativeEvent::TrayClicked);
+                            r.host.trusted = true;
+                            r.event(NativeEvent::AccessibilityPollTick);
+                            assert_eq!(r.shown(), None);
+                        }
+                    }
+                    "close" => {
+                        r.close();
+                        assert_eq!(r.host.calls, ["show", "save"]);
+                    }
+                    "settings" => {
+                        r.tray(TrayAction::Settings);
+                        assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+                        assert_eq!(r.host.saved.len(), 1);
+                        r.close();
+                    }
+                    _ => {
+                        r.event(NativeEvent::QuitRequested);
+                        assert!(!r.engine.state.onboarding.onboarded);
+                        assert!(r.host.saved.is_empty());
+                        continue;
+                    }
+                }
+                assert_eq!(r.host.saved.len(), 1);
+                assert!(r.host.saved[0].onboarding.onboarded);
+                let mut next = Rig::new(platform);
+                next.engine.state = r.host.saved.remove(0);
+                next.start();
+                assert_eq!(next.shown(), None);
+                assert!(next.host.calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn closing_permission_still_owes_ready_and_remembers_the_prompt() {
+        let mut r = Rig::new(Mac);
+        r.host.trusted = false;
+        r.start();
+        r.ui(UiEvent::OpenAccessibility);
+        assert_eq!(r.host.prompts, [false]);
+        r.close();
+        assert!(!r.engine.state.onboarding.onboarded);
+        assert_eq!(r.host.polling, [true]);
+        let mut next = Rig::new(Mac);
+        next.host.trusted = false;
+        next.engine.state = r.host.saved.last().unwrap().clone();
+        next.start();
+        next.ui(UiEvent::OpenAccessibility);
+        assert_eq!(next.host.prompts, [true]);
+        assert!(next.host.saved.is_empty());
+        for mut r in [r, next] {
+            r.host.trusted = true;
+            r.event(NativeEvent::AccessibilityPollTick);
+            assert_eq!(r.shown(), Some(Shown::Ready));
+            assert_eq!(r.host.calls.iter().filter(|s| **s == "show").count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_late_close_never_touches_the_next_screen() {
+        for action in [
+            None,
+            Some(TrayAction::Settings),
+            Some(TrayAction::EnableAccessibility),
+        ] {
+            let mut r = Rig::new(Mac);
+            r.host.trusted = false;
+            r.start();
+            assert_eq!(r.shown(), Some(Shown::Permission));
+            let old = r.host.window.as_ref().unwrap().showing;
+            let expected = if let Some(action) = action {
+                r.tray(action);
+                if action == TrayAction::Settings {
+                    Shown::Settings(Tab::General)
+                } else {
+                    Shown::Permission
+                }
+            } else {
+                r.host.trusted = true;
+                r.event(NativeEvent::AccessibilityPollTick);
+                Shown::Ready
+            };
+            assert_ne!(old, r.host.window.as_ref().unwrap().showing);
+            r.host.calls.clear();
+            r.ui(UiEvent::Closed(old));
+            assert!(r.host.calls.is_empty());
+            assert_eq!(r.shown(), Some(expected));
+            assert!(!r.engine.state.onboarding.onboarded);
+            match expected {
+                Shown::Ready => r.ui(UiEvent::Done),
+                Shown::Permission => r.ui(UiEvent::OpenAccessibility),
+                Shown::Settings(_) => r.step(Number::Columns, true),
+            }
+            assert!(!r.host.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_press_after_closing_does_nothing() {
+        use crate::recovery::NoticeAction;
+        use Shown::*;
+        let general = Settings(Tab::General);
+        let about = Settings(Tab::About);
+        for screen in [general, about, Permission, Ready] {
+            let mut r = Rig::new(Mac);
+            r.host.trusted = screen == Ready;
+            r.engine.state.settings.grid_cols = 8;
+            r.engine.state.onboarding.onboarding_started = true;
+            r.start();
+            if let Settings(tab) = screen {
+                r.tray(if tab == Tab::General {
+                    TrayAction::Settings
+                } else {
+                    TrayAction::About
+                });
+            }
+            assert_eq!(r.shown(), Some(screen));
+            r.event(NativeEvent::LoginStatus(LoginItemStatus::RequiresApproval));
+            let showing = r.host.window.as_ref().unwrap().showing;
+            for closed in [false, true] {
+                if closed {
+                    r.close();
+                }
+                let state = r.engine.state.clone();
+                let window = r.host.window.clone();
+                let tray = r.host.tray.clone();
+                r.host.calls.clear();
+                r.host.steps.clear();
+                for (event, belongs) in [
+                    (UiEvent::Tab(Tab::About), matches!(screen, Settings(_))),
+                    (
+                        UiEvent::Step {
+                            number: Number::Columns,
+                            up: true,
+                        },
+                        screen == general,
+                    ),
+                    (
+                        UiEvent::SetNumber {
+                            number: Number::Rows,
+                            value: 4.,
+                        },
+                        screen == general,
+                    ),
+                    (UiEvent::ToggleGaps, screen == general),
+                    (UiEvent::ResetGrid, screen == general),
+                    (UiEvent::PickLanguage(Some(Lang::ZhHans)), screen == general),
+                    (UiEvent::ToggleLogin, screen == general),
+                    (UiEvent::OpenLoginSettings, screen == general),
+                    (
+                        UiEvent::OpenAccessibility,
+                        screen == general || screen == Permission,
+                    ),
+                    (UiEvent::Done, screen == Ready),
+                    (UiEvent::Notice(NoticeAction::TryAgain), false),
+                    (UiEvent::Closed(showing), true),
+                    (UiEvent::Active, matches!(screen, Settings(_))),
+                ] {
+                    if closed || !belongs {
+                        r.ui(event);
+                        assert!(
+                            r.host.calls.is_empty(),
+                            "{event:?} on {:?}, closed={closed}",
+                            screen
+                        );
+                        assert!(r.host.steps.is_empty());
+                        assert_eq!(r.engine.state, state);
+                        assert_eq!(r.host.window, window);
+                        assert_eq!(r.host.tray, tray);
+                    }
+                }
+                r.event(NativeEvent::SaveDue);
+                assert!(r.host.calls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn two_quick_steps_count_twice() {
+        let mut r = Rig::settings(Mac);
+        r.step(Number::Columns, true);
+        r.step(Number::Columns, true);
+        assert_eq!(r.engine.state.settings.grid_cols, 8);
+        assert_eq!(r.general().columns.value, 8);
+        r.step(Number::Rows, false);
+        r.ui(UiEvent::ToggleGaps);
+        r.ui(UiEvent::SetNumber {
+            number: Number::Gap,
+            value: 20.,
+        });
+        r.press(0);
+        assert_eq!(r.host.grids, [(8, 5)]);
+        assert_eq!(r.engine.controller.config().gap, 20.);
+        r.event(NativeEvent::ClickAway);
+        r.press(1);
+        assert_eq!(r.host.placements[0].2, WinRect::new(20., 60., 570., 760.));
+    }
+
+    #[test]
+    fn each_number_changes_alone_and_stops_at_both_limits() {
+        for (number, down, up, min, max) in [
+            (Number::Columns, 5, 7, 2, 12),
+            (Number::Rows, 5, 7, 2, 12),
+            (Number::Gap, 7, 9, 0, 64),
+        ] {
+            let mut r = Rig::settings(Windows);
+            r.ui(UiEvent::ToggleGaps);
+            let expected = |n| {
+                let base = Settings {
+                    gaps: true,
+                    ..Settings::default()
+                };
+                match number {
+                    Number::Columns => Settings {
+                        grid_cols: n,
+                        ..base
+                    },
+                    Number::Rows => Settings {
+                        grid_rows: n,
+                        ..base
+                    },
+                    Number::Gap => Settings {
+                        gap_size: n,
+                        ..base
+                    },
+                }
+            };
+            for (event, n) in [
+                (UiEvent::Step { number, up: false }, down),
+                (
+                    UiEvent::SetNumber {
+                        number,
+                        value: f64::from(up) - 0.5,
+                    },
+                    up,
+                ),
+                (
+                    UiEvent::SetNumber {
+                        number,
+                        value: -100.,
+                    },
+                    min,
+                ),
+                (UiEvent::Step { number, up: false }, min),
+                (UiEvent::Step { number, up: true }, min + 1),
+                (
+                    UiEvent::SetNumber {
+                        number,
+                        value: 1000.,
+                    },
+                    max,
+                ),
+                (UiEvent::Step { number, up: true }, max),
+                (UiEvent::Step { number, up: false }, max - 1),
+            ] {
+                r.ui(event);
+                assert_eq!(r.engine.state.settings, expected(n), "{event:?}");
+            }
+            r.host.calls.clear();
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                r.ui(UiEvent::SetNumber { number, value });
+            }
+            assert_eq!(r.engine.state.settings, expected(max - 1));
+            assert!(r.host.calls.is_empty());
+            r.event(NativeEvent::SaveDue);
+            assert_eq!(r.host.saved[0].settings, expected(max - 1));
+        }
+    }
+
+    #[test]
+    fn toggling_keeps_the_size_and_reset_only_restores_grid_and_gaps() {
+        let mut r = Rig::settings(Mac);
+        r.engine
+            .state
+            .regions
+            .push(CustomRegion::new("1".into(), "Half".into(), 2, 1, 0, 0, 0, 0).unwrap());
+        r.ui(UiEvent::PickLanguage(Some(Lang::ZhHant)));
+        let original = r.engine.state.clone();
+        r.step(Number::Columns, true);
+        r.step(Number::Rows, false);
+        r.ui(UiEvent::ToggleGaps);
+        r.ui(UiEvent::SetNumber {
+            number: Number::Gap,
+            value: 12.,
+        });
+        r.ui(UiEvent::ToggleGaps);
+        assert_eq!(
+            r.engine.state.settings,
+            Settings {
+                grid_cols: 7,
+                grid_rows: 5,
+                gaps: false,
+                gap_size: 12
+            }
+        );
+        assert_eq!(r.general().preview.gap, 0);
+        r.step(Number::Gap, true);
+        r.ui(UiEvent::SetNumber {
+            number: Number::Gap,
+            value: 10.,
+        });
+        r.ui(UiEvent::ToggleGaps);
+        assert_eq!(r.general().preview.gap, 12);
+        r.ui(UiEvent::ResetGrid);
+        assert_eq!(r.engine.state, original);
+        assert_eq!(r.host.window.unwrap().lang, Lang::ZhHant);
+        assert_eq!(r.engine.controller.config().gap, 0.);
+    }
+
+    #[test]
+    fn quick_changes_save_once() {
+        let mut r = Rig::settings(Windows);
+        for _ in 0..5 {
+            r.step(Number::Columns, true);
+        }
+        assert!(r.host.saved.is_empty());
+        assert_eq!(r.host.calls.iter().filter(|s| **s == "schedule").count(), 5);
+        r.event(NativeEvent::SaveDue);
+        r.event(NativeEvent::SaveDue);
+        r.close();
+        assert_eq!(r.host.saved, [r.engine.state.clone()]);
+        assert_eq!(r.host.saved[0].settings.grid_cols, 11);
+    }
+
+    #[test]
+    fn quit_saves_first() {
+        for quit in [
+            NativeEvent::QuitRequested,
+            NativeEvent::TrayAction(TrayAction::Quit),
+        ] {
+            let mut r = Rig::settings(Mac);
+            r.step(Number::Rows, false);
+            r.event(quit);
+            assert!(r.host.calls.ends_with(&["save", "quit"]));
+            assert_eq!(r.host.saved[0].settings.grid_rows, 5);
+        }
+    }
+
+    #[test]
+    fn hiding_saves_first() {
+        let mut r = Rig::settings(Windows);
+        r.step(Number::Rows, true);
+        assert_eq!(r.engine.state.settings.grid_rows, 7);
+        assert_eq!(r.general().rows.value, 7);
+        assert!(r.host.saved.is_empty());
+        r.close();
+        assert_eq!(r.host.saved, [r.engine.state.clone()]);
+        r.event(NativeEvent::SaveDue);
+        r.event(NativeEvent::QuitRequested);
+        assert_eq!(r.host.saved.len(), 1);
+    }
+
+    #[test]
+    fn state_then_screen_then_disk() {
+        let mut r = Rig::new(Mac);
+        r.host.trusted = false;
+        r.start();
+        assert_eq!(r.host.calls, ["save", "show"]);
+        assert!(r.host.saved[0].onboarding.onboarding_started);
+        r.ui(UiEvent::OpenAccessibility);
+        assert!(r.host.calls.ends_with(&["save", "accessibility"]));
+        assert!(r.host.saved[1].onboarding.accessibility_prompted);
+        r.tray(TrayAction::Settings);
+        r.host.calls.clear();
+        r.ui(UiEvent::SetNumber {
+            number: Number::Columns,
+            value: 9.,
+        });
+        assert_eq!(r.general().columns.value, 9);
+        assert_eq!(r.host.calls, ["update", "schedule"]);
+        r.event(NativeEvent::SaveDue);
+        assert_eq!(r.host.calls, ["update", "schedule", "save"]);
+        assert_eq!(r.host.saved[2].settings.grid_cols, 9);
+        r.ui(UiEvent::PickLanguage(Some(Lang::ZhHant)));
+        assert!(r.host.calls.ends_with(&["update", "language"]));
+    }
+
+    #[test]
+    fn a_grant_is_announced() {
+        for onboarded in [false, true] {
+            for before in [
+                Some(Shown::Permission),
+                Some(Shown::Settings(Tab::General)),
+                None,
+            ] {
+                let mut r = Rig::new(Mac);
+                r.host.trusted = false;
+                r.engine.state.onboarding.onboarded = onboarded;
+                r.engine = r.engine.with_launch(Launch {
+                    languages: vec!["zh-TW".into()],
+                    ..Launch::default()
+                });
+                r.start();
+                assert_eq!(r.shown(), Some(Shown::Permission));
+                match before {
+                    Some(Shown::Settings(_)) => r.tray(TrayAction::Settings),
+                    None => r.close(),
+                    _ => {}
+                }
+                r.host.calls.clear();
+                r.host.trusted = true;
+                r.event(NativeEvent::AccessibilityPollTick);
+                r.event(NativeEvent::AccessibilityPollTick);
+                if onboarded && before.is_none() {
+                    assert!(r.host.said.is_empty());
+                    assert!(r.host.calls.is_empty());
+                    continue;
+                }
+                assert_eq!(r.host.said, ["已授權\nOrthantDev 已就緒"]);
+                if !onboarded {
+                    assert_eq!(r.shown(), Some(Shown::Ready));
+                    assert_eq!(r.host.calls, ["show", "say"]);
+                } else if before == Some(Shown::Permission) {
+                    assert_eq!(r.host.calls, ["say", "hide"]);
+                    assert_eq!(r.shown(), None);
+                } else {
+                    assert_eq!(r.shown(), before);
+                    assert!(r.general().accessibility.as_ref().unwrap().granted);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_loss_shows_permission() {
+        for signal in ["summon", "direct", "overlay-place", "direct-place"] {
+            for lost in [true, false] {
+                let mut r = Rig::new(Mac);
+                r.start();
+                let resets = r.engine.controller.hotkeys().resets;
+                r.host.trusted = !lost;
+                r.host.calls.clear();
+                match signal {
+                    "summon" | "direct" => {
+                        r.host.next_refusal = Some(CaptureRefusal::NotTrusted);
+                        r.press(u32::from(signal == "direct"));
+                    }
+                    _ => {
+                        if signal == "overlay-place" {
+                            r.overlay_commit();
+                        } else {
+                            r.press(1);
+                        }
+                        r.complete(1, FAILED);
+                    }
+                }
+                assert_eq!(r.shown(), lost.then_some(Shown::Permission), "{signal}");
+                assert_eq!(
+                    r.host.calls.iter().filter(|s| **s == "show").count(),
+                    usize::from(lost)
+                );
+                assert_eq!(
+                    r.engine.controller.hotkeys().resets,
+                    resets + usize::from(lost)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_grant_on_a_tray_click_counts() {
+        for onboarded in [false, true] {
+            let mut r = Rig::new(Mac);
+            r.engine.state.onboarding.onboarded = onboarded;
+            r.host.trusted = false;
+            r.start();
+            r.host.trusted = true;
+            r.event(NativeEvent::TrayClicked);
+            assert_eq!(r.host.said, ["Permission granted\nOrthantDev is ready"]);
+            assert_eq!(r.shown(), (!onboarded).then_some(Shown::Ready));
+            assert!(r.host.steps.ends_with(&["sync", "show"]));
+            assert_eq!(r.host.polling, [true, false]);
+            assert_eq!(r.engine.controller.hotkeys().registered.len(), 11);
+            r.host.calls.clear();
+            r.event(NativeEvent::AccessibilityPollTick);
+            assert!(r.host.calls.is_empty());
+            r.host.trusted = false;
+            r.event(NativeEvent::TrayClicked);
+            assert!(r.host.calls.is_empty());
+            assert_eq!(r.host.polling.last(), Some(&true));
+            assert!(r.engine.controller.hotkeys().registered.is_empty());
+        }
+    }
+
+    #[test]
+    fn coming_back_reads_the_login_status() {
+        for platform in [Mac, Windows] {
+            let mut r = Rig::settings(platform);
+            assert_eq!(r.host.calls, ["show", "read login"]);
+            r.event(NativeEvent::LoginStatus(LoginItemStatus::RequiresApproval));
+            assert!(r.general().login.link.is_some());
+            r.ui(UiEvent::OpenLoginSettings);
+            assert_eq!(r.host.calls.last(), Some(&"open login"));
+            r.host.calls.clear();
+            r.host.labels.insert(0x67, "Y".into());
+            r.ui(UiEvent::Active);
+            assert_eq!(r.host.calls[0], "read login");
+            if platform == Windows {
+                assert_eq!(r.general().open_grid.name, "Win+Alt+Shift+Y");
+                assert_eq!(
+                    r.tray_entry(TrayAction::OpenGrid),
+                    Some(("Open Grid\tWin+Alt+Shift+Y", true))
+                );
+            }
+            r.event(NativeEvent::LoginStatus(LoginItemStatus::Enabled));
+            assert!(r.general().login.check.on);
+            assert!(r.general().login.link.is_none());
+            r.tray(TrayAction::About);
+            r.ui(UiEvent::Active);
+            assert!(
+                r.host
+                    .calls
+                    .ends_with(&["show", "read login", "read login"])
+            );
+            r.close();
+            r.host.calls.clear();
+            r.host.steps.clear();
+            r.ui(UiEvent::Active);
+            assert!(r.host.calls.is_empty());
+            assert!(r.host.steps.is_empty());
+        }
+        let mut r = Rig::new(Windows);
+        r.start();
+        r.host.labels.insert(0x67, "X".into());
+        r.ui(UiEvent::Active);
+        assert_eq!(r.host.calls, ["show", "update"]);
+        let Screen::Ready(view) = &r.host.window.unwrap().screen else {
+            unreachable!()
+        };
+        assert_eq!(view.grid.chords[0].name, "Win+Alt+Shift+X");
+    }
+
+    #[test]
+    fn two_login_clicks_use_the_same_system_answer() {
+        let mut r = Rig::settings(Mac);
+        for status in [LoginItemStatus::Disabled, LoginItemStatus::Enabled] {
+            r.event(NativeEvent::LoginStatus(status));
+            r.ui(UiEvent::ToggleLogin);
+            r.ui(UiEvent::ToggleLogin);
+            assert_eq!(
+                r.host.login_requests.len(),
+                if status == LoginItemStatus::Enabled {
+                    4
+                } else {
+                    2
+                }
+            );
+            assert_eq!(
+                r.general().login.check.on,
+                status == LoginItemStatus::Enabled
+            );
+        }
+        assert_eq!(r.host.login_requests, [true, true, false, false]);
+    }
+
+    #[test]
+    fn opening_our_window_closes_the_grid() {
+        for action in [
+            TrayAction::Settings,
+            TrayAction::About,
+            TrayAction::EnableAccessibility,
+        ] {
+            let mut r = Rig::new(Mac);
+            r.start();
+            r.press(0);
+            if action == TrayAction::EnableAccessibility {
+                r.host.trusted = false;
+                r.event(NativeEvent::TrayClicked);
+            }
+            r.host.calls.clear();
+            r.tray(action);
+            assert!(r.host.calls.starts_with(&["close grid", "show"]));
+            assert!(!r.engine.controller.hotkeys().grabbed);
+            assert!(r.host.prompts.is_empty());
+        }
+        let mut r = Rig::new(Mac);
+        r.engine.state.onboarding.onboarding_started = true;
+        r.start();
+        r.press(0);
+        r.host.trusted = false;
+        r.event(NativeEvent::TrayClicked);
+        r.host.calls.clear();
+        r.host.trusted = true;
+        r.event(NativeEvent::AccessibilityPollTick);
+        assert_eq!(r.host.calls, ["close grid", "show", "say"]);
+        for overlay in [false, true] {
+            let mut r = Rig::new(Mac);
+            r.start();
+            if overlay {
+                r.overlay_commit();
+            } else {
+                r.press(1);
+            }
+            r.tray(TrayAction::Settings);
+            assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+            r.complete(1, FAILED);
+            assert_eq!(r.host.beeps, 1);
+            r.press(2);
+            assert_eq!(r.host.placements.len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_window_is_not_updated() {
+        let mut r = Rig::new(Mac);
+        r.host.trusted = false;
+        r.start();
+        r.event(NativeEvent::AccessibilityPollTick);
+        r.event(NativeEvent::KeyboardLayoutChanged);
+        assert_eq!(r.host.calls, ["save", "show"]);
+        r.tray(TrayAction::Settings);
+        r.host.calls.clear();
+        r.event(NativeEvent::KeyboardLayoutChanged);
+        r.ui(UiEvent::Tab(Tab::General));
+        r.event(NativeEvent::LoginStatus(LoginItemStatus::Disabled));
+        assert!(r.host.calls.is_empty());
+        r.host.labels.insert(hid::G.into(), "X".into());
+        r.event(NativeEvent::KeyboardLayoutChanged);
+        assert_eq!(r.host.calls, ["update"]);
+        assert_eq!(r.general().open_grid.name, "⌃⌥⇧X");
+    }
+
+    #[test]
+    fn the_first_tray_and_grid_use_the_launch_language() {
+        for (platform, locale, granted, lang, labels) in [
+            (
+                Mac,
+                "en-US",
+                false,
+                Lang::En,
+                vec![
+                    "Enable Accessibility…",
+                    "Open Grid",
+                    "Settings…",
+                    "About OrthantDev",
+                    "Quit OrthantDev",
+                ],
+            ),
+            (
+                Mac,
+                "zh-TW",
+                false,
+                Lang::ZhHant,
+                vec![
+                    "啟用輔助使用⋯",
+                    "開啟格線",
+                    "設定⋯",
+                    "關於 OrthantDev",
+                    "結束 OrthantDev",
+                ],
+            ),
+            (
+                Mac,
+                "zh-CN",
+                true,
+                Lang::ZhHans,
+                vec![
+                    "打开网格   ⌃⌥⇧G",
+                    "设置…",
+                    "关于 OrthantDev",
+                    "退出 OrthantDev",
+                ],
+            ),
+            (
+                Windows,
+                "zh-Hant-TW",
+                true,
+                Lang::ZhHant,
+                vec![
+                    "開啟格線\tWin+Alt+Shift+G",
+                    "設定⋯",
+                    "關於 OrthantDev",
+                    "結束 OrthantDev",
+                ],
+            ),
+        ] {
+            let mut r = Rig::new(platform);
+            assert_eq!(r.engine.strings().lang, Lang::En);
+            assert!(r.engine.launch.language_choice.is_none());
+            r.engine = r.engine.with_launch(Launch {
+                languages: vec![locale.into()],
+                ..Launch::default()
+            });
+            r.host.trusted = granted;
+            r.start();
+            assert_eq!(r.engine.strings().lang, lang);
+            assert!(r.logged(&format!("language: choice=system shown={}", lang.tag())));
+            let actual: Vec<_> = r
+                .host
+                .tray
+                .iter()
+                .filter_map(|entry| match entry {
+                    TrayEntry::Item {
+                        label,
+                        enabled,
+                        action,
+                    } => {
+                        assert_eq!(*enabled, granted || *action != TrayAction::OpenGrid);
+                        Some(label.as_str())
+                    }
+                    TrayEntry::Separator => None,
+                })
+                .collect();
+            assert_eq!(actual, labels);
+            assert!(matches!(
+                r.host.tray.as_slice(),
+                [
+                    ..,
+                    TrayEntry::Separator,
+                    TrayEntry::Item {
+                        action: TrayAction::Quit,
+                        ..
+                    }
+                ]
+            ));
+            assert_eq!(
+                crate::tray::tray_tooltip(r.engine.identity, platform, None, r.engine.strings())
+                    .as_deref(),
+                Some("OrthantDev")
+            );
+            if !granted {
+                r.host.trusted = true;
+                r.event(NativeEvent::AccessibilityPollTick);
+            }
+            r.press(0);
+            assert_eq!(
+                r.engine
+                    .controller
+                    .session()
+                    .unwrap()
+                    .borrow()
+                    .strings()
+                    .lang,
+                lang
+            );
+        }
+    }
+
+    #[test]
+    fn launch_keeps_a_whole_choice_and_treats_blank_as_system() {
+        for (stored, choice, system, shown) in [
+            ("zh-Hant-HK", Some("zh-Hant-HK"), "en", Lang::ZhHantHk),
+            ("ja", Some("ja"), "zh-TW", Lang::ZhHant),
+            ("ja", Some("ja"), "en", Lang::En),
+            ("", None, "zh-CN", Lang::ZhHans),
+            ("   ", None, "zh-CN", Lang::ZhHans),
+            ("\t", None, "zh-CN", Lang::ZhHans),
+        ] {
+            let mut r = Rig::new(Windows);
+            r.engine = r.engine.with_launch(Launch {
+                languages: vec![system.into()],
+                language_choice: Some(stored.into()),
+                ..Launch::default()
+            });
+            r.start();
+            assert_eq!(r.engine.strings().lang, shown);
+            assert_eq!(r.engine.launch.language_choice.as_deref(), choice);
+            assert!(r.host.language_writes.is_empty());
+            assert_eq!(r.host.window.as_ref().unwrap().lang, shown);
+        }
+    }
+
+    #[test]
+    fn a_language_change_reaches_everything() {
+        let mut r = Rig::new(Windows);
+        let grid = &mut r.engine.state.bindings[0];
+        grid.chord = KeyChord::us(0x0007_002C, grid.chord.unwrap().mods);
+        r.start();
+        r.tray(TrayAction::Settings);
+        r.ui(UiEvent::PickLanguage(Some(Lang::ZhHans)));
+        assert_eq!(r.host.language_writes, [Some("zh-Hans".into())]);
+        assert_eq!(r.general().open_grid.name, "Win+Alt+Shift+空格键");
+        assert_eq!(
+            r.tray_entry(TrayAction::OpenGrid),
+            Some(("打开网格\tWin+Alt+Shift+空格键", true))
+        );
+        assert_eq!(r.tray_entry(TrayAction::Settings), Some(("设置…", true)));
+        assert_eq!(r.host.window.as_ref().unwrap().lang, Lang::ZhHans);
+        assert!(r.logged("language: choice=zh-Hans shown=zh-Hans"));
+        r.press(0);
+        assert_eq!(
+            r.engine
+                .controller
+                .session()
+                .unwrap()
+                .borrow()
+                .strings()
+                .lang,
+            Lang::ZhHans
+        );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_language_until_quit() {
+        let mut r = Rig::settings(Mac);
+        r.host.refuse_language = true;
+        r.ui(UiEvent::PickLanguage(Some(Lang::ZhHant)));
+        assert_eq!(r.host.language_writes, [Some("zh-Hant".into())]);
+        assert_eq!(r.tray_entry(TrayAction::Settings), Some(("設定⋯", true)));
+        assert_eq!(r.host.window.as_ref().unwrap().lang, Lang::ZhHant);
+        assert!(
+            r.general()
+                .languages
+                .iter()
+                .any(|entry| entry.chosen && entry.choice == Some(Lang::ZhHant))
+        );
+        r.press(0);
+        assert_eq!(
+            r.engine
+                .controller
+                .session()
+                .unwrap()
+                .borrow()
+                .strings()
+                .lang,
+            Lang::ZhHant
+        );
+    }
+
+    #[test]
+    fn quick_language_picks_keep_the_last_then_system_reuses_launch_languages() {
+        for (locale, picked, system, settings) in [
+            ("en-US", Lang::ZhHant, Lang::En, "Settings…"),
+            ("zh-HK", Lang::ZhHantHk, Lang::ZhHantHk, "設定⋯"),
+        ] {
+            let mut r = Rig::new(Mac);
+            r.engine = r.engine.with_launch(Launch {
+                languages: vec![locale.into()],
+                ..Launch::default()
+            });
+            r.start();
+            r.tray(TrayAction::Settings);
+            r.ui(UiEvent::PickLanguage(Some(Lang::ZhHans)));
+            r.ui(UiEvent::PickLanguage(Some(Lang::ZhHant)));
+            assert_eq!(
+                r.host.language_writes,
+                [Some("zh-Hans".into()), Some("zh-Hant".into())]
+            );
+            assert_eq!(r.host.window.as_ref().unwrap().lang, picked);
+            r.press(0);
+            assert_eq!(
+                r.engine
+                    .controller
+                    .session()
+                    .unwrap()
+                    .borrow()
+                    .strings()
+                    .lang,
+                picked
+            );
+            r.event(NativeEvent::ClickAway);
+            r.ui(UiEvent::PickLanguage(None));
+            assert_eq!(r.host.language_writes.last(), Some(&None));
+            assert!(r.general().languages[0].chosen);
+            assert_eq!(r.host.window.as_ref().unwrap().lang, system);
+            assert_eq!(r.tray_entry(TrayAction::Settings), Some((settings, true)));
+            r.press(0);
+            assert_eq!(
+                r.engine
+                    .controller
+                    .session()
+                    .unwrap()
+                    .borrow()
+                    .strings()
+                    .lang,
+                system
+            );
         }
     }
 
@@ -1313,8 +2628,16 @@ mod tests {
         );
         assert!(r.engine.controller.hotkeys().attempts.is_empty());
         assert_eq!(r.host.polling, [true]);
-        assert_eq!(r.engine.state.onboarding, OnboardingState::default());
-        assert!(r.host.saved.is_empty());
+        assert_eq!(
+            r.engine.state.onboarding,
+            OnboardingState {
+                onboarding_started: true,
+                ..OnboardingState::default()
+            }
+        );
+        assert_eq!(r.host.saved, [r.engine.state.clone()]);
+        assert_eq!(r.shown(), Some(Shown::Permission));
+        assert!(r.host.prompts.is_empty());
         assert_eq!(
             r.tray_entry(TrayAction::EnableAccessibility),
             Some(("Enable Accessibility…", true))
@@ -1330,11 +2653,17 @@ mod tests {
         for _ in 0..2 {
             r.event(NativeEvent::TrayAction(TrayAction::EnableAccessibility));
         }
-        assert_eq!(r.host.prompts, [false, true]);
+        assert_eq!(r.shown(), Some(Shown::Permission));
+        assert!(r.host.prompts.is_empty());
         assert_eq!(r.host.saved.len(), 1);
+        r.ui(UiEvent::OpenAccessibility);
+        r.ui(UiEvent::OpenAccessibility);
+        assert_eq!(r.host.prompts, [false, true]);
+        assert_eq!(r.host.saved.len(), 2);
         assert_eq!(
-            r.host.saved[0].onboarding,
+            r.host.saved[1].onboarding,
             OnboardingState {
+                onboarding_started: true,
                 accessibility_prompted: true,
                 ..OnboardingState::default()
             }
@@ -1351,7 +2680,8 @@ mod tests {
         assert_eq!(r.tray_entry(TrayAction::EnableAccessibility), None);
         r.event(NativeEvent::TrayAction(TrayAction::EnableAccessibility));
         assert_eq!(r.host.prompts.len(), 2);
-        assert_eq!(r.engine.state, r.host.saved[0]);
+        assert_eq!(r.engine.state, *r.host.saved.last().unwrap());
+        assert_eq!(r.shown(), Some(Shown::Ready));
     }
 
     #[test]

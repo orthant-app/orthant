@@ -75,6 +75,8 @@ fn main() {
 
     let (store, state) = orthant_app::load_store(identity, paths, &dirs);
 
+    let launch = orthant_app::launch(identity);
+
     // An agent never quits because its last window closed.
     let app = gpui_platform::application()
         .with_assets(orthant_app::Icons)
@@ -88,7 +90,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
 
-        if !orthant_app::start(cx, &flags, identity, store, state) {
+        if !orthant_app::start(cx, &flags, identity, store, state, launch) {
             // A missing native event host is fatal. Individual refusals aren't.
             std::process::exit(3);
         }

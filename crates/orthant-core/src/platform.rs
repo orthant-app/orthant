@@ -165,6 +165,8 @@ pub enum NativeEvent {
     TrayClicked,
     TrayAction(crate::tray::TrayAction),
     Ui(crate::screens::UiEvent),
+    LoginStatus(crate::login_item::LoginItemStatus),
+    SaveDue,
     KeyboardLayoutChanged,
     AppearanceChanged,
     AccessibilityPollTick,

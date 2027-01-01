@@ -14,7 +14,6 @@ pub(crate) use defaults::read_persistent_domain;
 mod fade;
 mod hotkeys;
 mod keyboard_layout;
-#[allow(dead_code)] // Used by the language picker.
 pub(crate) mod languages;
 mod login_item;
 mod monitors;
@@ -29,10 +28,10 @@ use crate::overlay::{
     placement_scale, summon_fields,
 };
 use crate::platform::{
-    DisplayInfo, NativeEvent, PanelSetup, Rect, Shell, finish_update, log_login_status,
-    tray::AppTray,
+    DisplayInfo, NativeEvent, PanelSetup, Rect, Shell, finish_update, tray::AppTray,
 };
 use crate::store::Store;
+use crate::ui::theme::Theme;
 pub use ax_sys::{request_trust as request_accessibility, trusted as accessibility_trusted};
 use gpui::{
     AnyWindowHandle, App, AppContext, BorrowAppContext, Bounds, DisplayId as GpuiDisplayId, Entity,
@@ -40,14 +39,13 @@ use gpui::{
 };
 use hotkeys::CarbonHotkeys;
 use keyboard_layout::LayoutObserver;
-use login_item::MacLoginItemWorker;
+pub(super) use login_item::MacLoginItemWorker as LoginItemWorker;
 use objc2::MainThreadMarker;
 use objc2::encode::{Encode, Encoding};
-use orthant_core::engine::{AppEngine, AppState, EngineHost};
+use orthant_core::engine::{AppEngine, AppState, EngineHost, Launch};
 use orthant_core::fading::{self, Fading, Removal};
 use orthant_core::geometry::WinRect;
 use orthant_core::identity::{AppIdentity, PlatformKind};
-use orthant_core::login_item::LoginItemStatus;
 use orthant_core::mac::{
     Generation,
     ax::Ax,
@@ -58,6 +56,7 @@ use orthant_core::mac::{
     },
     windows::{self, DeferredEuiRestore},
 };
+use orthant_core::screens::WindowView;
 use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
 use orthant_core::tray::TrayEntry;
@@ -77,7 +76,6 @@ unsafe impl Encode for NSOperatingSystemVersion {
     const ENCODING: Encoding = Encoding::Struct("?", &[isize::ENCODING; 3]);
 }
 
-#[allow(dead_code)] // Used by the Settings wording.
 pub(crate) fn major_version() -> Option<u32> {
     // SAFETY: NSProcessInfo returns the version by value, independent of language.
     unsafe {
@@ -189,7 +187,6 @@ struct MacOverlay {
     ax_poll_task: Option<gpui::Task<()>>,
     _layout: Option<LayoutObserver>,
     _appearance: appearance::Watch,
-    _login_item: MacLoginItemWorker,
     /// Main-thread ownership outlives both the placement and its host.
     eui: EuiRetryState<ax_sys::Element>,
     events: async_channel::Sender<NativeEvent>,
@@ -214,6 +211,7 @@ pub(crate) fn start(
     identity: AppIdentity,
     store: Store,
     state: AppState,
+    launch: Launch,
     events: async_channel::Sender<NativeEvent>,
 ) -> bool {
     let _main = MainThreadMarker::new().expect("macOS startup requires the main thread");
@@ -240,28 +238,30 @@ pub(crate) fn start(
             return false;
         }
     };
-    let login_item = MacLoginItemWorker::new();
-    let reply = login_item.status();
-    cx.spawn(async move |_| {
-        log_login_status(reply.recv().await.unwrap_or(LoginItemStatus::Unsupported));
-    })
-    .detach();
-
+    let engine = AppEngine::new(
+        identity,
+        PlatformKind::Mac,
+        state,
+        hotkeys,
+        flags.seed_rect_offset,
+        overlay::a11y::announce_path(),
+    )
+    .with_launch(launch);
+    let shell = Shell::new(
+        identity,
+        store,
+        engine.strings(),
+        flags.dev_page,
+        cx,
+        &events,
+    );
     cx.set_global(MacOverlay {
-        engine: AppEngine::new(
-            identity,
-            PlatformKind::Mac,
-            state,
-            hotkeys,
-            flags.seed_rect_offset,
-            overlay::a11y::announce_path(),
-        ),
-        shell: Shell::new(identity, store),
+        engine,
+        shell,
         pending_menu: None,
         ax_poll_task: None,
         _layout: Some(LayoutObserver::install(events.clone())),
         _appearance: appearance::Watch::install(events.clone()),
-        _login_item: login_item,
         eui: EuiRetryState::default(),
         _screens: monitors::ScreenWatch::install(events.clone()),
         events,
@@ -273,7 +273,7 @@ pub(crate) fn start(
     });
     with_host(cx, |engine, host| {
         appearance::apply(host.cx);
-        engine.set_text_scale(f64::from(crate::ui::theme::Theme::get(host.cx).text_scale));
+        engine.set_text_scale(f64::from(Theme::get(host.cx).text_scale));
         let summary = engine.start(host, &mut log::Stdout);
         host.shell.ready(summary);
     });
@@ -299,6 +299,10 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
             setup: PanelSetup::default(),
         };
         f(&mut overlay.engine, &mut host);
+        Theme::set_language(host.cx, overlay.engine.strings().lang);
+        overlay
+            .engine
+            .set_text_scale(f64::from(Theme::get(host.cx).text_scale));
         (
             overlay.engine.take_overlay_events(),
             overlay.shell.quit_reason,
@@ -429,6 +433,41 @@ fn remove_faded(cx: &mut App, panels: &Rc<RefCell<Vec<usize>>>, panel: FadingPan
 }
 
 impl EngineHost for MacAppHost<'_> {
+    fn show_window(&mut self, view: &WindowView) {
+        if !self.shell.launching_dev_page {
+            crate::platform::show_screen(self.cx, view, appearance::apply);
+        }
+    }
+    fn update_window(&mut self, view: &WindowView) {
+        crate::window::update(
+            self.cx,
+            crate::window::Content::Screen(Box::new(view.clone())),
+        );
+    }
+    fn hide_window(&mut self) {
+        crate::window::hide(self.cx);
+    }
+    fn say(&mut self, text: &str) {
+        crate::window::say(self.cx, text.into());
+    }
+    fn read_login_status(&mut self) {
+        let _ = self.shell.replies.try_send(self.shell.login.status());
+    }
+    fn set_login_item(&mut self, on: bool) {
+        let _ = self
+            .shell
+            .replies
+            .try_send(self.shell.login.set_enabled(on));
+    }
+    fn open_login_settings(&mut self) {
+        drop(self.shell.login.open_settings());
+    }
+    fn store_language(&mut self, tag: Option<&str>) -> bool {
+        self.shell.choice.write(tag)
+    }
+    fn schedule_save(&mut self) {
+        crate::platform::schedule_save(&mut self.shell.save_timer, self.events, self.cx);
+    }
     fn active_display(&mut self) -> Option<DisplayInfo> {
         monitors::active_display()
     }

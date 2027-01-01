@@ -13,10 +13,11 @@ mod dpi;
 mod hotkeys;
 #[cfg(target_os = "windows")]
 mod keyboard_layout;
-#[allow(dead_code)] // Used by the language picker.
 pub(crate) mod languages;
 #[cfg(target_os = "windows")]
 mod login_item;
+#[cfg(target_os = "windows")]
+pub(super) use login_item::WinLoginItemWorker as LoginItemWorker;
 #[cfg(target_os = "windows")]
 mod panel;
 mod register;
@@ -130,7 +131,6 @@ mod host {
     use super::event_window::EventWindow;
     use super::hotkeys::{HotkeyHost, Win32Registrar, WinHotkeys};
     use super::keyboard_layout;
-    use super::login_item::WinLoginItem;
     use super::place;
     use super::win32::{self, SysWin32};
     use super::{appearance, dpi, panel, subclass};
@@ -141,17 +141,17 @@ mod host {
         self, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot, SharedSession, fade_fields,
         placement_scale, summon_fields,
     };
-    use crate::platform::{
-        DisplayInfo, NativeEvent, Rect, Shell, finish_update, log_login_status, tray::AppTray,
-    };
+    use crate::platform::{DisplayInfo, NativeEvent, Rect, Shell, finish_update, tray::AppTray};
     use crate::store::Store;
+    use crate::ui::theme::Theme;
     use gpui::{
         AnyWindowHandle, App, AppContext, BackgroundExecutor, BorrowAppContext, Bounds,
         DisplayId as GpuiDisplayId, Entity, Global, WindowBackgroundAppearance, WindowBounds,
         WindowKind, WindowOptions, point, px, size,
     };
-    use orthant_core::engine::{AppEngine, AppState, EngineHost};
+    use orthant_core::engine::{AppEngine, AppState, EngineHost, Launch};
     use orthant_core::identity::{AppIdentity, PlatformKind};
+    use orthant_core::screens::WindowView;
     use orthant_core::session::{DisplayId, SessionId};
     use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
     use orthant_core::tray::TrayEntry;
@@ -192,7 +192,6 @@ mod host {
         pending_menu: Option<AppTray>,
         labels: HashMap<u64, String>,
         _appearance: appearance::Watch,
-        _login_item: WinLoginItem,
         events: async_channel::Sender<NativeEvent>,
         flags: Flags,
         watch: Option<ForegroundWatch>,
@@ -215,6 +214,7 @@ mod host {
         identity: AppIdentity,
         store: Store,
         state: AppState,
+        launch: Launch,
         events: async_channel::Sender<NativeEvent>,
     ) -> bool {
         match dpi::monitors() {
@@ -244,23 +244,30 @@ mod host {
         };
         // A placed panel's own scale change ends the session too (subclass).
         subclass::set_events(Some(events.clone()));
-        let login_item = WinLoginItem::new(&identity);
-        log_login_status(login_item.status());
+        let engine = AppEngine::new(
+            identity,
+            PlatformKind::Windows,
+            state,
+            keys,
+            flags.seed_rect_offset,
+            overlay::a11y::announce_path(),
+        )
+        .with_launch(launch);
+        let shell = Shell::new(
+            identity,
+            store,
+            engine.strings(),
+            flags.dev_page,
+            cx,
+            &events,
+        );
         cx.set_global(WinOverlay {
             win_app_dir: identity.win_app_dir,
-            engine: AppEngine::new(
-                identity,
-                PlatformKind::Windows,
-                state,
-                keys,
-                flags.seed_rect_offset,
-                overlay::a11y::announce_path(),
-            ),
-            shell: Shell::new(identity, store),
+            engine,
+            shell,
             pending_menu: None,
             labels: HashMap::new(),
             _appearance: appearance::Watch::install(events.clone()),
-            _login_item: login_item,
             events,
             flags: flags.clone(),
             watch: None,
@@ -271,7 +278,7 @@ mod host {
         });
         with_host(cx, |engine, host| {
             appearance::apply(host.cx);
-            engine.set_text_scale(f64::from(crate::ui::theme::Theme::get(host.cx).text_scale));
+            engine.set_text_scale(f64::from(Theme::get(host.cx).text_scale));
             let summary = engine.start(host, &mut Stdout);
             host.shell.ready(summary);
         });
@@ -296,6 +303,10 @@ mod host {
                 pool: &mut overlay.pool,
             };
             f(&mut overlay.engine, &mut host);
+            Theme::set_language(host.cx, overlay.engine.strings().lang);
+            overlay
+                .engine
+                .set_text_scale(f64::from(Theme::get(host.cx).text_scale));
             (
                 overlay.engine.take_overlay_events(),
                 overlay.shell.quit_reason,
@@ -349,6 +360,41 @@ mod host {
     }
 
     impl EngineHost for WinAppHost<'_> {
+        fn show_window(&mut self, view: &WindowView) {
+            if !self.shell.launching_dev_page {
+                crate::platform::show_screen(self.cx, view, appearance::apply);
+            }
+        }
+        fn update_window(&mut self, view: &WindowView) {
+            crate::window::update(
+                self.cx,
+                crate::window::Content::Screen(Box::new(view.clone())),
+            );
+        }
+        fn hide_window(&mut self) {
+            crate::window::hide(self.cx);
+        }
+        fn say(&mut self, text: &str) {
+            crate::window::say(self.cx, text.into());
+        }
+        fn read_login_status(&mut self) {
+            let _ = self.shell.replies.try_send(self.shell.login.status());
+        }
+        fn set_login_item(&mut self, on: bool) {
+            let _ = self
+                .shell
+                .replies
+                .try_send(self.shell.login.set_enabled(on));
+        }
+        fn open_login_settings(&mut self) {
+            drop(self.shell.login.open_settings());
+        }
+        fn store_language(&mut self, tag: Option<&str>) -> bool {
+            self.shell.choice.write(tag)
+        }
+        fn schedule_save(&mut self) {
+            crate::platform::schedule_save(&mut self.shell.save_timer, self.events, self.cx);
+        }
         fn active_display(&mut self) -> Option<DisplayInfo> {
             let mut cursor = POINT::default();
             // SAFETY: the output pointer is valid. The point is passed by value.

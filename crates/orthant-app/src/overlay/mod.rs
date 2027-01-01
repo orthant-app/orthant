@@ -363,6 +363,7 @@ pub(crate) mod tests {
             disconnect: bool,
             captures: usize,
             placements: Vec<(SessionId, usize, WinRect)>,
+            window_calls: Vec<&'static str>,
         }
 
         impl PanelHost for Host<'_> {
@@ -414,6 +415,34 @@ pub(crate) mod tests {
         }
 
         impl EngineHost for Host<'_> {
+            fn show_window(&mut self, _: &orthant_core::screens::WindowView) {
+                self.window_calls.push("show");
+            }
+            fn update_window(&mut self, _: &orthant_core::screens::WindowView) {
+                self.window_calls.push("update");
+            }
+            fn hide_window(&mut self) {
+                self.window_calls.push("hide");
+            }
+            fn say(&mut self, _: &str) {
+                self.window_calls.push("say");
+            }
+            fn read_login_status(&mut self) {
+                self.window_calls.push("read login");
+            }
+            fn set_login_item(&mut self, _: bool) {
+                self.window_calls.push("set login");
+            }
+            fn open_login_settings(&mut self) {
+                self.window_calls.push("open login");
+            }
+            fn store_language(&mut self, _: Option<&str>) -> bool {
+                self.window_calls.push("language");
+                true
+            }
+            fn schedule_save(&mut self) {
+                self.window_calls.push("schedule");
+            }
             fn active_display(&mut self) -> Option<DisplayInfo> {
                 None
             }
@@ -462,6 +491,7 @@ pub(crate) mod tests {
                 disconnect: false,
                 captures: 0,
                 placements: Vec::new(),
+                window_calls: Vec::new(),
             };
             let mut lines = Vec::<String>::new();
             engine.start(&mut host, &mut lines);
@@ -528,6 +558,7 @@ pub(crate) mod tests {
                     disconnect: false,
                     captures: 0,
                     placements: Vec::new(),
+                    window_calls: Vec::new(),
                 };
                 let mut lines = Vec::<String>::new();
                 engine.start(&mut host, &mut lines);
@@ -647,6 +678,7 @@ pub(crate) mod tests {
                 disconnect: true,
                 captures: 0,
                 placements: Vec::new(),
+                window_calls: Vec::new(),
             };
             let mut lines = Vec::<String>::new();
             engine.start(&mut host, &mut lines);

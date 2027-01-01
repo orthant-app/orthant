@@ -11,17 +11,23 @@ use gpui::{
 };
 use orthant_core::identity::PlatformKind;
 use orthant_core::reveal::{Reveal, Wait};
-use orthant_core::screens::{Pane, Screen, WindowView};
+use orthant_core::screens::{Pane, Screen, UiEvent, WindowView};
 use std::rc::Rc;
 use std::time::Instant;
 
 pub(crate) enum Content {
     Dev(u8),
-    #[cfg_attr(not(test), allow(dead_code))] // Supplied by the engine.
     Screen(Box<WindowView>),
 }
 
 impl Content {
+    fn showing(&self) -> Option<u64> {
+        match self {
+            Self::Dev(_) => None,
+            Self::Screen(view) => Some(view.showing),
+        }
+    }
+
     fn names(&self) -> (&'static str, &'static str) {
         let Self::Screen(view) = self else {
             return ("dev", "-");
@@ -64,7 +70,8 @@ pub(crate) trait Native {
 enum Request {
     Show(Content, Instant),
     Update(Content),
-    Hide(&'static str),
+    Close(Option<u64>),
+    Hide,
     Say(String),
     Painted(u64),
     Submitted(u64),
@@ -88,7 +95,7 @@ pub(crate) fn install(cx: &mut App, setup: Setup, send: Send) {
                 window = Live::open(cx, &setup, send.clone()).await;
             }
             if let Some(window) = &mut window {
-                window.receive(request, cx).await;
+                window.receive(request, &send, cx).await;
             }
         }
     })
@@ -100,17 +107,14 @@ pub(crate) fn show(cx: &mut App, content: Content) {
     enqueue(cx, Request::Show(content, cx.background_executor().now()));
 }
 
-#[allow(dead_code)] // Used by the screens.
 pub(crate) fn update(cx: &mut App, content: Content) {
     enqueue(cx, Request::Update(content));
 }
 
-#[allow(dead_code)] // Used by the engine.
 pub(crate) fn hide(cx: &mut App) {
-    enqueue(cx, Request::Hide("engine"));
+    enqueue(cx, Request::Hide);
 }
 
-#[allow(dead_code)] // Used by the screens.
 pub(crate) fn say(cx: &mut App, text: String) {
     enqueue(cx, Request::Say(text));
 }
@@ -131,6 +135,12 @@ struct Root {
     content: Option<Content>,
     first_picture: Option<u64>,
     submit_on_paint: bool,
+}
+
+impl Root {
+    fn showing(&self) -> Option<u64> {
+        self.content.as_ref().and_then(Content::showing)
+    }
 }
 
 impl Render for Root {
@@ -200,17 +210,31 @@ impl Live {
         // draw empty, and start watching for a picture only after placement.
         let handle = match cx
             .open_window(options, |window, cx| {
-                window.on_window_should_close(cx, |_, cx| {
-                    enqueue(cx, Request::Hide("close"));
+                window.on_window_should_close(cx, |window, cx| {
+                    // A Show may already be queued ahead of this close.
+                    let showing = window
+                        .root::<Root>()
+                        .flatten()
+                        .and_then(|root| root.read(cx).showing());
+                    enqueue(cx, Request::Close(showing));
                     false
                 });
-                cx.new(|cx| Root {
-                    screens: cx.new(|cx| Screens::new(send, cx)),
-                    field: None,
-                    focus: root_focus(window, cx),
-                    content: None,
-                    first_picture: None,
-                    submit_on_paint: false,
+                cx.new(|cx| {
+                    let active = send.clone();
+                    cx.observe_window_activation(window, move |root: &mut Root, window, cx| {
+                        if window.is_window_active() && root.showing().is_some() {
+                            active(UiEvent::Active, cx);
+                        }
+                    })
+                    .detach();
+                    Root {
+                        screens: cx.new(|cx| Screens::new(send, cx)),
+                        field: None,
+                        focus: root_focus(window, cx),
+                        content: None,
+                        first_picture: None,
+                        submit_on_paint: false,
+                    }
                 })
             })
             .await
@@ -238,9 +262,16 @@ impl Live {
         })
     }
 
-    async fn receive(&mut self, request: Request, cx: &mut AsyncApp) {
+    async fn receive(&mut self, request: Request, send: &Send, cx: &mut AsyncApp) {
+        let current = || {
+            self.handle
+                .read_with(cx, |root, _| root.showing())
+                .expect("the app window stays open")
+        };
         let leaving = match &request {
-            Request::Hide(_) => true,
+            Request::Close(showing) if *showing != current() => return,
+            Request::Update(next) if next.showing() != current() => return,
+            Request::Hide | Request::Close(_) => true,
             Request::Show(next, _) | Request::Update(next) => !next.shows_field(),
             _ => false,
         };
@@ -287,13 +318,21 @@ impl Live {
                     self.set_content(Some(content), None, cx);
                 }
             }
-            Request::Hide(by) => {
+            Request::Hide | Request::Close(_) => {
                 if self.reveal.is_up() {
                     self.reveal.hide();
                     self.deadline = None;
                     self.sentences.clear();
                     self.native.hide();
                     self.set_content(None, None, cx);
+                    let by = if let Request::Close(showing) = request {
+                        if let Some(showing) = showing {
+                            cx.update(|cx| send(UiEvent::Closed(showing), cx));
+                        }
+                        "close"
+                    } else {
+                        "engine"
+                    };
                     log::line("window: hidden", &[("by", by.into())]);
                 }
             }
@@ -514,6 +553,123 @@ mod tests {
 
     fn tree(view: &mut VisualTestContext) -> String {
         view.update(|window, _| window.debug_a11y_tree_json().unwrap())
+    }
+
+    #[gpui::test]
+    fn every_show_reads_appearance_before_presenting_the_screen(cx: &mut TestAppContext) {
+        use orthant_core::{
+            languages::Lang,
+            screens::{Shown, Tab},
+        };
+        let calls = setup(cx);
+        let mut reads = Vec::new();
+        for (index, shown) in [
+            Shown::Permission,
+            Shown::Ready,
+            Shown::Settings(Tab::General),
+            Shown::Settings(Tab::About),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let view =
+                crate::ui::screens::view(PlatformKind::Mac, Lang::En, Tab::General, |facts| {
+                    facts.shown = shown;
+                    facts.showing = index as u64 + 1;
+                });
+            send(cx, |cx| {
+                crate::platform::show_screen(cx, &view, |cx| {
+                    reads.push(calls.names().len());
+                    let appearance = crate::ui::theme::Appearance {
+                        dark: index % 2 == 0,
+                        accent: None,
+                        text_scale: 1.,
+                        reduce_motion: false,
+                    };
+                    crate::platform::apply_appearance(cx, appearance);
+                })
+            });
+            assert_eq!(cx.update(|cx| Theme::get(cx).dark), index % 2 == 0);
+        }
+        assert_eq!(reads, [0, 2, 3, 4]);
+        assert_eq!(
+            calls.names(),
+            ["conceal", "reveal", "forward", "forward", "forward"]
+        );
+    }
+
+    #[gpui::test]
+    fn active_and_close_report_the_visible_showing(cx: &mut TestAppContext) {
+        use orthant_core::{
+            languages::Lang,
+            screens::{Tab, UiEvent},
+        };
+        let calls = Calls::default();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let out = events.clone();
+        cx.set_global(calls.clone());
+        cx.set_global(Theme::default());
+        cx.update(|cx| {
+            install(
+                cx,
+                Setup {
+                    platform: PlatformKind::Mac,
+                    options: |_| WindowOptions::default(),
+                    adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
+                },
+                Rc::new(move |event, cx| {
+                    out.borrow_mut()
+                        .push((event, cx.global::<Calls>().names().pop()));
+                }),
+            )
+        });
+        let content = |showing| {
+            Content::Screen(Box::new(crate::ui::screens::view(
+                PlatformKind::Mac,
+                Lang::En,
+                Tab::General,
+                |f| f.showing = showing,
+            )))
+        };
+        send(cx, |cx| show(cx, content(41)));
+        assert_eq!(cx.windows().len(), 1);
+        let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+        view.deactivate_window();
+        view.simulate_accessibility_activation();
+        events.take();
+        view.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(events.take(), [(UiEvent::Active, Some("reveal".into()))]);
+        view.deactivate_window();
+        send(cx, |cx| show(cx, content(42)));
+        send(cx, |cx| update(cx, content(42)));
+        assert!(!view.simulate_close());
+        cx.run_until_parked();
+        assert_eq!(events.take(), [(UiEvent::Closed(42), Some("hide".into()))]);
+        assert!(calls.0.borrow().last().unwrap().tree.contains("Columns"));
+        send(cx, |cx| show(cx, content(43)));
+        send(cx, hide);
+        assert!(events.take().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_queued_show_survives_an_older_native_close(cx: &mut TestAppContext) {
+        use orthant_core::{languages::Lang, screens::Tab};
+        let calls = setup(cx);
+        let content = |showing| {
+            Content::Screen(Box::new(crate::ui::screens::view(
+                PlatformKind::Mac,
+                Lang::En,
+                Tab::General,
+                |f| f.showing = showing,
+            )))
+        };
+        send(cx, |cx| show(cx, content(11)));
+        let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|cx| show(cx, content(12)));
+        assert!(!view.simulate_close());
+        cx.run_until_parked();
+        assert_eq!(calls.names(), ["conceal", "reveal", "forward"]);
     }
 
     #[gpui::test]

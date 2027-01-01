@@ -10,11 +10,10 @@ pub use ui::icons::Icons;
 
 use flags::Flags;
 use gpui::App;
-use orthant_core::engine::AppState;
+use orthant_core::engine::{AppState, Launch};
 use orthant_core::identity::{AppIdentity, PlatformKind};
 use orthant_core::platform::NativeEvent;
 use orthant_core::session::SessionId;
-use orthant_core::tray::TrayAction;
 use overlay::{OpenBatch, OpenResult};
 use platform::single_instance::{SingleInstanceError, SingleInstanceGuard};
 use store::{OsBaseDirs, Store, StorePaths};
@@ -62,6 +61,27 @@ pub fn load_store(
     (store, state)
 }
 
+fn version(source: Option<&str>) -> String {
+    orthant_core::screens::version_line(
+        "",
+        env!("CARGO_PKG_VERSION"),
+        source.and_then(|hash| hash.get(..7)).unwrap_or_default(),
+    )
+}
+
+/// Read system preferences once, before the first menu or window.
+pub fn launch(identity: AppIdentity) -> Launch {
+    Launch {
+        languages: platform::languages::system(),
+        language_choice: platform::languages::Choice::of(&identity).read(),
+        #[cfg(target_os = "macos")]
+        mac_version: platform::mac::major_version(),
+        #[cfg(target_os = "windows")]
+        mac_version: None,
+        version: version(SOURCE),
+    }
+}
+
 /// Run one native event at a time, including all of its asynchronous opens.
 pub fn start(
     cx: &mut App,
@@ -69,6 +89,7 @@ pub fn start(
     identity: AppIdentity,
     store: Store,
     state: AppState,
+    launch: Launch,
 ) -> bool {
     let (tx, rx) = async_channel::unbounded::<NativeEvent>();
     let events = tx.clone();
@@ -84,17 +105,7 @@ pub fn start(
     cx.spawn(async move |cx| {
         event_pump(rx, |step| match step {
             PumpStep::Native(event) => {
-                let batch = cx.update(|cx| {
-                    let page = match event {
-                        NativeEvent::TrayAction(TrayAction::Settings) => 0,
-                        NativeEvent::TrayAction(TrayAction::About) => 1,
-                        _ => return platform::handle(event, cx),
-                    };
-                    // Release the grid's keys even if the menu click was not observed.
-                    let batch = platform::handle(NativeEvent::ClickAway, cx);
-                    window::show(cx, window::Content::Dev(page));
-                    batch
-                });
+                let batch = cx.update(|cx| platform::handle(event, cx));
                 if matches!(event, NativeEvent::TrayClicked) {
                     platform::track_menu(cx);
                 }
@@ -107,7 +118,7 @@ pub fn start(
         .await;
     })
     .detach();
-    let started = platform::start(cx, flags, identity, store, state, tx);
+    let started = platform::start(cx, flags, identity, store, state, launch, tx);
     if started && flags.dev_page {
         window::show(cx, window::Content::Dev(0));
     }
@@ -179,6 +190,12 @@ mod tests {
                 (SessionId(2), Ok(())),
             ]
         );
+    }
+
+    #[test]
+    fn the_dev_version_includes_only_the_short_source() {
+        assert_eq!(version(Some("4aaac8a1234567")), "0.0.0 (4aaac8a)");
+        assert_eq!(version(None), "");
     }
 
     #[test]

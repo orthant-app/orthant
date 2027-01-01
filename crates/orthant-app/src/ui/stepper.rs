@@ -15,7 +15,6 @@ use orthant_core::{
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by General.
 pub(crate) fn stepper(view: &StepperView, send: Send) -> impl IntoElement {
     Stepper(view.clone(), send)
 }

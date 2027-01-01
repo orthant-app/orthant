@@ -44,7 +44,6 @@ fn wait_for_fade(timer: Task<()>, window: &Window, cx: &App) -> Fade {
     Fade { start, _wake: wake }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 impl ScrollArea {
     pub fn new(id: &'static str, _: &mut Context<Self>) -> Self {
         Self {
@@ -62,6 +61,7 @@ impl ScrollArea {
         Pane(this.clone(), child).into_any_element()
     }
 
+    #[cfg(test)]
     pub(super) fn offset(&self) -> Pixels {
         self.scroll.offset().y
     }

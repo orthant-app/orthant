@@ -70,11 +70,15 @@ pub fn start(
     store: Store,
     state: AppState,
 ) -> bool {
-    #[cfg(target_os = "macos")]
-    window::install(cx, platform::mac::window::SETUP);
-    #[cfg(target_os = "windows")]
-    window::install(cx, platform::win::window::SETUP);
     let (tx, rx) = async_channel::unbounded::<NativeEvent>();
+    let events = tx.clone();
+    let send: ui::Send = std::rc::Rc::new(move |event, _| {
+        let _ = events.try_send(NativeEvent::Ui(event));
+    });
+    #[cfg(target_os = "macos")]
+    window::install(cx, platform::mac::window::SETUP, send);
+    #[cfg(target_os = "windows")]
+    window::install(cx, platform::win::window::SETUP, send);
     // Arm the receiver before the host announces readiness. No callback
     // runs until this launch update returns to GPUI.
     cx.spawn(async move |cx| {

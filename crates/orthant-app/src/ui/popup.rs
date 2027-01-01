@@ -12,7 +12,6 @@ use gpui::{
 use orthant_core::screens::{LanguageEntry, UiEvent};
 use std::{cell::Cell, rc::Rc};
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by General.
 pub(crate) fn language_list(name: &str, entries: &[LanguageEntry], send: Send) -> impl IntoElement {
     popup(name, entries, Some(send))
 }

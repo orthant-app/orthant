@@ -1,0 +1,870 @@
+use super::*;
+use crate::ui::{
+    fit,
+    testing::{Events, Probe, TestWindow, picture},
+    theme::{Theme, color, tokens},
+};
+use gpui::{FocusHandle, PlatformInput, point, px};
+use orthant_core::{
+    bindings::default_bindings,
+    identity::{
+        HotkeyProfile,
+        PlatformKind::{self, Mac, Windows},
+    },
+    languages::Lang::{self, *},
+    login_item::LoginItemStatus::*,
+    screens::*,
+    settings::Settings,
+    strings::Strings,
+};
+use std::{rc::Rc, time::Duration};
+
+const SIZE: (f32, f32) = (560., 588.);
+
+fn view(
+    platform: PlatformKind,
+    lang: Lang,
+    tab: Tab,
+    change: impl FnOnce(&mut Facts<'_>),
+) -> WindowView {
+    let mut facts = Facts {
+        strings: Strings {
+            lang,
+            app: "Orthant",
+        },
+        platform,
+        mac_version: Some(27),
+        version: "1.0.0 (2)",
+        shown: Shown::Settings(tab),
+        showing: 1,
+        granted: true,
+        settings: &Settings::default(),
+        language_choice: (lang != En).then(|| lang.tag()),
+        login: Some(Enabled),
+        notice: None,
+        bindings: &default_bindings(platform, HotkeyProfile::Prod),
+        unavailable: &Default::default(),
+        labels: &Default::default(),
+    };
+    change(&mut facts);
+    describe(&facts)
+}
+
+fn general(platform: PlatformKind, lang: Lang) -> WindowView {
+    view(platform, lang, Tab::General, |_| {})
+}
+
+fn fields(view: &mut WindowView) -> &mut GeneralView {
+    let Screen::Settings(SettingsView {
+        pane: Pane::General(g),
+        ..
+    }) = &mut view.screen
+    else {
+        panic!()
+    };
+    g
+}
+
+struct Page {
+    focus: FocusHandle,
+    screens: Entity<Screens>,
+}
+
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(color(Theme::get(cx).tokens.window_background))
+            .track_focus(&self.focus)
+            .on_key_down(crate::ui::traverse)
+            .child(self.screens.clone())
+    }
+}
+
+fn page(
+    w: &mut Window,
+    cx: &mut Context<Page>,
+    view: WindowView,
+    theme: Theme,
+    events: Events,
+) -> Page {
+    cx.set_global(theme);
+    cx.set_global(Probe::default());
+    let focus = crate::window::root_focus(w, cx);
+    focus.focus(w, cx);
+    let screens = cx.new(|cx| {
+        let mut s = Screens::new(Rc::new(move |e, _| events.borrow_mut().push(e)), cx);
+        s.set(view, cx);
+        s
+    });
+    Page { focus, screens }
+}
+
+fn open(view: WindowView, scale: f32, size: (f32, f32)) -> (TestWindow, Events) {
+    let events = Events::default();
+    let out = events.clone();
+    let w = TestWindow::open(size, move |w, cx| {
+        page(
+            w,
+            cx,
+            view,
+            Theme {
+                text_scale: scale,
+                ..Theme::default()
+            },
+            out,
+        )
+    });
+    (w, events)
+}
+
+fn update<R>(w: &mut TestWindow, f: impl FnOnce(&mut Screens, &mut Context<Screens>) -> R) -> R {
+    w.update(|w, cx| {
+        w.root::<Page>()
+            .unwrap()
+            .unwrap()
+            .read(cx)
+            .screens
+            .clone()
+            .update(cx, f)
+    })
+}
+
+fn set(w: &mut TestWindow, view: WindowView) {
+    w.update(|_, cx| cx.global_mut::<Probe>().labels.clear());
+    update(w, |s, cx| s.set(view, cx));
+}
+
+fn drawn(w: &mut TestWindow, word: &str) -> bool {
+    w.update(|_, cx| cx.global::<Probe>().labels.contains_key(word))
+}
+
+fn label(w: &mut TestWindow, word: &str) -> [f32; 4] {
+    w.update(|_, cx| {
+        let b = cx.global::<Probe>().labels[word].1.bounds();
+        [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from)
+    })
+}
+
+fn near<const N: usize>(got: [f32; N], want: [f32; N]) {
+    assert!(
+        got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.5),
+        "{got:?} expected {want:?}"
+    );
+}
+
+#[test]
+fn general_is_where_1_2_0_has_it() {
+    for platform in [Mac, Windows] {
+        let (mut w, _) = open(general(platform, En), 1., SIZE);
+        w.scale_factor(2.);
+        assert_eq!(w.tree().all("Tab").len(), 2);
+        let [x, y, width, h] = w.bounds("tabs");
+        near([x + width / 2., y, h], [280., 14., 36.]);
+        let [first, top, _, height] = w.bounds("general");
+        near([first, top, height], [x + 3., 17., 30.]);
+        near([w.bounds("general-face")[0]], [x + 4.]);
+        let [last, top, width, height] = w.bounds("about");
+        near([top, height], [17., 30.]);
+        near([first + last + width], [560.]);
+        let shift = if platform == Mac { 0. } else { 53.5 };
+        assert_eq!(drawn(&mut w, "Accessibility"), platform == Mac);
+        if platform == Mac {
+            near(w.bounds("accessibility-dot"), [156., 79.5, 8., 8.]);
+            near(w.bounds("accessibility-row"), [156., 74., 380., 21.]);
+            let [left, top, width, _] = label(&mut w, "Accessibility");
+            near([left + width, top], [142., 76.]);
+        }
+        for (word, y) in [
+            ("Open grid", 127.5),
+            ("Grid", 181.),
+            ("Gaps", 254.),
+            ("Startup", 365.5),
+            ("Language", 419.),
+        ] {
+            let [left, top, width, _] = label(&mut w, word);
+            near([left + width, top], [142., y + 2. - shift]);
+        }
+        let boxes = w.update(|w, _| {
+            w.painted_quads()
+                .into_iter()
+                .map(|q| {
+                    let b = q.bounds.map(|p| p * (1. / w.scale_factor()));
+                    [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|x| x.0)
+                })
+                .collect::<Vec<_>>()
+        });
+        let lines: Vec<_> = boxes
+            .iter()
+            .filter(|b| b[2] == 512. && b[3] <= 1.)
+            .collect();
+        let ys: &[f32] = if platform == Mac {
+            &[111., 164.5, 349., 402.5]
+        } else {
+            &[111., 295.5, 349.]
+        };
+        assert_eq!(lines.len(), ys.len(), "{lines:?}");
+        for (&b, &y) in lines.iter().zip(ys) {
+            near(*b, [24., y, 512., 0.5]);
+        }
+        if platform == Mac {
+            for (id, x) in [("key-0", 159.), ("key-1", 183.), ("key-2", 207.)] {
+                near(w.bounds(id), [x, 127.5, 21., 21.]);
+            }
+        }
+        for (id, y) in [("columns", 181.), ("rows", 213.), ("gap", 280.)] {
+            near(w.bounds(id), [214., y - shift, 53., 26.]);
+        }
+        for y in [254.5, 366.] {
+            let b = boxes
+                .iter()
+                .find(|b| b[0] == 155. && (b[1] - y + shift).abs() <= 0.5)
+                .unwrap();
+            near(*b, [155., y - shift, 18., 18.]);
+        }
+        near(w.bounds("preview"), [340., 181. - shift, 196., 152.]);
+        near(w.bounds("language"), [156., 419. - shift, 150., 30.]);
+        let [x, y, width, h] = w.bounds("reset");
+        near([x + width, y, h], [536., 542., 30.]);
+    }
+}
+
+fn click(w: &mut TestWindow, id: &'static str) {
+    let [x, y, width, h] = w.bounds(id);
+    w.click((x + width / 2., y + h / 2.));
+}
+
+fn arrow(w: &mut TestWindow, id: &'static str, up: bool) {
+    let [x, y, width, h] = w.bounds(id);
+    w.click((x + width - 9., y + h * if up { 0.25 } else { 0.75 }));
+}
+
+static GAPS: Settings = Settings {
+    grid_cols: 6,
+    grid_rows: 6,
+    gaps: true,
+    gap_size: 8,
+};
+
+fn active(platform: PlatformKind) -> WindowView {
+    view(platform, En, Tab::General, |f| {
+        f.granted = false;
+        f.login = Some(RequiresApproval);
+        f.settings = &GAPS;
+    })
+}
+
+#[test]
+fn every_control_sends_its_event() {
+    let (mut w, events) = open(active(Mac), 1., (560., 850.));
+    assert_eq!(w.tree().all("SpinButton").len(), 3);
+    let expect = |e| assert_eq!(events.take(), [e]);
+    for (id, event) in [
+        ("general", UiEvent::Tab(Tab::General)),
+        ("about", UiEvent::Tab(Tab::About)),
+        ("accessibility", UiEvent::OpenAccessibility),
+        ("gaps", UiEvent::ToggleGaps),
+        ("login", UiEvent::ToggleLogin),
+        ("login-settings", UiEvent::OpenLoginSettings),
+        ("reset", UiEvent::ResetGrid),
+    ] {
+        click(&mut w, id);
+        expect(event);
+    }
+    for (id, number) in [
+        ("columns", Number::Columns),
+        ("rows", Number::Rows),
+        ("gap", Number::Gap),
+    ] {
+        for up in [true, false] {
+            arrow(&mut w, id, up);
+            expect(UiEvent::Step { number, up });
+        }
+    }
+    click(&mut w, "language");
+    w.press("down enter");
+    expect(UiEvent::PickLanguage(Some(En)));
+}
+
+#[test]
+fn tab_goes_down_the_page() {
+    let (mut w, _) = open(active(Mac), 1., (560., 300.));
+    let strings = Strings {
+        lang: En,
+        app: "Orthant",
+    };
+    for name in [
+        "General tab",
+        "About tab",
+        &strings.general_open_accessibility_settings(),
+        "Columns",
+        "Rows",
+        "Leave gaps",
+        "Size",
+        "Launch at login",
+        &strings.general_open_login_items_mac15(),
+        "Language",
+        "Reset Grid & Gaps",
+    ] {
+        w.press("tab");
+        assert_eq!(w.focus_label(), name);
+    }
+}
+
+#[test]
+fn general_gives_way_when_text_does_not_fit() {
+    for lang in Lang::ALL {
+        let (mut w, _) = open(general(PlatformKind::current(), lang), 1., SIZE);
+        assert_eq!(w.tree().all("SpinButton").len(), 3);
+        assert_eq!(w.bounds("columns")[0], 214.);
+        assert_eq!(w.bounds("preview")[0], 340.);
+    }
+    let mut v = general(Windows, En);
+    let (mut w, _) = open(v.clone(), 1.5, SIZE);
+    assert!(w.bounds("preview")[1] > w.bounds("gap")[1]);
+    assert_eq!(w.bounds("columns")[0], 156. + 58. * 1.5);
+    let (mut w, _) = open(v.clone(), 2.25, SIZE);
+    assert!(w.bounds("preview")[1] > w.bounds("gap")[1]);
+    assert!(label(&mut w, "Grid")[1] < w.bounds("columns")[1]);
+    near([w.bounds("columns")[0]], [24. + 58. * 2.25]);
+    fields(&mut v).gaps.label = "An unusually long name for this checkbox".into();
+    let (mut w, _) = open(v.clone(), 1., SIZE);
+    assert!(w.bounds("preview")[1] > w.bounds("gap")[1]);
+    assert_eq!(w.bounds("columns")[0], 214.);
+    fields(&mut v).grid_label = "An unusually long group label".into();
+    let (mut w, _) = open(v, 1., SIZE);
+    assert_eq!(w.bounds("columns")[0], 82.);
+}
+
+#[test]
+fn both_tabs_fit_everywhere() {
+    fit::every_case(|lang, scale, size| {
+        for platform in [Mac, Windows] {
+            for (granted, login) in [
+                (true, Enabled),
+                (false, RequiresApproval),
+                (false, Unsupported),
+                (true, RequiresApproval),
+                (true, Unsupported),
+                (false, Disabled),
+            ] {
+                let v = view(platform, lang, Tab::General, |f| {
+                    f.granted = granted;
+                    f.login = Some(login);
+                    f.settings = &GAPS;
+                });
+                let (mut w, _) = open(v, scale, size);
+                let issues = fit::problems(&mut w);
+                assert!(
+                    issues.is_empty(),
+                    "{platform:?} {lang:?} {scale} {size:?} {granted} {login:?}: {issues:?}"
+                );
+            }
+        }
+        let (mut w, _) = open(
+            view(PlatformKind::current(), lang, Tab::About, |_| {}),
+            scale,
+            size,
+        );
+        let issues = fit::problems(&mut w);
+        assert!(
+            issues.is_empty(),
+            "About {lang:?} {scale} {size:?}: {issues:?}"
+        );
+    });
+}
+
+#[test]
+fn keycaps() {
+    let mut v = general(Mac, En);
+    let chord = &mut fields(&mut v).open_grid;
+    let warning = Strings {
+        lang: En,
+        app: "Orthant",
+    }
+    .general_summon_unavailable("macOS");
+    chord.warning = Some(warning.clone());
+    let (mut w, _) = open(v.clone(), 1., SIZE);
+    assert!(drawn(&mut w, "O"));
+    w.update(|_, cx| {
+        for key in ["⌃", "⌥", "O"] {
+            let runs = &cx.global::<Probe>().labels[key].0;
+            assert_eq!(
+                runs[0].font.family.as_ref(),
+                Theme::get(cx).tokens.keycap_family
+            );
+        }
+    });
+    let words = w.tree().texts();
+    for word in ["⌃⌥O", &warning] {
+        assert_eq!(words.iter().filter(|s| s.as_str() == word).count(), 1);
+    }
+    assert!(!words.iter().any(|s| ["⌃", "⌥", "O"].contains(&s.as_str())));
+    near(w.bounds("chord-warning"), [156., 130.5, 15., 15.]);
+    let (mut w, _) = open(v.clone(), 2.25, SIZE);
+    assert!(w.bounds("key-2")[2] > 21. && w.bounds("key-2")[3] > 21.);
+    fields(&mut v).open_grid = ChordView {
+        keys: vec![],
+        name: "Not set".into(),
+        warning: None,
+    };
+    set(&mut w, v);
+    assert!(drawn(&mut w, "Not set"));
+
+    // Two combinations in one row must have independent reader nodes.
+    let (mut w, _) = crate::ui::testing::control_page(0., |_| {
+        let chord = |letter: &str| {
+            crate::ui::keycaps(&ChordView {
+                keys: vec!["⌃".into(), letter.into()],
+                name: format!("⌃{letter}"),
+                warning: None,
+            })
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .child(chord("A"))
+            .child(chord("B"))
+            .into_any_element()
+    });
+    assert_eq!(w.tree().texts(), ["⌃A", "⌃B", "Other"]);
+}
+
+#[test]
+fn steppers_and_preview_follow_settings() {
+    static LIMITS: Settings = Settings {
+        grid_cols: 12,
+        grid_rows: 2,
+        gaps: false,
+        gap_size: 12,
+    };
+    let (mut w, events) = open(
+        view(Mac, En, Tab::General, |f| f.settings = &LIMITS),
+        1.,
+        SIZE,
+    );
+    assert!(drawn(&mut w, "12 × 2"));
+    let tree = w.tree();
+    let size = tree.find("SpinButton", "Size");
+    assert_eq!(size.value, "12 pt");
+    assert!(
+        !size
+            .actions
+            .iter()
+            .any(|a| a == "Increment" || a == "Decrement")
+    );
+    for (id, up) in [("columns", true), ("rows", false), ("gap", true)] {
+        arrow(&mut w, id, up);
+    }
+    assert!(events.borrow().is_empty());
+    for (lang, columns, rows, size, caption) in [
+        (En, "Columns", "Rows", "Size", "6 × 6 · up to 8 pt gaps"),
+        (ZhHans, "列数", "行数", "大小", "6 × 6 · 间距最多 8 pt"),
+        (ZhHant, "欄數", "列數", "大小", "6 × 6 · 間距最多 8 pt"),
+    ] {
+        set(
+            &mut w,
+            view(Mac, lang, Tab::General, |f| f.settings = &GAPS),
+        );
+        assert!(drawn(&mut w, caption));
+        let tree = w.tree();
+        assert_eq!(tree.all("SpinButton").len(), 3);
+        for (name, value) in [(columns, "6"), (rows, "6"), (size, "8 pt")] {
+            assert_eq!(tree.find("SpinButton", name).value, value);
+        }
+    }
+    static SINGLE: Settings = Settings {
+        gap_size: 1,
+        ..GAPS
+    };
+    set(
+        &mut w,
+        view(Mac, En, Tab::General, |f| f.settings = &SINGLE),
+    );
+    assert!(drawn(&mut w, "6 × 6 · up to 1 pt gaps"));
+}
+
+#[test]
+fn permission_and_login_show_the_system_answer() {
+    let (mut w, events) = open(general(Mac, En), 1., SIZE);
+    assert!(drawn(&mut w, "Granted"));
+    let strings = Strings {
+        lang: En,
+        app: "Orthant",
+    };
+    assert!(!drawn(
+        &mut w,
+        &strings.general_open_accessibility_settings()
+    ));
+    assert_eq!(
+        w.tree()
+            .find("CheckBox", "Launch at login")
+            .toggled
+            .as_deref(),
+        Some("True")
+    );
+    for major in [14, 15] {
+        set(
+            &mut w,
+            view(Mac, En, Tab::General, |f| {
+                f.granted = false;
+                f.mac_version = Some(major);
+                f.login = Some(RequiresApproval);
+            }),
+        );
+        assert!(!drawn(&mut w, "Granted"));
+        assert!(drawn(&mut w, &strings.general_accessibility_not_granted()));
+        let (note, link) = if major == 14 {
+            (
+                strings.general_login_turned_off_mac13(),
+                strings.general_open_login_items_mac13(),
+            )
+        } else {
+            (
+                strings.general_login_turned_off_mac15(),
+                strings.general_open_login_items_mac15(),
+            )
+        };
+        assert!(drawn(&mut w, &note) && drawn(&mut w, &link));
+    }
+    set(
+        &mut w,
+        view(Mac, En, Tab::General, |f| f.login = Some(Unsupported)),
+    );
+    assert!(drawn(&mut w, &strings.general_login_unrecognised_mac()));
+    click(&mut w, "login");
+    assert_eq!(events.take(), [UiEvent::ToggleLogin]);
+    assert_eq!(
+        w.tree()
+            .find("CheckBox", "Launch at login")
+            .toggled
+            .as_deref(),
+        Some("False")
+    );
+    set(&mut w, general(Mac, En));
+    assert!(!drawn(&mut w, &strings.general_login_unrecognised_mac()));
+    assert!(!drawn(&mut w, &strings.general_login_turned_off_mac15()));
+}
+
+#[test]
+fn language_is_last_and_reports_only_a_change() {
+    for platform in [Mac, Windows] {
+        for (lang, choice, shown) in [
+            (En, None, "System"),
+            (En, Some("en"), "English"),
+            (En, Some("zh-Hans"), "简体中文"),
+            (En, Some("zh-Hant"), "繁體中文"),
+            (En, Some("zh-TW"), "繁體中文"),
+            (En, Some("fr"), "System"),
+            (ZhHans, None, "跟随系统"),
+            (ZhHans, Some("zh-Hans"), "简体中文"),
+            (ZhHant, Some("zh-Hant"), "繁體中文"),
+            (ZhHantHk, Some("zh-Hant-HK"), "繁體中文"),
+        ] {
+            let (mut w, events) = open(
+                view(platform, lang, Tab::General, |f| f.language_choice = choice),
+                1.,
+                SIZE,
+            );
+            assert!(drawn(&mut w, shown));
+            let strings = Strings {
+                lang,
+                app: "Orthant",
+            };
+            assert!(w.bounds("language")[1] > w.bounds("login")[1]);
+            let tree = w.tree();
+            let button = tree.find("ComboBox", &strings.general_group_language());
+            assert_eq!(button.value, shown);
+            assert!(button.actions.contains(&"Expand".into()));
+            click(&mut w, "language");
+            w.wait(Duration::from_millis(200));
+            let tree = w.tree();
+            let names = tree
+                .all("MenuListOption")
+                .iter()
+                .map(|n| n.label.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                [
+                    strings.language_system().as_str(),
+                    "English",
+                    "简体中文",
+                    "繁體中文"
+                ]
+            );
+            if lang != En {
+                chinese(&mut w, true);
+            }
+            w.press("enter");
+            assert!(events.take().is_empty());
+            if choice == Some("zh-Hant-HK") {
+                click(&mut w, "language");
+                w.press("up enter");
+                assert_eq!(events.take(), [UiEvent::PickLanguage(Some(ZhHans))]);
+            }
+            if choice == Some("zh-Hans") {
+                click(&mut w, "language");
+                w.press("up enter");
+                assert_eq!(events.take(), [UiEvent::PickLanguage(Some(En))]);
+                click(&mut w, "language");
+                w.press("up up enter");
+                assert_eq!(events.take(), [UiEvent::PickLanguage(None)]);
+            }
+        }
+    }
+}
+
+fn chinese(w: &mut TestWindow, menu: bool) {
+    let mut words = w.tree().texts();
+    w.update(|_, cx| words.extend(cx.global::<Probe>().labels.keys().map(ToString::to_string)));
+    for word in words {
+        if !menu || word != "English" {
+            assert!(
+                orthant_core::strings::testing::english_left(&word, "Orthant").is_empty(),
+                "{word}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tabs_keep_the_language() {
+    for lang in [ZhHans, ZhHant, ZhHantHk] {
+        let strings = Strings {
+            lang,
+            app: "Orthant",
+        };
+        for platform in [Mac, Windows] {
+            let (mut w, events) = open(general(platform, lang), 1., SIZE);
+            for (tab, name) in [
+                (Tab::General, strings.settings_tab_general()),
+                (Tab::About, strings.settings_tab_about()),
+            ] {
+                assert!(drawn(&mut w, &name));
+                assert_eq!(
+                    w.tree()
+                        .find("Tab", &strings.settings_tab_label(&name))
+                        .selected,
+                    Some(tab == Tab::General)
+                );
+            }
+            chinese(&mut w, false);
+            click(&mut w, "about");
+            assert_eq!(events.take(), [UiEvent::Tab(Tab::About)]);
+            set(&mut w, view(platform, lang, Tab::About, |_| {}));
+            assert!(drawn(&mut w, &strings.about_version("1.0.0 (2)")));
+            assert!(drawn(&mut w, &strings.about_tagline()));
+            chinese(&mut w, false);
+        }
+    }
+}
+
+fn wheel(w: &mut TestWindow, dy: f32) {
+    w.update(|w, cx| {
+        w.dispatch_event(
+            PlatformInput::Scroll(gpui::ScrollEvent {
+                position: point(px(260.), px(148.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            }),
+            cx,
+        );
+    });
+    w.wait(Duration::from_millis(80));
+}
+
+#[test]
+fn short_panes_keep_their_place() {
+    let (mut w, events) = open(general(Mac, En), 1., (560., 300.));
+    wheel(&mut w, -500.);
+    let offset = |w: &mut TestWindow| update(w, |s, cx| s.general.read(cx).offset());
+    let before = offset(&mut w);
+    assert!(before < px(-100.));
+    click(&mut w, "language");
+    w.press("down down enter");
+    assert_eq!(events.take(), [UiEvent::PickLanguage(Some(ZhHans))]);
+    set(&mut w, general(Mac, ZhHans));
+    assert!(drawn(&mut w, "语言") && drawn(&mut w, "启动"));
+    assert_eq!(offset(&mut w), before);
+    set(&mut w, view(Mac, ZhHans, Tab::About, |_| {}));
+    w.resize((560., 200.));
+    wheel(&mut w, -100.);
+    let about = update(&mut w, |s, cx| s.about.read(cx).offset());
+    assert!(about < px(0.));
+    set(&mut w, general(Mac, ZhHans));
+    assert_eq!(offset(&mut w), before);
+    near([w.bounds("reset")[1]], [154.]);
+    set(&mut w, view(Mac, ZhHans, Tab::About, |_| {}));
+    assert_eq!(update(&mut w, |s, cx| s.about.read(cx).offset()), about);
+}
+
+#[test]
+fn every_short_window_control_is_reachable() {
+    let (mut mac, _) = open(active(Mac), 1., (560., 360.));
+    let [_, y, _, h] = mac.bounds("accessibility");
+    assert!(y >= 56. && y + h <= 304.);
+    near([mac.bounds("reset")[1]], [314.]);
+    let (mut w, events) = open(active(Windows), 1., (560., 300.));
+    assert_eq!(w.tree().all("Tab").len(), 2);
+    assert!(!w.tree().texts().iter().any(|s| s.contains("Quit")));
+    for (id, event) in [
+        ("general", UiEvent::Tab(Tab::General)),
+        ("about", UiEvent::Tab(Tab::About)),
+        (
+            "columns",
+            UiEvent::Step {
+                number: Number::Columns,
+                up: true,
+            },
+        ),
+        (
+            "rows",
+            UiEvent::Step {
+                number: Number::Rows,
+                up: true,
+            },
+        ),
+        ("gaps", UiEvent::ToggleGaps),
+        (
+            "gap",
+            UiEvent::Step {
+                number: Number::Gap,
+                up: true,
+            },
+        ),
+        ("login", UiEvent::ToggleLogin),
+        ("login-settings", UiEvent::OpenLoginSettings),
+        ("language", UiEvent::PickLanguage(Some(En))),
+        ("reset", UiEvent::ResetGrid),
+    ] {
+        for _ in 0..40 {
+            let [_, y, _, h] = w.bounds(id);
+            if id == "reset" || y + h <= 244. {
+                break;
+            }
+            wheel(&mut w, -40.);
+        }
+        if matches!(event, UiEvent::Step { .. }) {
+            arrow(&mut w, id, true);
+        } else {
+            click(&mut w, id);
+        }
+        if id == "language" {
+            w.press("down enter");
+        }
+        assert_eq!(events.take(), [event], "{id}");
+        near([w.bounds("reset")[1]], [254.]);
+    }
+    set(&mut w, view(Windows, En, Tab::About, |_| {}));
+    click(&mut w, "general");
+    assert_eq!(events.take(), [UiEvent::Tab(Tab::General)]);
+}
+
+#[test]
+fn about_shows_only_known_versions() {
+    for version in ["1.0.0 (2)", "1.0.0 (7)", "1.0.0 (8)", "1.0.1-beta.2", ""] {
+        let (mut w, _) = open(view(Mac, En, Tab::About, |f| f.version = version), 1., SIZE);
+        assert!(drawn(&mut w, "Orthant"));
+        assert!(drawn(&mut w, "A grid-based window manager."));
+        assert_eq!(w.tree().find("Tab", "About tab").selected, Some(true));
+        assert!(!w.tree().texts().iter().any(|s| s.contains("Quit")));
+        let lines = w.update(|_, cx| {
+            cx.global::<Probe>()
+                .labels
+                .keys()
+                .filter(|s| s.starts_with("Version"))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        });
+        if version.is_empty() {
+            assert!(lines.is_empty());
+        } else {
+            assert_eq!(lines, [format!("Version {version}")]);
+            let [_, y, _, h] = label(&mut w, &lines[0]);
+            near(
+                [label(&mut w, "A grid-based window manager.")[1]],
+                [y + h + 16.],
+            );
+        }
+    }
+}
+
+#[test]
+fn the_first_picture_has_the_icon() {
+    assert!(about::ICON == include_bytes!("../../../../../assets/app_icon.png"));
+    let v = view(Mac, En, Tab::About, |_| {});
+    let (mut w, _) = open(v.clone(), 1., SIZE);
+    let decoded = update(&mut w, |s, _| s.icon.size(0));
+    assert_eq!((decoded.width.0, decoded.height.0), (256, 256));
+    near(w.bounds("app-icon"), [248., 240.5, 64., 64.]);
+    if let Some(pic) = picture(SIZE, 2., move |w, cx| {
+        page(w, cx, v, Theme::default(), Events::default())
+    }) {
+        let [r, _, b, a] = pic.pixel(560, 545);
+        assert!(b.saturating_sub(r) > 100 && a == 255);
+    }
+}
+
+#[test]
+fn pictures() {
+    for lang in Lang::ALL {
+        let name = if lang == ZhHantHk {
+            "zh-HK"
+        } else {
+            lang.tag()
+        };
+        for (tab, pane) in [(Tab::General, "general"), (Tab::About, "about")] {
+            let v = view(Mac, lang, tab, |f| f.version = "1.1.1 (11)");
+            let (mut w, _) = open(v.clone(), 1., SIZE);
+            assert!(drawn(
+                &mut w,
+                if tab == Tab::General { "O" } else { "Orthant" }
+            ));
+            for (dark, look) in [(false, "light"), (true, "dark")] {
+                let v = v.clone();
+                let mut palette = tokens(false, dark);
+                palette.accent = 0xff007aff;
+                let theme = Theme {
+                    platform: Mac,
+                    tokens: palette,
+                    dark,
+                    ..Theme::default()
+                };
+                let Some(pic) = picture(SIZE, 2., move |w, cx| {
+                    page(w, cx, v, theme, Events::default())
+                }) else {
+                    assert!(
+                        std::env::var_os("ORTHANT_PICTURES").is_none(),
+                        "no compatible Metal device for settings pictures"
+                    );
+                    return;
+                };
+                pic.save(&format!("{name}-{pane}-{look}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn hairlines_survive_at_one_pixel_per_point() {
+    for (platform, expected) in [
+        (Windows, &[111., 295.5, 349.][..]),
+        (Mac, &[111., 164.5, 349., 402.5][..]),
+    ] {
+        let (mut w, _) = open(general(platform, En), 1., SIZE);
+        w.scale_factor(1.);
+        let lines = w.update(|w, _| {
+            w.painted_quads()
+                .iter()
+                .filter(|q| q.bounds.size.width.0 == 512. && q.bounds.size.height.0 == 1.)
+                .map(|q| q.bounds.origin.y.0)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(lines.len(), expected.len(), "{lines:?}");
+        for (&y, &want) in lines.iter().zip(expected) {
+            near([y], [want]);
+        }
+        assert_eq!(w.bounds("key-0")[3], 21.);
+    }
+}

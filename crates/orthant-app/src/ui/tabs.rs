@@ -8,7 +8,6 @@ use gpui::{App, FontWeight, IntoElement, RenderOnce, Role, Window, div, prelude:
 use orthant_core::screens::{Tab, TabView, UiEvent};
 use std::rc::Rc;
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn tab_bar(tabs: &[TabView], send: Send) -> impl IntoElement {
     Tabs(tabs.to_vec(), send)
 }
@@ -21,6 +20,7 @@ impl RenderOnce for Tabs {
         let t = Theme::get(cx).tokens;
         let mut bar = div()
             .id("tabs")
+            .debug_selector(|| "tabs".into())
             .role(Role::TabList)
             .flex()
             .p(px(2.))
@@ -59,6 +59,7 @@ impl RenderOnce for Tabs {
                 div()
                     .flex()
                     .items_center()
+                    .debug_selector(move || format!("{id}-face"))
                     .mx(px(1.))
                     .gap(px(6.))
                     .px(px(14.))

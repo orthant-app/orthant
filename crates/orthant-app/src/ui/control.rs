@@ -8,7 +8,6 @@ use orthant_core::screens::UiEvent;
 use std::{cell::Cell, rc::Rc};
 
 pub(crate) type Press = Rc<dyn Fn(&mut Window, &mut App)>;
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) type Send = Rc<dyn Fn(UiEvent, &mut App)>;
 
 type Customize = Box<dyn FnOnce(&mut accesskit::Node)>;
@@ -27,7 +26,6 @@ pub(crate) struct Control {
     node: Option<Customize>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn control(
     id: impl Into<ElementId>,
     role: Role,
@@ -49,7 +47,6 @@ pub(crate) fn control(
     .role(role)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 impl Control {
     // A pop-up needs the button's handle to return focus after dismissal.
     pub(super) fn focus_handle(mut self, focus: FocusHandle) -> Self {
@@ -57,6 +54,7 @@ impl Control {
         self
     }
 
+    #[cfg(test)]
     pub fn hint(mut self, words: impl Into<SharedString>) -> Self {
         self.hint = Some(words.into());
         self

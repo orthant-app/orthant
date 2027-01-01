@@ -1,7 +1,6 @@
 use gpui::{AssetSource, IntoElement, SharedString, Styled, px, svg};
 use std::borrow::Cow;
 
-#[allow(dead_code)] // Used by the upcoming window controls.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Icon {
     Tune,
@@ -10,7 +9,9 @@ pub(crate) enum Icon {
     Down,
     Unfold,
     Check,
+    #[cfg_attr(not(test), allow(dead_code))]
     CheckCircle,
+    #[cfg_attr(not(test), allow(dead_code))]
     More,
     Warning,
 }
@@ -31,7 +32,6 @@ impl Icon {
     }
 }
 
-#[allow(dead_code)] // Used by the upcoming window controls.
 pub(crate) fn icon(icon: Icon, size: f32, argb: u32) -> impl IntoElement {
     // Use the embedded bytes so the same element works on GPUI's test platform.
     svg()

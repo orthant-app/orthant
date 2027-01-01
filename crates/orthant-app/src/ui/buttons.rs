@@ -9,7 +9,6 @@ use gpui::{
 };
 use orthant_core::screens::CheckView;
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn push_button(id: &'static str, label: &str, press: Press) -> impl IntoElement {
     control(id, Role::Button, label.to_owned(), press)
         .ring(6., 3.)
@@ -26,14 +25,12 @@ pub(crate) fn main_button(
     control(id, Role::Button, text.to_owned(), press).child(Face::Main(text.to_owned(), padding))
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn link(id: &'static str, label: &str, press: Press) -> impl IntoElement {
     control(id, Role::Button, label.to_owned(), press)
         .ring(4., 2.)
         .child(Face::Link(label.to_owned()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn checkbox(id: &'static str, view: &CheckView, press: Press) -> impl IntoElement {
     let on = view.on;
     control(id, Role::CheckBox, view.label.clone(), press)

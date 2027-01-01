@@ -263,7 +263,6 @@ impl Theme {
         };
         Self::set(cx, next);
     }
-    #[allow(dead_code)] // Used by the language picker.
     pub fn set_language(cx: &mut App, lang: Lang) {
         let previous = cx.try_global::<Theme>().copied().unwrap_or_default();
         Self::set(cx, Self { lang, ..previous });

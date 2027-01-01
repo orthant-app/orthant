@@ -13,12 +13,12 @@ pub(crate) struct Text {
     weight: FontWeight,
     factor: f32,
     lang: Option<Lang>,
+    keycap: bool,
     tabular: bool,
     one_line: bool,
     centered: bool,
 }
 
-#[allow(dead_code)] // Used by the upcoming window controls.
 pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
     Text {
         content: content.into(),
@@ -27,6 +27,7 @@ pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
         weight: FontWeight::NORMAL,
         factor: 1.43,
         lang: None,
+        keycap: false,
         tabular: false,
         one_line: false,
         centered: false,
@@ -34,34 +35,33 @@ pub(crate) fn text(content: impl Into<SharedString>, size: f32) -> Text {
 }
 
 impl Text {
-    #[allow(dead_code)] // Used by the upcoming window controls.
     pub fn color(mut self, argb: u32) -> Self {
         self.color = Some(argb);
         self
     }
-    #[allow(dead_code)] // Used by the upcoming window controls.
     pub fn weight(mut self, w: FontWeight) -> Self {
         self.weight = w;
         self
     }
-    #[allow(dead_code)] // Used by the upcoming window controls.
     pub fn times(mut self, factor: f32) -> Self {
         self.factor = factor;
         self
     }
-    #[allow(dead_code)] // Used by the upcoming window controls.
     pub fn lang(mut self, lang: Lang) -> Self {
         self.lang = Some(lang);
         self
     }
-    #[allow(dead_code)] // Used by the upcoming window controls.
     pub fn one_line(mut self) -> Self {
         self.one_line = true;
         self
     }
-    #[allow(dead_code)] // Used by the upcoming window controls.
     pub fn centered(mut self) -> Self {
         self.centered = true;
+        self
+    }
+
+    pub(super) fn keycap(mut self) -> Self {
+        self.keycap = true;
         self
     }
 
@@ -71,7 +71,11 @@ impl Text {
     }
 
     fn resolved_font(&self, theme: &Theme) -> Font {
-        font(theme.platform, self.lang.unwrap_or(theme.lang), self.weight)
+        if self.keycap {
+            keycap_font(theme.platform, theme.lang)
+        } else {
+            font(theme.platform, self.lang.unwrap_or(theme.lang), self.weight)
+        }
     }
 
     fn label(self, window: &mut Window, cx: &mut App) -> (gpui::Div, StyledText) {

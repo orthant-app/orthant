@@ -11,7 +11,11 @@ mod buttons;
 mod control;
 #[cfg(test)]
 pub(crate) mod fit;
+mod glyph;
+mod keycap;
 mod popup;
+mod preview;
+pub(crate) mod screens;
 mod scroll;
 mod stepper;
 mod tabs;
@@ -22,7 +26,10 @@ mod tooltip;
 pub(crate) use {
     buttons::{checkbox, link, main_button, push_button},
     control::{Control, Press, Send, control, traverse},
+    glyph::{Glyph, glyph},
+    keycap::keycaps,
     popup::language_list,
+    preview::grid_preview,
     scroll::ScrollArea,
     stepper::stepper,
     tabs::tab_bar,

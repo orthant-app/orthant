@@ -4,23 +4,45 @@ mod dev_page;
 use crate::log;
 use crate::ui::text_field::TextField;
 use crate::ui::theme::{Theme, color};
+use crate::ui::{Send, screens::Screens};
 use gpui::{
     App, AsyncApp, Context, Entity, FocusHandle, Focusable, Global, IntoElement, Render, Task,
     Window, WindowHandle, WindowOptions, canvas, div, prelude::*,
 };
 use orthant_core::identity::PlatformKind;
 use orthant_core::reveal::{Reveal, Wait};
+use orthant_core::screens::{Pane, Screen, WindowView};
 use std::rc::Rc;
 use std::time::Instant;
 
 pub(crate) enum Content {
     Dev(u8),
+    #[cfg_attr(not(test), allow(dead_code))] // Supplied by the engine.
+    Screen(Box<WindowView>),
 }
 
 impl Content {
+    fn names(&self) -> (&'static str, &'static str) {
+        let Self::Screen(view) = self else {
+            return ("dev", "-");
+        };
+        match &view.screen {
+            Screen::Permission(_) => ("permission", "-"),
+            Screen::Ready(_) => ("ready", "-"),
+            Screen::Settings(settings) => (
+                "settings",
+                match settings.pane {
+                    Pane::General(_) => "general",
+                    Pane::About(_) => "about",
+                },
+            ),
+        }
+    }
+
     fn shows_field(&self) -> bool {
         match self {
             Self::Dev(index) => *index == 0,
+            Self::Screen(_) => false,
         }
     }
 }
@@ -56,14 +78,14 @@ fn enqueue(cx: &App, request: Request) {
     let _ = cx.global::<Queue>().0.try_send(request);
 }
 
-pub(crate) fn install(cx: &mut App, setup: Setup) {
+pub(crate) fn install(cx: &mut App, setup: Setup, send: Send) {
     let (tx, rx) = async_channel::unbounded();
     cx.set_global(Queue(tx));
     cx.spawn(async move |cx| {
         let mut window = None;
         while let Ok(request) = rx.recv().await {
             if window.is_none() && matches!(request, Request::Show(..)) {
-                window = Live::open(cx, &setup).await;
+                window = Live::open(cx, &setup, send.clone()).await;
             }
             if let Some(window) = &mut window {
                 window.receive(request, cx).await;
@@ -103,6 +125,7 @@ pub(crate) fn root_focus<V: 'static>(window: &mut Window, cx: &mut Context<V>) -
 }
 
 struct Root {
+    screens: Entity<Screens>,
     field: Option<Entity<TextField>>,
     focus: FocusHandle,
     content: Option<Content>,
@@ -120,10 +143,12 @@ impl Render for Root {
             return root;
         };
         let page = match content {
+            Content::Screen(_) => self.screens.clone().into_any_element(),
             Content::Dev(index) => dev_page::page(
                 *index,
                 self.field.as_ref().filter(|_| content.shows_field()),
-            ),
+            )
+            .into_any_element(),
         };
         let mut root = root
             .bg(color(Theme::get(cx).tokens.window_background))
@@ -165,7 +190,7 @@ struct Live {
 }
 
 impl Live {
-    async fn open(cx: &mut AsyncApp, setup: &Setup) -> Option<Self> {
+    async fn open(cx: &mut AsyncApp, setup: &Setup, send: Send) -> Option<Self> {
         let options = cx.update(|cx| (setup.options)(cx));
         // GPUI draws once inside open_window without presenting. Keep that
         // draw empty, and start watching for a picture only after placement.
@@ -176,6 +201,7 @@ impl Live {
                     false
                 });
                 cx.new(|cx| Root {
+                    screens: cx.new(|cx| Screens::new(send, cx)),
                     field: None,
                     focus: root_focus(window, cx),
                     content: None,
@@ -232,13 +258,14 @@ impl Live {
         }
         match request {
             Request::Show(content, requested) => {
+                let (screen, tab) = content.names();
                 if let Some(wait) = self.reveal.show() {
                     self.shown = requested;
                     log::line(
                         "window: shown",
                         &[
-                            ("screen", "dev".into()),
-                            ("tab", "-".into()),
+                            ("screen", screen.into()),
+                            ("tab", tab.into()),
                             ("gen", wait.generation.to_string()),
                         ],
                     );
@@ -246,7 +273,7 @@ impl Live {
                     self.wait(wait, cx);
                     self.set_content(Some(content), Some(wait.generation), cx);
                 } else {
-                    log::line("window: forward", &[("screen", "dev".into())]);
+                    log::line("window: forward", &[("screen", screen.into())]);
                     self.set_content(Some(content), None, cx);
                     self.native.bring_forward();
                 }
@@ -316,6 +343,10 @@ impl Live {
                     }
                 } else if root.content.as_ref().is_some_and(Content::shows_field) {
                     root.focus.focus(window, cx);
+                }
+                if let Some(Content::Screen(view)) = &content {
+                    root.screens
+                        .update(cx, |screens, cx| screens.set((**view).clone(), cx));
                 }
                 root.content = content;
                 cx.notify();
@@ -446,6 +477,7 @@ mod tests {
                     options: |_| WindowOptions::default(),
                     adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
                 },
+                Rc::new(|_, _| {}),
             )
         });
         calls
@@ -476,6 +508,61 @@ mod tests {
 
     fn tree(view: &mut VisualTestContext) -> String {
         view.update(|window, _| window.debug_a11y_tree_json().unwrap())
+    }
+
+    #[gpui::test]
+    fn the_window_draws_the_requested_screen(cx: &mut TestAppContext) {
+        use orthant_core::{
+            languages::Lang,
+            screens::{AboutView, SettingsView, Tab, TabView, UiEvent},
+            strings::Strings,
+        };
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let out = events.clone();
+        cx.set_global(Calls::default());
+        cx.set_global(Theme::default());
+        let strings = Strings {
+            lang: Lang::En,
+            app: "Orthant",
+        };
+        let tab = strings.settings_tab_general();
+        let name = strings.settings_tab_label(&tab);
+        let screen = WindowView {
+            lang: Lang::En,
+            showing: 1,
+            screen: Screen::Settings(SettingsView {
+                notice: None,
+                tabs: vec![TabView {
+                    tab: Tab::General,
+                    text: tab,
+                    name: name.clone(),
+                    selected: false,
+                }],
+                pane: Pane::About(AboutView {
+                    name: strings.app.to_owned(),
+                    version: None,
+                    tagline: strings.about_tagline(),
+                }),
+            }),
+        };
+        cx.update(|cx| {
+            install(
+                cx,
+                Setup {
+                    platform: PlatformKind::Mac,
+                    options: |_| WindowOptions::default(),
+                    adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
+                },
+                Rc::new(move |event, _| out.borrow_mut().push(event)),
+            );
+        });
+        send(cx, |cx| show(cx, Content::Screen(Box::new(screen))));
+        let mut view = VisualTestContext::from_window(cx.windows()[0], cx);
+        view.simulate_accessibility_activation();
+        assert!(tree(&mut view).contains(&name));
+        let center = view.debug_bounds("general").unwrap().center();
+        view.simulate_click(center, gpui::Modifiers::none());
+        assert_eq!(events.take(), [UiEvent::Tab(Tab::General)]);
     }
 
     #[gpui::test]

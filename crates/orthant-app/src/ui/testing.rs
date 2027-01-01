@@ -133,6 +133,11 @@ impl TestWindow {
         self.mouse(Mouse::Up, at);
     }
 
+    pub fn scale_factor(&mut self, scale: f32) {
+        self.cx.simulate_scale_factor_change(scale);
+        self.cx.run_until_parked();
+    }
+
     /// GPUI resets the pointer to (0, 0), so move it again to test hover.
     pub fn resize(&mut self, (width, height): (f32, f32)) {
         self.cx.simulate_resize(size(px(width), px(height)));

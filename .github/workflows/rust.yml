@@ -12,6 +12,7 @@ on:
       - 'macos/Runner/Assets.xcassets/AppIcon.appiconset/*.png'
       - .github/workflows/rust.yml
       # Inputs to the temporary 1.2.0 parity tests.
+      - assets/app_icon.png
       - assets/tray_icon.png
       - assets/tray_icon.ico
       - lib/core/windows_capture.dart

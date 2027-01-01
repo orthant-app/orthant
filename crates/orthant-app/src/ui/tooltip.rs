@@ -54,7 +54,6 @@ pub(super) fn track_pointer(w: &mut Window) {
     });
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by the screens.
 pub(crate) fn tooltip(words: impl Into<SharedString>, child: AnyElement) -> AnyElement {
     Tooltip {
         words: words.into(),

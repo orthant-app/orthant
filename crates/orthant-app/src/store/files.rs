@@ -198,26 +198,31 @@ impl GuardedFile {
         let dir = self.directory().map_err(WriteError::Read)?;
         #[cfg(test)]
         self.inject(Step::Create)?;
-        let (name, mut copy) = self.claim_backup(reserved, |leaf| dir.create_temp(leaf))?;
+        let (name, mut writer) = self.claim_backup(reserved, |leaf| dir.create_temp(leaf))?;
         let leaf = OsStr::new(&name);
-        let temp = temp_name(sequence);
-        let staged = OsStr::new(&temp);
-        let prepare = (|| {
+        let copy = (|| -> io::Result<File> {
             #[cfg(test)]
             self.inject(Step::Write)?;
-            copy.write_all(&old.bytes)?;
+            writer.write_all(&old.bytes)?;
             #[cfg(test)]
             self.inject(Step::Sync)?;
-            copy.sync_all()?;
+            writer.sync_all()?;
             #[cfg(test)]
             self.inject(Step::Read)?;
             let check = dir.read(leaf)?;
             #[cfg(test)]
             self.inject(Step::Compare)?;
-            verify_copy(check, &copy, &old.bytes)?;
-            self.stage(&dir, bytes, Some(&old), &temp)
-        })();
-        let candidate = prepare.inspect_err(|_| remove_ours(&dir, leaf, &copy))?;
+            verify_copy(&check, &writer, &old.bytes)?;
+            Ok(check)
+        })()
+        .inspect_err(|_| remove_ours(&dir, leaf, &writer))?;
+        drop(writer);
+
+        let temp = temp_name(sequence);
+        let staged = OsStr::new(&temp);
+        let candidate = self
+            .stage(&dir, bytes, Some(&old), &temp)
+            .inspect_err(|_| remove_ours(&dir, leaf, &copy))?;
         let exchange = self.exchange(&dir, &temp).map_err(|error| {
             remove_ours(&dir, staged, &candidate.file);
             remove_ours(&dir, leaf, &copy);
@@ -244,7 +249,7 @@ impl GuardedFile {
                 Err(error) => Err(WriteError::Read(error)),
             };
             let checked = check_displaced(&old).and_then(|()| {
-                verify_copy(dir.read(leaf)?, &copy, &old.bytes).map_err(WriteError::Write)
+                verify_copy(&dir.read(leaf)?, &copy, &old.bytes).map_err(WriteError::Write)
             });
             let Err(error) = checked else {
                 remove_ours(&dir, staged, &old.file);
@@ -382,17 +387,24 @@ impl GuardedFile {
                 &self.path.with_file_name(temp),
                 &candidate,
             )?;
-            #[cfg(test)]
-            self.inject(Step::Check)?;
-            self.check_destination(previous)?;
-            #[cfg(test)]
-            self.inject(Step::Replace)?;
             Ok(Snapshot {
                 file: candidate,
                 bytes,
             })
         })();
-        stage.inspect_err(|_| remove_ours(dir, temp, &file))
+        let candidate = stage.inspect_err(|_| remove_ours(dir, temp, &file))?;
+        // Closing the writer can trigger another open on Windows.
+        drop(file);
+        let checked: Result<(), WriteError> = (|| {
+            #[cfg(test)]
+            self.inject(Step::Check)?;
+            self.check_destination(previous)?;
+            #[cfg(test)]
+            self.inject(Step::Replace)?;
+            Ok(())
+        })();
+        checked.inspect_err(|_| remove_ours(dir, temp, &candidate.file))?;
+        Ok(candidate)
     }
 }
 
@@ -425,11 +437,11 @@ pub(super) fn scratch_name(temp: &str) -> String {
     format!("{temp}.swap")
 }
 
-fn verify_copy(mut file: File, copy: &File, expected: &[u8]) -> io::Result<()> {
-    check_open_file(&file)?;
+fn verify_copy(mut file: &File, copy: &File, expected: &[u8]) -> io::Result<()> {
+    check_open_file(file)?;
     let mut contents = Vec::new();
     file.read_to_end(&mut contents)?;
-    if !same_file(&file, copy)? || contents != expected {
+    if !same_file(file, copy)? || contents != expected {
         return Err(invalid("settings copy changed"));
     }
     Ok(())

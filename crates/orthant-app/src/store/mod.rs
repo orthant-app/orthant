@@ -1209,6 +1209,66 @@ mod tests {
         fixture.load(None, &mut vec![]).0
     }
 
+    #[cfg(target_os = "macos")]
+    fn assert_read_only_handles(path: &Path) -> io::Result<()> {
+        use std::{io::Write, os::unix::fs::MetadataExt};
+
+        let expected = fs::metadata(path)?;
+        let mut pinned = false;
+        for entry in fs::read_dir("/dev/fd")? {
+            // Opening /dev/fd duplicates a descriptor with its original access mode.
+            let Ok(mut file) = fs::File::open(entry?.path()) else {
+                continue;
+            };
+            let actual = file.metadata()?;
+            if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+                continue;
+            }
+            assert_eq!(
+                file.write(&[]).map_err(|error| error.raw_os_error()),
+                Err(Some(libc::EBADF)),
+                "writable handle for {}",
+                path.display()
+            );
+            pinned = true;
+        }
+        assert!(pinned, "identity handle missing for {}", path.display());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_staged_file_is_read_only(path: &Path) -> io::Result<()> {
+        let temp = path.with_file_name(format!("state.json.tmp.{}.0", std::process::id()));
+        assert_read_only_handles(&temp)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn save_closes_its_writer_before_the_final_check() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        let state = custom_state();
+        fs::write(dir.join("state.json"), encode_state(&state).to_string()).unwrap();
+        let (mut store, mut state, report) = fixture.load(None, &mut vec![]);
+        assert_eq!(report, LoadReport::Loaded);
+        state.settings.grid_rows = 8;
+        store.paths.state_file.fault = Some((files::Step::Check, assert_staged_file_is_read_only));
+        assert_eq!(store.save(&state, &mut vec![]), Ok(true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keep_closes_its_writers_before_the_final_check() {
+        let fixture = Fixture::new();
+        let mut store = damaged(&fixture);
+        store.paths.state_file.fault = Some((files::Step::Check, |path| {
+            assert_staged_file_is_read_only(path)?;
+            assert_read_only_handles(&path.with_file_name("state.old.json"))
+        }));
+        assert_eq!(store.keep(&custom_state(), &mut vec![]), Ok(()));
+    }
+
     #[test]
     fn keep_copies_then_replaces() {
         use StoreProblem::*;
@@ -1602,6 +1662,65 @@ mod tests {
             assert_eq!(log, ["[orthant] store: kept file=state.old.json"]);
             assert_eq!(fixture.load(None, &mut vec![]).1, custom_state());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_editor_sharing_deletion_keeps_both_versions() {
+        use std::{io::Write, os::windows::fs::OpenOptionsExt, sync::Mutex};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        static EDITOR: Mutex<Option<fs::File>> = Mutex::new(None);
+        let fixture = Fixture::new();
+        let mut store = damaged(&fixture);
+        store.paths.state_file.fault = Some((files::Step::Replace, |path| {
+            let mut file = fs::File::options()
+                .write(true)
+                .truncate(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+                .open(path)?;
+            file.write_all(b"last write")?;
+            *EDITOR.lock().unwrap() = Some(file);
+            Ok(())
+        }));
+
+        let state = custom_state();
+        let dir = fixture.0.join("dev");
+        let mut log = vec![];
+        let answer = store.keep(&state, &mut log);
+        let editor = EDITOR.lock().unwrap().take().unwrap();
+        assert_eq!(answer, Ok(()));
+        assert_eq!(store.problem(), None);
+        assert_eq!(
+            fs::read(store.state_file()).unwrap(),
+            serde_json::to_vec(&encode_state(&state)).unwrap()
+        );
+        assert_eq!(fs::read(dir.join("state.old.json")).unwrap(), b"damaged");
+        assert_eq!(
+            fs::read(dir.join("state.old-2.json")).unwrap(),
+            b"last write"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(
+            log,
+            [
+                "[orthant] store: kept file=state.old.json",
+                "[orthant] store: kept file=state.old-2.json",
+            ]
+        );
+        let (reopened, loaded, report) = fixture.load(None, &mut vec![]);
+        assert_eq!(report, LoadReport::Loaded);
+        assert_eq!(reopened.problem(), None);
+        assert_eq!(loaded, state);
+
+        drop(editor);
+        store.paths.state_file.fault = None;
+        let mut next = state;
+        next.settings.grid_rows = 8;
+        assert_eq!(store.save(&next, &mut vec![]), Ok(true));
+        assert_eq!(fixture.load(None, &mut vec![]).1, next);
     }
 
     #[test]

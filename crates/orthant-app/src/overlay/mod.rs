@@ -336,6 +336,7 @@ pub(crate) mod tests {
             engine::{AppEngine, AppState, EngineHost},
             geometry::WinRect,
             identity::{AppIdentity, PlatformKind},
+            recovery::{Reread, StoreProblem},
             target::{CaptureRefusal, Captured, PlaceOutcome, WindowControl},
             tray::TrayEntry,
         };
@@ -458,7 +459,21 @@ pub(crate) mod tests {
             fn read_keyboard_labels(&mut self) -> std::collections::HashMap<u64, String> {
                 Default::default()
             }
-            fn persist_state(&mut self, _: &AppState) {}
+            fn persist_state(&mut self, _: &AppState) -> Option<StoreProblem> {
+                self.window_calls.push("save");
+                None
+            }
+            fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+                self.window_calls.push("read");
+                Ok(Reread::Nothing)
+            }
+            fn adopt_reread(&mut self) {
+                self.window_calls.push("adopt");
+            }
+            fn keep_state(&mut self, _: &AppState) -> Result<(), StoreProblem> {
+                self.window_calls.push("keep");
+                Ok(())
+            }
             fn request_quit(&mut self, _: &'static str) {}
         }
 

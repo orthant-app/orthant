@@ -56,6 +56,7 @@ use orthant_core::mac::{
     },
     windows::{self, DeferredEuiRestore},
 };
+use orthant_core::recovery::{Reread, StoreProblem};
 use orthant_core::screens::WindowView;
 use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
@@ -494,8 +495,18 @@ impl EngineHost for MacAppHost<'_> {
         let _main = MainThreadMarker::new().expect("keyboard labels require the main thread");
         keyboard_layout::current_labels()
     }
-    fn persist_state(&mut self, state: &AppState) {
-        self.shell.persist_state(state);
+    fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem> {
+        self.shell.persist_state(state)
+    }
+    fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+        let legacy = || Ok(read_persistent_domain(AppIdentity::prod().mac_bundle_id));
+        self.shell.store.read_again(legacy, &mut crate::log::Stdout)
+    }
+    fn adopt_reread(&mut self) {
+        self.shell.adopt_reread();
+    }
+    fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem> {
+        self.shell.keep_state(state)
     }
     fn request_quit(&mut self, reason: &'static str) {
         self.shell.request_quit(reason, self.events);

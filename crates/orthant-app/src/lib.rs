@@ -72,6 +72,7 @@ fn version(source: Option<&str>) -> String {
 /// Read system preferences once, before the first menu or window.
 pub fn launch(identity: AppIdentity) -> Launch {
     Launch {
+        problem: None,
         languages: platform::languages::system(),
         language_choice: platform::languages::Choice::of(&identity).read(),
         #[cfg(target_os = "macos")]
@@ -89,8 +90,9 @@ pub fn start(
     identity: AppIdentity,
     store: Store,
     state: AppState,
-    launch: Launch,
+    mut launch: Launch,
 ) -> bool {
+    launch.problem = store.problem();
     let (tx, rx) = async_channel::unbounded::<NativeEvent>();
     let events = tx.clone();
     let send: ui::Send = std::rc::Rc::new(move |event, _| {

@@ -112,9 +112,16 @@ impl Directory {
     }
 
     pub(crate) fn commit(&self, temp: &OsStr, replace: bool) -> io::Result<()> {
+        self.rename(temp, if replace { 0 } else { libc::RENAME_EXCL })
+    }
+
+    pub(crate) fn exchange(&self, temp: &OsStr) -> io::Result<()> {
+        self.rename(temp, libc::RENAME_SWAP)
+    }
+
+    fn rename(&self, temp: &OsStr, flags: u32) -> io::Result<()> {
         let temp = component(temp)?;
         let dir = self.0.as_raw_fd();
-        let flags = if replace { 0 } else { libc::RENAME_EXCL };
         // SAFETY: Both NUL-terminated leaves and the borrowed directory
         // descriptor stay alive for this same-directory rename.
         if unsafe { libc::renameatx_np(dir, temp.as_ptr(), dir, c"state.json".as_ptr(), flags) }

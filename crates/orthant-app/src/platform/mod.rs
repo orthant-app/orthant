@@ -8,6 +8,7 @@ use orthant_core::identity::{AppIdentity, PlatformKind};
 use orthant_core::log::Sink;
 use orthant_core::login_item::LoginItemStatus;
 pub(crate) use orthant_core::platform::*;
+use orthant_core::recovery::StoreProblem;
 use orthant_core::screens::WindowView;
 use orthant_core::session::DisplayId;
 use orthant_core::strings::Strings;
@@ -229,11 +230,32 @@ impl Shell {
         );
     }
 
-    fn persist_state(&mut self, state: &AppState) {
+    fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem> {
+        // Retry on another change, hide or quit, never in a timer loop.
         self.save_timer = None;
-        if let Err(error) = self.store.save(state, &mut log::Stdout) {
+        let previous = self.store.problem();
+        if self.store.is_write_protected() {
+            return previous;
+        }
+        if let Err(error) = self.store.save(state, &mut log::Stdout)
+            && self.store.problem() != previous
+        {
             log::line("store: save failed", &[("error", error)]);
         }
+        self.store.problem()
+    }
+
+    fn adopt_reread(&mut self) {
+        self.store.adopt();
+        if self.store.problem().is_none() {
+            self.save_timer = None;
+        }
+    }
+
+    fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem> {
+        self.store.keep(state, &mut log::Stdout)?;
+        self.save_timer = None;
+        Ok(())
     }
 
     fn request_quit(&mut self, reason: &'static str, events: &async_channel::Sender<NativeEvent>) {

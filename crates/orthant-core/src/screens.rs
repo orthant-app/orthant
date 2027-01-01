@@ -73,6 +73,15 @@ pub struct WindowView {
     pub screen: Screen,
 }
 
+impl WindowView {
+    pub(crate) fn notice(&self) -> Option<&NoticeView> {
+        match &self.screen {
+            Screen::Settings(settings) => settings.notice.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
     Permission(PermissionView),

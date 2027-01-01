@@ -151,6 +151,7 @@ mod host {
     };
     use orthant_core::engine::{AppEngine, AppState, EngineHost, Launch};
     use orthant_core::identity::{AppIdentity, PlatformKind};
+    use orthant_core::recovery::{Reread, StoreProblem};
     use orthant_core::screens::WindowView;
     use orthant_core::session::{DisplayId, SessionId};
     use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
@@ -421,8 +422,21 @@ mod host {
             self.refresh_keyboard_labels();
             self.labels.clone()
         }
-        fn persist_state(&mut self, state: &AppState) {
-            self.shell.persist_state(state);
+        fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem> {
+            self.shell.persist_state(state)
+        }
+        fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+            let legacy = || {
+                let dirs = crate::store::OsBaseDirs::current().map_err(|e| e.to_string())?;
+                crate::store::legacy::read_windows_defaults(&dirs)
+            };
+            self.shell.store.read_again(legacy, &mut crate::log::Stdout)
+        }
+        fn adopt_reread(&mut self) {
+            self.shell.adopt_reread();
+        }
+        fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem> {
+            self.shell.keep_state(state)
         }
         fn request_quit(&mut self, reason: &'static str) {
             subclass::set_events(None);

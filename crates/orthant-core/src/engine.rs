@@ -19,6 +19,7 @@ use crate::log::Sink;
 use crate::login_item::LoginItemStatus;
 use crate::platform::{DisplayInfo, HotkeyId, Hotkeys, NativeEvent, RegisterError};
 use crate::queue::{CommandQueue, QueuedCommand};
+use crate::recovery::{Notice, NoticeAction, NoticeStep, Reread, StoreProblem};
 use crate::screens::{Facts, Number, Shown, Tab, UiEvent, WindowView, describe};
 use crate::session::{DisplayId, SessionId};
 use crate::settings::{OnboardingState, Settings};
@@ -39,6 +40,7 @@ pub struct AppState {
 
 #[derive(Default)]
 pub struct Launch {
+    pub problem: Option<StoreProblem>,
     pub languages: Vec<String>,
     pub language_choice: Option<String>,
     pub mac_version: Option<u32>,
@@ -63,7 +65,10 @@ pub trait EngineHost: PanelHost + WindowControl {
     fn set_ax_polling(&mut self, enabled: bool);
     fn request_or_open_accessibility(&mut self, already_prompted: bool) -> bool;
     fn read_keyboard_labels(&mut self) -> HashMap<u64, String>;
-    fn persist_state(&mut self, state: &AppState);
+    fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem>;
+    fn reread_state(&mut self) -> Result<Reread, StoreProblem>;
+    fn adopt_reread(&mut self);
+    fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem>;
     /// Drop the native tray and resident panels, log the reason and exit.
     fn request_quit(&mut self, reason: &'static str);
 }
@@ -86,7 +91,11 @@ pub struct AppEngine<H, P, T> {
     showing: u64,
     last_view: Option<WindowView>,
     login: Option<LoginItemStatus>,
+    baseline: AppState,
     dirty: bool,
+    announce_notice: bool,
+    settings_after_grant: bool,
+    notice: Option<Notice>,
     controller: Controller<H, P, T>,
     queue: CommandQueue,
     pending_direct: Option<Pending>,
@@ -123,6 +132,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         Self {
             identity,
             platform,
+            baseline: state.clone(),
             state,
             launch: Launch::default(),
             lang: Lang::En,
@@ -131,6 +141,9 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             last_view: None,
             login: None,
             dirty: false,
+            announce_notice: false,
+            settings_after_grant: false,
+            notice: None,
             controller,
             queue: CommandQueue::default(),
             pending_direct: None,
@@ -159,22 +172,34 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         self.labels = host.read_keyboard_labels();
         self.permission_granted =
             self.platform == PlatformKind::Windows || host.is_accessibility_trusted();
+        let problem = self.launch.problem;
+        let load_failed = problem.is_some_and(|p| p != StoreProblem::SaveFailed);
+        if let Some(problem) = problem {
+            self.set_notice(Some(problem.offer(false)), sink);
+            self.dirty = problem == StoreProblem::SaveFailed;
+            if load_failed {
+                self.state.onboarding.onboarded = true;
+                self.settings_after_grant = !self.permission_granted;
+            }
+        }
         let summary = self.apply_bindings(sink);
         self.sync_tray(host);
         if !self.permission_granted {
             if !self.state.onboarding.onboarding_started {
                 self.state.onboarding.onboarding_started = true;
-                self.save(host);
+                self.save(host, sink);
             }
             self.show(Shown::Permission, host, sink);
             host.set_ax_polling(true);
-        } else if !self.state.onboarding.onboarded {
+        } else if load_failed {
+            self.show(Shown::Settings(Tab::General), host, sink);
+        } else if problem.is_none() && !self.state.onboarding.onboarded {
             if self.platform == PlatformKind::Windows
                 || self.state.onboarding.has_started_onboarding()
             {
                 self.show(Shown::Ready, host, sink);
             } else {
-                self.finish_onboarding(host);
+                self.finish_onboarding(host, sink);
             }
         }
         summary
@@ -292,7 +317,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             settings: &self.state.settings,
             language_choice: self.launch.language_choice.as_deref(),
             login: self.login,
-            notice: None,
+            notice: self.notice,
             bindings: &self.state.bindings,
             unavailable: &self.unavailable,
             labels: &self.labels,
@@ -305,24 +330,153 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             if self.last_view.as_ref() != Some(&view) {
                 host.update_window(&view);
                 self.last_view = Some(view);
+                self.say_notice(host);
             }
         }
     }
 
-    fn save(&mut self, host: &mut impl EngineHost) {
-        host.persist_state(&self.state);
-        self.dirty = false;
-    }
-
-    fn flush(&mut self, host: &mut impl EngineHost) {
-        if self.dirty {
-            self.save(host);
+    fn set_notice(&mut self, notice: Option<Notice>, sink: &mut dyn Sink) {
+        if self.notice != notice {
+            self.notice = notice;
+            self.announce_notice = notice.is_some();
+            let name = notice.map_or("none", |n| n.problem.name());
+            sink.line("store:", &[("notice", name.into())]);
         }
     }
 
-    fn finish_onboarding(&mut self, host: &mut impl EngineHost) {
+    // A notice can first arise while the window is hidden or showing Permission.
+    fn say_notice(&mut self, host: &mut impl EngineHost) {
+        if self.announce_notice
+            && let Some(notice) = self.last_view.as_ref().and_then(WindowView::notice)
+        {
+            host.say(&notice.text);
+            self.announce_notice = false;
+        }
+    }
+
+    fn saved(&mut self, sink: &mut dyn Sink) {
+        self.baseline.clone_from(&self.state);
+        self.dirty = false;
+        self.set_notice(None, sink);
+    }
+
+    fn save(&mut self, host: &mut impl EngineHost, sink: &mut dyn Sink) {
+        match host.persist_state(&self.state) {
+            None => self.saved(sink),
+            Some(problem) => {
+                self.dirty = true;
+                if self.notice.is_none_or(|old| old.problem != problem) {
+                    self.set_notice(Some(problem.offer(false)), sink);
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self, host: &mut impl EngineHost, sink: &mut dyn Sink) {
+        if self.dirty {
+            self.save(host, sink);
+        }
+    }
+
+    fn finish_onboarding(&mut self, host: &mut impl EngineHost, sink: &mut dyn Sink) {
         self.state.onboarding.onboarded = true;
-        self.save(host);
+        self.save(host, sink);
+    }
+
+    fn unsaved(&self) -> bool {
+        self.state.settings != self.baseline.settings
+            || self.state.bindings != self.baseline.bindings
+            || self.state.regions != self.baseline.regions
+    }
+
+    fn recover(&mut self, action: NoticeAction, host: &mut impl EngineHost, sink: &mut dyn Sink) {
+        use NoticeAction::*;
+        use StoreProblem::*;
+        let Some(notice) = self.notice else { return };
+        // A second queued press may belong to a question that has gone.
+        if !self
+            .last_view
+            .as_ref()
+            .and_then(WindowView::notice)
+            .is_some_and(|view| view.buttons.iter().any(|(_, button)| *button == action))
+        {
+            return;
+        }
+        let problem = notice.problem;
+        let question = |step| {
+            Some(Notice {
+                problem,
+                step,
+                failed: false,
+            })
+        };
+        match action {
+            Cancel => self.set_notice(Some(problem.offer(false)), sink),
+            TryAgain if problem == SaveFailed => {
+                self.save(host, sink);
+                if self.notice == Some(notice) {
+                    self.set_notice(Some(problem.offer(true)), sink);
+                }
+            }
+            Keep => match host.keep_state(&self.state) {
+                Ok(()) => self.saved(sink),
+                Err(error) => self.set_notice(Some(error.offer(true)), sink),
+            },
+            AskKeep if matches!(problem, Changed | ImportFailed) => {
+                self.set_notice(question(NoticeStep::AskKeep), sink);
+            }
+            TryAgain | ImportAgain | AskKeep | UseSaved => {
+                // Even a yes uses the file at the answer, never a cached preview.
+                match host.reread_state() {
+                    Err(error) if action == AskKeep && error == problem => {
+                        self.set_notice(question(NoticeStep::AskKeep), sink);
+                    }
+                    Err(error) => {
+                        host.adopt_reread();
+                        self.set_notice(Some(error.offer(error == problem)), sink);
+                    }
+                    Ok(Reread::Nothing) => {
+                        host.adopt_reread();
+                        self.dirty = self.unsaved();
+                        self.set_notice(None, sink);
+                        self.flush(host, sink);
+                    }
+                    Ok(_) if self.unsaved() && action != UseSaved => {
+                        self.set_notice(question(NoticeStep::AskUseSaved), sink);
+                    }
+                    Ok(Reread::Saved(state)) => self.take_over(state, false, host, sink),
+                    Ok(Reread::Imported(state)) => self.take_over(state, true, host, sink),
+                }
+            }
+        }
+    }
+
+    fn take_over(
+        &mut self,
+        state: AppState,
+        imported: bool,
+        host: &mut impl EngineHost,
+        sink: &mut dyn Sink,
+    ) {
+        host.adopt_reread();
+        let session = self.state.onboarding;
+        self.baseline.clone_from(&state);
+        self.state = state;
+        let records = &mut self.state.onboarding;
+        records.onboarded |= session.onboarded;
+        records.onboarding_started |= session.onboarding_started;
+        records.accessibility_prompted |= session.accessibility_prompted;
+        self.dirty = imported || *records != self.baseline.onboarding;
+        self.set_notice(None, sink);
+        let settings = self.state.settings;
+        self.controller.set_grid(
+            settings.grid_cols,
+            settings.grid_rows,
+            settings.effective_gap(),
+        );
+        self.apply_bindings(sink);
+        self.sync_tray(host);
+        self.flush(host, sink);
     }
 
     fn show<X: EngineHost<Panel = P, Target = T>>(
@@ -335,23 +489,25 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         // already released them and still gets its completion.
         self.controller.dismiss(host, DismissReason::Hide, sink);
         if self.shown == Some(Shown::Ready) && shown != Shown::Ready {
-            self.finish_onboarding(host);
+            self.finish_onboarding(host, sink);
         }
         self.showing += 1;
         self.shown = Some(shown);
         let view = self.view(shown);
         host.show_window(&view);
         self.last_view = Some(view);
+        self.say_notice(host);
         if matches!(shown, Shown::Settings(_)) {
             host.read_login_status();
         }
     }
 
-    fn hide(&mut self, host: &mut impl EngineHost, already_hidden: bool) {
+    fn hide(&mut self, host: &mut impl EngineHost, already_hidden: bool, sink: &mut dyn Sink) {
         if self.shown == Some(Shown::Ready) {
-            self.finish_onboarding(host);
+            self.finish_onboarding(host, sink);
+        } else {
+            self.flush(host, sink);
         }
-        self.flush(host);
         if !already_hidden {
             host.hide_window();
         }
@@ -363,7 +519,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
         use Shown::{Permission, Ready, Settings};
         let Some(shown) = self.shown else { return };
         match (shown, event) {
-            (_, UiEvent::Closed(showing)) if showing == self.showing => self.hide(host, true),
+            (_, UiEvent::Closed(showing)) if showing == self.showing => self.hide(host, true, sink),
             (_, UiEvent::Active) => {
                 if matches!(shown, Settings(_)) {
                     host.read_login_status();
@@ -373,17 +529,18 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
                     self.sync_tray(host);
                 }
             }
-            (Ready, UiEvent::Done) => self.hide(host, false),
+            (Ready, UiEvent::Done) => self.hide(host, false, sink),
             (Permission | Settings(Tab::General), UiEvent::OpenAccessibility)
                 if !self.permission_granted =>
             {
                 let prompted = self.state.onboarding.accessibility_prompted;
                 if !prompted {
                     self.state.onboarding.accessibility_prompted = true;
-                    self.save(host);
+                    self.save(host, sink);
                 }
                 host.request_or_open_accessibility(prompted);
             }
+            (Settings(_), UiEvent::Notice(action)) => self.recover(action, host, sink),
             (Settings(_), UiEvent::Tab(tab)) => self.shown = Some(Settings(tab)),
             (Settings(Tab::General), UiEvent::ToggleLogin) => {
                 host.set_login_item(self.login != Some(LoginItemStatus::Enabled));
@@ -478,6 +635,11 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             host.set_ax_polling(!trusted);
             self.apply_bindings(sink);
             if trusted {
+                if self.settings_after_grant {
+                    self.settings_after_grant = false;
+                    self.show(Shown::Settings(Tab::General), host, sink);
+                    return;
+                }
                 if !self.state.onboarding.onboarded {
                     self.show(Shown::Ready, host, sink);
                 }
@@ -490,7 +652,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
                     ));
                 }
                 if self.shown == Some(Shown::Permission) {
-                    self.hide(host, false);
+                    self.hide(host, false, sink);
                 }
             }
         }
@@ -551,7 +713,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             NativeEvent::Hotkey { id, pressed } => self.shortcut(id, pressed, sink),
             NativeEvent::Ui(event) => self.ui_event(event, host, sink),
             NativeEvent::LoginStatus(status) => self.login = Some(status),
-            NativeEvent::SaveDue => self.flush(host),
+            NativeEvent::SaveDue => self.flush(host, sink),
             NativeEvent::Placed { session, outcome } => {
                 if let Some(pending) = self.pending_direct.filter(|p| p.id == session) {
                     self.pending_direct = None;
@@ -609,7 +771,7 @@ impl<H: Hotkeys, P, T> AppEngine<H, P, T> {
             }
             NativeEvent::TrayAction(TrayAction::Quit) | NativeEvent::QuitRequested => {
                 self.quitting = true;
-                self.flush(host);
+                self.flush(host, sink);
                 self.suspend_hotkeys(sink);
                 if !self.permission_granted {
                     host.set_ax_polling(false);
@@ -878,6 +1040,10 @@ mod tests {
         polling: Vec<bool>,
         prompts: Vec<bool>,
         saved: Vec<AppState>,
+        save_problem: Option<StoreProblem>,
+        reread: Option<Result<Reread, StoreProblem>>,
+        keep_problem: Option<StoreProblem>,
+        kept: Vec<AppState>,
         tray: Vec<TrayEntry>,
         labels: HashMap<u64, String>,
         quit: Vec<&'static str>,
@@ -996,9 +1162,24 @@ mod tests {
             self.steps.push("labels");
             self.labels.clone()
         }
-        fn persist_state(&mut self, state: &AppState) {
+        fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem> {
             self.calls.push("save");
             self.saved.push(state.clone());
+            self.save_problem
+        }
+        fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+            self.calls.push("read");
+            self.reread.clone().expect("expected a reread result")
+        }
+        fn adopt_reread(&mut self) {
+            self.calls.push("adopt");
+            self.save_problem = self.reread.as_ref().unwrap().as_ref().err().copied();
+        }
+        fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem> {
+            self.calls.push("keep");
+            self.kept.push(state.clone());
+            self.save_problem = self.keep_problem;
+            self.keep_problem.map_or(Ok(()), Err)
         }
         fn request_quit(&mut self, reason: &'static str) {
             self.calls.push("quit");
@@ -1150,6 +1331,460 @@ mod tests {
             }
             panic!("expected General, got {:?}", self.shown())
         }
+    }
+
+    impl Rig {
+        fn problem(problem: StoreProblem) -> Self {
+            let mut r = Rig::new(Mac);
+            r.engine.state.onboarding.onboarded = true;
+            r.engine.launch.problem = Some(problem);
+            r.host.save_problem = Some(problem);
+            r.start();
+            if r.shown().is_none() {
+                r.tray(TrayAction::Settings);
+            }
+            r.host.calls.clear();
+            r
+        }
+
+        fn answer(&mut self, action: NoticeAction) {
+            self.ui(UiEvent::Notice(action));
+        }
+
+        fn check_notice(&self, problem: StoreProblem, step: NoticeStep, failed: bool) {
+            assert_eq!(
+                self.engine.notice,
+                Some(Notice {
+                    problem,
+                    step,
+                    failed
+                })
+            );
+            assert!(self.message().is_some());
+        }
+
+        fn message(&self) -> Option<&str> {
+            let Screen::Settings(view) = &self.host.window.as_ref()?.screen else {
+                return None;
+            };
+            view.notice.as_ref().map(|notice| notice.text.as_str())
+        }
+
+        fn recovered(&self) -> AppState {
+            let mut state = self.engine.state.clone();
+            state.settings.grid_cols = 9;
+            state.settings.gaps = true;
+            state.bindings[0].chord = None;
+            state
+        }
+    }
+
+    #[test]
+    fn each_way_out() {
+        use NoticeAction::*;
+        use NoticeStep::{AskUseSaved, Offer};
+        use StoreProblem::*;
+        for edited in [false, true] {
+            for (problem, action) in [
+                (CannotOpen, TryAgain),
+                (ImportFailed, ImportAgain),
+                (Damaged, AskKeep),
+                (Newer, AskKeep),
+            ] {
+                let setup = || {
+                    let mut r = Rig::problem(problem);
+                    if edited {
+                        r.step(Number::Rows, true);
+                    }
+                    r
+                };
+                for imported in [false, true] {
+                    let mut r = setup();
+                    let before = r.engine.state.clone();
+                    let mut next = r.recovered();
+                    let read = |s| {
+                        if imported {
+                            Reread::Imported(s)
+                        } else {
+                            Reread::Saved(s)
+                        }
+                    };
+                    r.host.reread = Some(Ok(read(next.clone())));
+                    r.answer(action);
+                    if edited {
+                        r.check_notice(problem, AskUseSaved, false);
+                        assert_eq!(r.engine.state, before);
+                        assert_eq!(r.general().columns.value, 6);
+                        assert!(r.host.saved.is_empty() && r.host.kept.is_empty());
+                        assert!(!r.host.calls.contains(&"adopt"));
+                        assert!(
+                            r.engine
+                                .controller
+                                .hotkeys()
+                                .registered
+                                .contains_key(&HotkeyId(0))
+                        );
+                        r.answer(Cancel);
+                        r.check_notice(problem, Offer, false);
+                        assert_eq!(r.engine.state, before);
+                        r.answer(action);
+                        next.settings.grid_cols = 10;
+                        r.host.reread = Some(Ok(read(next.clone())));
+                        r.answer(UseSaved);
+                    }
+                    assert_eq!(r.engine.state, next);
+                    assert_eq!(r.message(), None);
+                    assert!(
+                        !r.engine
+                            .controller
+                            .hotkeys()
+                            .registered
+                            .contains_key(&HotkeyId(0))
+                    );
+                    assert_eq!(
+                        r.tray_entry(TrayAction::OpenGrid),
+                        Some(("Open Grid", true))
+                    );
+                    assert_eq!(r.general().columns.value, next.settings.grid_cols);
+                    assert_eq!(r.host.calls.iter().filter(|&&c| c == "adopt").count(), 1);
+                    assert_eq!(
+                        r.host.saved,
+                        if imported { vec![next.clone()] } else { vec![] }
+                    );
+                    r.event(NativeEvent::SaveDue);
+                    assert_eq!(r.host.saved.len(), usize::from(imported));
+                    r.tray(TrayAction::OpenGrid);
+                    assert_eq!(
+                        r.host.grids,
+                        [(next.settings.grid_cols, next.settings.grid_rows)]
+                    );
+                    assert_eq!(r.engine.controller.config().gap, 8.);
+                }
+                let mut r = setup();
+                r.host.reread = Some(Ok(Reread::Nothing));
+                r.answer(action);
+                assert_eq!(r.message(), None);
+                assert!(r.host.calls.contains(&"adopt"));
+                assert_eq!(r.host.saved.len(), usize::from(edited));
+                if edited {
+                    assert_eq!(r.host.saved[0], r.engine.state);
+                }
+
+                let mut r = setup();
+                r.host.reread = Some(Err(problem));
+                r.answer(action);
+                if action == AskKeep {
+                    r.check_notice(problem, NoticeStep::AskKeep, false);
+                    r.answer(Cancel);
+                    r.check_notice(problem, Offer, false);
+                } else {
+                    r.check_notice(problem, Offer, true);
+                }
+                let other = if problem == CannotOpen {
+                    Newer
+                } else {
+                    CannotOpen
+                };
+                r.host.reread = Some(Err(other));
+                r.answer(action);
+                r.check_notice(other, Offer, false);
+                r.event(NativeEvent::SaveDue);
+                r.check_notice(other, Offer, false);
+
+                if edited {
+                    let mut r = setup();
+                    r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+                    r.answer(action);
+                    r.answer(Keep);
+                    assert_eq!(r.host.kept, [r.engine.state.clone()]);
+                    assert!(r.host.saved.is_empty());
+                    assert_eq!(r.message(), None);
+
+                    let mut r = setup();
+                    r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+                    r.answer(action);
+                    r.host.reread = Some(Err(problem));
+                    r.answer(UseSaved);
+                    r.check_notice(problem, Offer, true);
+                    assert_eq!(r.general().rows.value, 7);
+                }
+            }
+            for problem in [Changed, ImportFailed, Damaged, Newer] {
+                let mut r = Rig::problem(problem);
+                if edited {
+                    r.step(Number::Columns, true);
+                }
+                r.host.reread = Some(Err(problem));
+                r.answer(Keep);
+                assert!(r.host.kept.is_empty());
+                r.answer(AskKeep);
+                assert_eq!(
+                    r.host.calls.contains(&"read"),
+                    matches!(problem, Damaged | Newer)
+                );
+                r.check_notice(problem, NoticeStep::AskKeep, false);
+                r.answer(Cancel);
+                r.check_notice(problem, Offer, false);
+                r.answer(Keep);
+                assert!(r.host.kept.is_empty());
+                r.answer(AskKeep);
+                r.answer(Keep);
+                assert_eq!(r.host.kept, [r.engine.state.clone()]);
+                assert_eq!(r.message(), None);
+                r.event(NativeEvent::SaveDue);
+                assert!(r.host.saved.is_empty());
+            }
+            let mut r = Rig::problem(SaveFailed);
+            if edited {
+                r.step(Number::Rows, true);
+            }
+            r.answer(TryAgain);
+            r.check_notice(SaveFailed, Offer, true);
+            r.host.save_problem = None;
+            r.answer(TryAgain);
+            assert_eq!(
+                r.host.saved,
+                [r.engine.state.clone(), r.engine.state.clone()]
+            );
+            assert_eq!(r.message(), None);
+        }
+    }
+
+    #[test]
+    fn an_undone_change_is_no_change() {
+        use NoticeAction::TryAgain;
+        use StoreProblem::CannotOpen;
+        let mut r = Rig::problem(CannotOpen);
+        r.step(Number::Rows, true);
+        r.step(Number::Rows, false);
+        r.engine.state.onboarding.accessibility_prompted = true;
+        r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+        r.answer(TryAgain);
+        assert_eq!(r.general().columns.value, 9);
+        assert_eq!(r.message(), None);
+        for binding in [true, false] {
+            let mut r = Rig::problem(CannotOpen);
+            r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+            if binding {
+                r.engine.state.bindings[1].chord = None;
+            } else {
+                r.engine
+                    .state
+                    .regions
+                    .push(CustomRegion::new("r".into(), "Left".into(), 2, 1, 0, 0, 0, 0).unwrap());
+            }
+            r.answer(TryAgain);
+            r.check_notice(CannotOpen, NoticeStep::AskUseSaved, false);
+        }
+    }
+
+    #[test]
+    fn a_load_problem_opens_settings() {
+        use StoreProblem::*;
+        for (platform, trusted) in [(Windows, true), (Mac, true), (Mac, false)] {
+            for problem in [CannotOpen, Damaged, Newer, ImportFailed, SaveFailed] {
+                let mut r = Rig::new(platform);
+                r.engine.launch.problem = Some(problem);
+                r.host.save_problem = Some(problem);
+                r.host.trusted = trusted;
+                r.start();
+                if !trusted {
+                    assert_eq!(r.shown(), Some(Shown::Permission));
+                    assert!(r.host.said.is_empty());
+                    r.close();
+                    r.host.trusted = true;
+                    r.event(NativeEvent::AccessibilityPollTick);
+                }
+                if problem == SaveFailed {
+                    if trusted {
+                        assert_eq!(r.shown(), None);
+                        assert!(r.host.said.is_empty());
+                    }
+                    r.tray(TrayAction::Settings);
+                } else {
+                    assert_eq!(r.shown(), Some(Shown::Settings(Tab::General)));
+                    assert!(r.engine.state.onboarding.onboarded);
+                    assert_eq!(r.host.said, [r.message().unwrap()]);
+                }
+                r.check_notice(problem, NoticeStep::Offer, false);
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_never_closes_a_question() {
+        use NoticeAction::*;
+        use StoreProblem::ImportFailed;
+        for step in [NoticeStep::AskKeep, NoticeStep::AskUseSaved] {
+            let mut r = Rig::problem(ImportFailed);
+            r.step(Number::Rows, true);
+            r.host.reread = Some(Ok(Reread::Saved(r.recovered())));
+            r.answer(if step == NoticeStep::AskKeep {
+                AskKeep
+            } else {
+                ImportAgain
+            });
+            r.check_notice(ImportFailed, step, false);
+            let said = r.host.said.clone();
+            let lines = r.lines.clone();
+            r.event(NativeEvent::SaveDue);
+            r.check_notice(ImportFailed, step, false);
+            r.close();
+            r.answer(Keep);
+            r.tray(TrayAction::About);
+            r.check_notice(ImportFailed, step, false);
+            assert!(r.host.kept.is_empty());
+            assert_eq!(r.host.said, said);
+            assert_eq!(r.lines, lines);
+            assert_eq!(r.host.saved.len(), 2);
+            r.event(NativeEvent::QuitRequested);
+            assert_eq!(r.host.saved.len(), 3);
+            assert!(r.host.calls.ends_with(&["save", "quit"]));
+        }
+    }
+
+    #[test]
+    fn a_failed_keep_names_the_problem() {
+        use StoreProblem::*;
+        for problem in [ImportFailed, Changed, CannotOpen] {
+            let mut r = Rig::problem(ImportFailed);
+            r.host.keep_problem = Some(problem);
+            r.answer(NoticeAction::AskKeep);
+            r.answer(NoticeAction::Keep);
+            r.check_notice(problem, NoticeStep::Offer, true);
+            assert!(
+                r.message()
+                    .unwrap()
+                    .starts_with(&r.engine.strings().notice_failed())
+            );
+            r.step(Number::Rows, true);
+            r.event(NativeEvent::SaveDue);
+            r.check_notice(problem, NoticeStep::Offer, true);
+        }
+    }
+
+    #[test]
+    fn joined_records_are_saved() {
+        for behind in [true, false] {
+            let mut r = Rig::problem(StoreProblem::CannotOpen);
+            r.engine.state.onboarding.onboarding_started = true;
+            let mut saved = r.recovered();
+            saved.onboarding.onboarded = !behind;
+            saved.onboarding.onboarding_started = !behind;
+            saved.onboarding.accessibility_prompted = true;
+            r.host.reread = Some(Ok(Reread::Saved(saved.clone())));
+            r.answer(NoticeAction::TryAgain);
+            saved.onboarding.onboarded = true;
+            saved.onboarding.onboarding_started = true;
+            assert_eq!(r.engine.state, saved);
+            assert_eq!(r.host.saved.len(), usize::from(behind));
+            if behind {
+                assert_eq!(r.host.saved[0], saved);
+            }
+            r.close();
+            assert_eq!(r.host.saved.len(), usize::from(behind));
+        }
+    }
+
+    #[test]
+    fn a_clean_start_logs_no_notice() {
+        for (onboarded, imported) in [(false, false), (true, false), (true, true)] {
+            let mut r = Rig::new(Mac);
+            r.engine.state.onboarding.onboarded = onboarded;
+            if imported {
+                r.engine.state.settings.grid_cols = 4;
+                r.engine.state.bindings[0].chord = None;
+            }
+            r.start();
+            r.tray(TrayAction::Settings);
+            assert!(!r.logged("store: notice="));
+            r.host.save_problem = Some(StoreProblem::SaveFailed);
+            r.step(Number::Rows, true);
+            r.event(NativeEvent::SaveDue);
+            assert!(r.logged("store: notice=save-failed"));
+        }
+    }
+
+    #[test]
+    fn a_problem_is_said_once() {
+        use NoticeAction::*;
+        use StoreProblem::*;
+        for (problem, name) in [
+            (CannotOpen, "cannot-open"),
+            (Damaged, "damaged"),
+            (Newer, "newer"),
+            (ImportFailed, "import-failed"),
+            (Changed, "changed"),
+            (SaveFailed, "save-failed"),
+        ] {
+            let mut r = Rig::problem(problem);
+            assert_eq!(r.host.said.len(), 1);
+            assert_eq!(r.host.said[0], r.message().unwrap());
+            r.ui(UiEvent::Active);
+            r.ui(UiEvent::Tab(Tab::About));
+            r.event(NativeEvent::LoginStatus(LoginItemStatus::Enabled));
+            assert_eq!(r.host.said.len(), 1);
+            assert_eq!(
+                r.lines
+                    .iter()
+                    .filter(|l| l.contains("store: notice="))
+                    .collect::<Vec<_>>(),
+                [&format!("[orthant] store: notice={name}")]
+            );
+            if problem == ImportFailed {
+                r.answer(AskKeep);
+                assert_eq!(r.host.said[1], r.message().unwrap());
+                r.answer(Cancel);
+                assert_eq!(r.host.said[2], r.message().unwrap());
+                r.host.reread = Some(Err(CannotOpen));
+                r.answer(ImportAgain);
+                assert_eq!(r.host.said[3], r.message().unwrap());
+                r.host.reread = Some(Err(CannotOpen));
+                r.answer(TryAgain);
+                assert_eq!(r.host.said[4], r.message().unwrap());
+                r.answer(TryAgain);
+                assert_eq!(r.host.said.len(), 5);
+            }
+        }
+    }
+
+    #[test]
+    fn every_change_tries_again() {
+        use StoreProblem::*;
+        let mut r = Rig::settings(Mac);
+        r.host.save_problem = Some(SaveFailed);
+        for i in 1..=2 {
+            r.step(Number::Rows, true);
+            r.event(NativeEvent::SaveDue);
+            assert_eq!(r.host.saved.len(), i);
+            r.check_notice(SaveFailed, NoticeStep::Offer, false);
+        }
+        r.answer(NoticeAction::TryAgain);
+        r.check_notice(SaveFailed, NoticeStep::Offer, true);
+        r.close();
+        assert_eq!(r.host.saved.len(), 4);
+        r.tray(TrayAction::Settings);
+        r.check_notice(SaveFailed, NoticeStep::Offer, true);
+        r.host.save_problem = None;
+        r.step(Number::Columns, true);
+        r.event(NativeEvent::SaveDue);
+        assert_eq!(r.host.saved.len(), 5);
+        assert_eq!(r.host.saved[4], r.engine.state);
+        assert_eq!(r.message(), None);
+        assert!(r.logged("store: notice=none"));
+        r.close();
+        assert_eq!(r.host.saved.len(), 5);
+
+        let mut r = Rig::problem(SaveFailed);
+        r.host.save_problem = Some(Changed);
+        r.answer(NoticeAction::TryAgain);
+        r.check_notice(Changed, NoticeStep::Offer, false);
+        r.event(NativeEvent::QuitRequested);
+        assert_eq!(r.host.saved.len(), 2);
+
+        let mut r = Rig::problem(SaveFailed);
+        r.event(NativeEvent::QuitRequested);
+        assert_eq!(r.host.saved.len(), 1);
     }
 
     #[test]

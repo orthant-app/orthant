@@ -112,14 +112,26 @@ impl Directory {
     }
 
     pub(crate) fn commit(&self, temp: &OsStr, replace: bool) -> io::Result<()> {
-        let temp = component(temp)?;
-        let dir = self.0.as_raw_fd();
         let flags = if replace { 0 } else { libc::RENAME_EXCL };
+        self.rename(temp, OsStr::new("state.json"), flags)
+    }
+
+    // Volumes without VOL_CAP_INT_RENAME_SWAP refuse Keep before either file moves.
+    pub(crate) fn exchange(&self, temp: &OsStr) -> io::Result<()> {
+        self.rename(temp, OsStr::new("state.json"), libc::RENAME_SWAP)
+    }
+
+    pub(crate) fn move_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        self.rename(from, to, libc::RENAME_EXCL)
+    }
+
+    fn rename(&self, temp: &OsStr, to: &OsStr, flags: u32) -> io::Result<()> {
+        let temp = component(temp)?;
+        let to = component(to)?;
+        let dir = self.0.as_raw_fd();
         // SAFETY: Both NUL-terminated leaves and the borrowed directory
         // descriptor stay alive for this same-directory rename.
-        if unsafe { libc::renameatx_np(dir, temp.as_ptr(), dir, c"state.json".as_ptr(), flags) }
-            != 0
-        {
+        if unsafe { libc::renameatx_np(dir, temp.as_ptr(), dir, to.as_ptr(), flags) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

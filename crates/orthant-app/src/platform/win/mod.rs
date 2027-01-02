@@ -7,13 +7,17 @@
 //! panel between summons and reuses it only while the monitor details match.
 
 mod announce;
+pub(crate) mod appearance;
 mod displays;
 mod dpi;
 mod hotkeys;
 #[cfg(target_os = "windows")]
 mod keyboard_layout;
+pub(crate) mod languages;
 #[cfg(target_os = "windows")]
 mod login_item;
+#[cfg(target_os = "windows")]
+pub(super) use login_item::WinLoginItemWorker as LoginItemWorker;
 #[cfg(target_os = "windows")]
 mod panel;
 mod register;
@@ -21,6 +25,8 @@ mod register;
 mod subclass;
 #[cfg(target_os = "windows")]
 mod win32;
+#[cfg(target_os = "windows")]
+pub(crate) mod window;
 #[cfg(target_os = "windows")]
 pub(crate) use host::{finish_open, handle, start, track_menu};
 
@@ -38,6 +44,7 @@ mod event_window {
     struct Route {
         sender: Sender<NativeEvent>,
         quit_msg: u32,
+        reopen_msg: u32,
         menu: Cell<MenuState>,
     }
 
@@ -60,9 +67,18 @@ mod event_window {
     }
     impl EventWindow {
         pub(super) fn new(hwnd: HWND, sender: Sender<NativeEvent>, quit_msg: u32) -> Self {
+            Self::with_messages(hwnd, sender, quit_msg, 0)
+        }
+        pub(super) fn with_messages(
+            hwnd: HWND,
+            sender: Sender<NativeEvent>,
+            quit_msg: u32,
+            reopen_msg: u32,
+        ) -> Self {
             let route = Rc::new(Route {
                 sender,
                 quit_msg,
+                reopen_msg,
                 menu: Cell::new(MenuState::Idle),
             });
             ROUTES.with_borrow_mut(|routes| routes.insert(hwnd.0 as usize, route));
@@ -70,6 +86,13 @@ mod event_window {
         }
         pub(super) fn handle(&self) -> HWND {
             self.hwnd
+        }
+        pub(super) fn request_reopen(hwnd: HWND, msg: u32) -> bool {
+            let Some(route) = Self::route(hwnd).filter(|r| msg != 0 && r.reopen_msg == msg) else {
+                return false;
+            };
+            let _ = route.sender.try_send(NativeEvent::Reopen);
+            true
         }
         pub(super) fn request_quit(hwnd: HWND, msg: u32, end_menu: impl FnOnce()) -> bool {
             let Some(route) = Self::route(hwnd).filter(|r| msg != 0 && r.quit_msg == msg) else {
@@ -125,10 +148,9 @@ mod host {
     use super::event_window::EventWindow;
     use super::hotkeys::{HotkeyHost, Win32Registrar, WinHotkeys};
     use super::keyboard_layout;
-    use super::login_item::WinLoginItem;
     use super::place;
     use super::win32::{self, SysWin32};
-    use super::{dpi, panel, subclass};
+    use super::{appearance, dpi, panel, subclass};
     use crate::flags::Flags;
     use crate::log::{self, Sink, Stdout};
     use crate::overlay::view::{Notifier, PanelView};
@@ -136,17 +158,18 @@ mod host {
         self, OpenBatch, OpenResult, PanelHost, PanelOpen, PanelSlot, SharedSession, fade_fields,
         placement_scale, summon_fields,
     };
-    use crate::platform::{
-        DisplayInfo, NativeEvent, Rect, Shell, finish_update, log_login_status, tray::AppTray,
-    };
+    use crate::platform::{DisplayInfo, NativeEvent, Rect, Shell, finish_update, tray::AppTray};
     use crate::store::Store;
+    use crate::ui::theme::Theme;
     use gpui::{
         AnyWindowHandle, App, AppContext, BackgroundExecutor, BorrowAppContext, Bounds,
         DisplayId as GpuiDisplayId, Entity, Global, WindowBackgroundAppearance, WindowBounds,
         WindowKind, WindowOptions, point, px, size,
     };
-    use orthant_core::engine::{AppEngine, AppState, EngineHost};
+    use orthant_core::engine::{AppEngine, AppState, EngineHost, Launch};
     use orthant_core::identity::{AppIdentity, PlatformKind};
+    use orthant_core::recovery::{Reread, StoreProblem};
+    use orthant_core::screens::WindowView;
     use orthant_core::session::{DisplayId, SessionId};
     use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
     use orthant_core::tray::TrayEntry;
@@ -180,12 +203,13 @@ mod host {
     }
 
     /// The overlay, for the life of the app.
-    struct WinOverlay {
-        engine: WinEngine,
+    pub(super) struct WinOverlay {
+        pub(super) engine: WinEngine,
+        pub(super) win_app_dir: &'static str,
         shell: Shell,
         pending_menu: Option<AppTray>,
         labels: HashMap<u64, String>,
-        _login_item: WinLoginItem,
+        _appearance: appearance::Watch,
         events: async_channel::Sender<NativeEvent>,
         flags: Flags,
         watch: Option<ForegroundWatch>,
@@ -208,6 +232,7 @@ mod host {
         identity: AppIdentity,
         store: Store,
         state: AppState,
+        launch: Launch,
         events: async_channel::Sender<NativeEvent>,
     ) -> bool {
         match dpi::monitors() {
@@ -228,7 +253,14 @@ mod host {
             }
         };
         let keys = WinHotkeys::new(host.registrar(), Stdout);
-        let displays = match DisplayWatch::new(events.clone(), identity.win_quit_message) {
+        // WM_INPUTLANGCHANGE goes to the focused window, which can be
+        // GPUI's Settings window instead of the hidden display watch.
+        let layout_events = events.clone();
+        cx.on_keyboard_layout_change(move |_| {
+            let _ = layout_events.try_send(NativeEvent::KeyboardLayoutChanged);
+        })
+        .detach();
+        let displays = match DisplayWatch::for_identity(events.clone(), &identity) {
             Ok(watch) => Some(watch),
             Err(error) => {
                 log::line("displays: watch failed", &[("error", error)]);
@@ -237,21 +269,30 @@ mod host {
         };
         // A placed panel's own scale change ends the session too (subclass).
         subclass::set_events(Some(events.clone()));
-        let login_item = WinLoginItem::new(&identity);
-        log_login_status(login_item.status());
+        let engine = AppEngine::new(
+            identity,
+            PlatformKind::Windows,
+            state,
+            keys,
+            flags.seed_rect_offset,
+            overlay::a11y::announce_path(),
+        )
+        .with_launch(launch);
+        let shell = Shell::new(
+            identity,
+            store,
+            engine.strings(),
+            flags.dev_page,
+            cx,
+            &events,
+        );
         cx.set_global(WinOverlay {
-            engine: AppEngine::new(
-                identity,
-                PlatformKind::Windows,
-                state,
-                keys,
-                flags.seed_rect_offset,
-                overlay::a11y::announce_path(),
-            ),
-            shell: Shell::new(identity, store),
+            win_app_dir: identity.win_app_dir,
+            engine,
+            shell,
             pending_menu: None,
             labels: HashMap::new(),
-            _login_item: login_item,
+            _appearance: appearance::Watch::install(events.clone()),
             events,
             flags: flags.clone(),
             watch: None,
@@ -261,6 +302,8 @@ mod host {
             _host: host,
         });
         with_host(cx, |engine, host| {
+            appearance::apply(host.cx);
+            engine.set_text_scale(f64::from(Theme::get(host.cx).text_scale));
             let summary = engine.start(host, &mut Stdout);
             host.shell.ready(summary);
         });
@@ -285,6 +328,10 @@ mod host {
                 pool: &mut overlay.pool,
             };
             f(&mut overlay.engine, &mut host);
+            Theme::set_language(host.cx, overlay.engine.strings().lang);
+            overlay
+                .engine
+                .set_text_scale(f64::from(Theme::get(host.cx).text_scale));
             (
                 overlay.engine.take_overlay_events(),
                 overlay.shell.quit_reason,
@@ -296,6 +343,9 @@ mod host {
 
     pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
         with_host(cx, |engine, host| {
+            if crate::platform::handle_appearance(event, host.cx, engine, appearance::apply) {
+                return;
+            }
             engine.on_event(event, host, Instant::now, &mut Stdout)
         })
     }
@@ -335,6 +385,41 @@ mod host {
     }
 
     impl EngineHost for WinAppHost<'_> {
+        fn show_window(&mut self, view: &WindowView) {
+            if !self.shell.launching_dev_page {
+                crate::platform::show_screen(self.cx, view, appearance::apply);
+            }
+        }
+        fn update_window(&mut self, view: &WindowView) {
+            crate::window::update(
+                self.cx,
+                crate::window::Content::Screen(Box::new(view.clone())),
+            );
+        }
+        fn hide_window(&mut self) {
+            crate::window::hide(self.cx);
+        }
+        fn say(&mut self, text: &str) {
+            crate::window::say(self.cx, text.into());
+        }
+        fn read_login_status(&mut self) {
+            let _ = self.shell.replies.try_send(self.shell.login.status());
+        }
+        fn set_login_item(&mut self, on: bool) {
+            let _ = self
+                .shell
+                .replies
+                .try_send(self.shell.login.set_enabled(on));
+        }
+        fn open_login_settings(&mut self) {
+            drop(self.shell.login.open_settings());
+        }
+        fn store_language(&mut self, tag: Option<&str>) -> bool {
+            self.shell.choice.write(tag)
+        }
+        fn schedule_save(&mut self) {
+            crate::platform::schedule_save(&mut self.shell.save_timer, self.events, self.cx);
+        }
         fn active_display(&mut self) -> Option<DisplayInfo> {
             let mut cursor = POINT::default();
             // SAFETY: the output pointer is valid. The point is passed by value.
@@ -361,8 +446,21 @@ mod host {
             self.refresh_keyboard_labels();
             self.labels.clone()
         }
-        fn persist_state(&mut self, state: &AppState) {
-            self.shell.persist_state(state);
+        fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem> {
+            self.shell.persist_state(state)
+        }
+        fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+            let legacy = || {
+                let dirs = crate::store::OsBaseDirs::current().map_err(|e| e.to_string())?;
+                crate::store::legacy::read_windows_defaults(&dirs)
+            };
+            self.shell.store.read_again(legacy, &mut crate::log::Stdout)
+        }
+        fn adopt_reread(&mut self) {
+            self.shell.adopt_reread();
+        }
+        fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem> {
+            self.shell.keep_state(state)
         }
         fn request_quit(&mut self, reason: &'static str) {
             subclass::set_events(None);

@@ -12,7 +12,7 @@ case "$verb" in
   start)
     for flag in "$@"; do
       case "$flag" in
-        --no-overrides|--per-summon-panels) ;;
+        --no-overrides|--per-summon-panels|--dev-page) ;;
         --state-dir=?*|--migrate-from=?*) ;;
         --seed-delay-ms=*) [[ "${flag#*=}" =~ ^[0-9]+$ ]] || usage ;;
         --seed-rect-offset=*) [[ "${flag#*=}" =~ ^[-+]?[0-9]+([.][0-9]+)?$ ]] || usage ;;

@@ -7,15 +7,19 @@
 
 mod activation;
 mod announce;
+pub(crate) mod appearance;
 mod ax_sys;
 mod defaults;
 pub(crate) use defaults::read_persistent_domain;
 mod fade;
 mod hotkeys;
 mod keyboard_layout;
+pub(crate) mod languages;
 mod login_item;
+pub(crate) mod menu;
 mod monitors;
 mod panel;
+pub(crate) mod window;
 
 use crate::flags::Flags;
 use crate::log::{self, Sink};
@@ -25,10 +29,10 @@ use crate::overlay::{
     placement_scale, summon_fields,
 };
 use crate::platform::{
-    DisplayInfo, NativeEvent, PanelSetup, Rect, Shell, finish_update, log_login_status,
-    tray::AppTray,
+    DisplayInfo, NativeEvent, PanelSetup, Rect, Shell, finish_update, tray::AppTray,
 };
 use crate::store::Store;
+use crate::ui::theme::Theme;
 pub use ax_sys::{request_trust as request_accessibility, trusted as accessibility_trusted};
 use gpui::{
     AnyWindowHandle, App, AppContext, BorrowAppContext, Bounds, DisplayId as GpuiDisplayId, Entity,
@@ -36,14 +40,13 @@ use gpui::{
 };
 use hotkeys::CarbonHotkeys;
 use keyboard_layout::LayoutObserver;
-use login_item::MacLoginItemWorker;
+pub(super) use login_item::MacLoginItemWorker as LoginItemWorker;
 use objc2::MainThreadMarker;
 use objc2::encode::{Encode, Encoding};
-use orthant_core::engine::{AppEngine, AppState, EngineHost};
+use orthant_core::engine::{AppEngine, AppState, EngineHost, Launch};
 use orthant_core::fading::{self, Fading, Removal};
 use orthant_core::geometry::WinRect;
 use orthant_core::identity::{AppIdentity, PlatformKind};
-use orthant_core::login_item::LoginItemStatus;
 use orthant_core::mac::{
     Generation,
     ax::Ax,
@@ -54,12 +57,36 @@ use orthant_core::mac::{
     },
     windows::{self, DeferredEuiRestore},
 };
+use orthant_core::recovery::{Reread, StoreProblem};
+use orthant_core::screens::WindowView;
 use orthant_core::session::{DisplayId, SessionId};
 use orthant_core::target::{CaptureRefusal, Captured, WindowControl};
 use orthant_core::tray::TrayEntry;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+#[repr(C)]
+struct NSOperatingSystemVersion {
+    major: isize,
+    minor: isize,
+    patch: isize,
+}
+
+// SAFETY: Foundation typedefs an anonymous struct of three NSInteger fields.
+unsafe impl Encode for NSOperatingSystemVersion {
+    const ENCODING: Encoding = Encoding::Struct("?", &[isize::ENCODING; 3]);
+}
+
+pub(crate) fn major_version() -> Option<u32> {
+    // SAFETY: NSProcessInfo returns the version by value, independent of language.
+    unsafe {
+        let info: *mut objc2::runtime::AnyObject =
+            objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
+        let version: NSOperatingSystemVersion = objc2::msg_send![info, operatingSystemVersion];
+        version.major.try_into().ok()
+    }
+}
 
 /// NSString indexes count UTF-16 code units.
 #[repr(C)]
@@ -88,11 +115,9 @@ unsafe fn rust_string(value: *const objc2::runtime::AnyObject) -> Option<String>
     unsafe {
         let length: usize = objc2::msg_send![value, length];
         let mut units = vec![0_u16; length];
-        let range = NSRange {
-            location: 0,
-            length,
-        };
-        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr(), range: range];
+        // Copy the whole string. Swift-backed NSStrings encode NSRange
+        // differently from Foundation in getCharacters:range:.
+        let _: () = objc2::msg_send![value, getCharacters: units.as_mut_ptr()];
         String::from_utf16(&units).ok()
     }
 }
@@ -163,7 +188,7 @@ struct MacOverlay {
     pending_menu: Option<AppTray>,
     ax_poll_task: Option<gpui::Task<()>>,
     _layout: Option<LayoutObserver>,
-    _login_item: MacLoginItemWorker,
+    _appearance: appearance::Watch,
     /// Main-thread ownership outlives both the placement and its host.
     eui: EuiRetryState<ax_sys::Element>,
     events: async_channel::Sender<NativeEvent>,
@@ -188,6 +213,7 @@ pub(crate) fn start(
     identity: AppIdentity,
     store: Store,
     state: AppState,
+    launch: Launch,
     events: async_channel::Sender<NativeEvent>,
 ) -> bool {
     let _main = MainThreadMarker::new().expect("macOS startup requires the main thread");
@@ -214,27 +240,32 @@ pub(crate) fn start(
             return false;
         }
     };
-    let login_item = MacLoginItemWorker::new();
-    let reply = login_item.status();
-    cx.spawn(async move |_| {
-        log_login_status(reply.recv().await.unwrap_or(LoginItemStatus::Unsupported));
-    })
-    .detach();
-
+    let engine = AppEngine::new(
+        identity,
+        PlatformKind::Mac,
+        state,
+        hotkeys,
+        flags.seed_rect_offset,
+        overlay::a11y::announce_path(),
+    )
+    .with_launch(launch);
+    let shell = Shell::new(
+        identity,
+        store,
+        engine.strings(),
+        flags.dev_page,
+        cx,
+        &events,
+    );
+    menu::bind(cx, events.clone());
+    menu::install(cx, engine.strings());
     cx.set_global(MacOverlay {
-        engine: AppEngine::new(
-            identity,
-            PlatformKind::Mac,
-            state,
-            hotkeys,
-            flags.seed_rect_offset,
-            overlay::a11y::announce_path(),
-        ),
-        shell: Shell::new(identity, store),
+        engine,
+        shell,
         pending_menu: None,
         ax_poll_task: None,
         _layout: Some(LayoutObserver::install(events.clone())),
-        _login_item: login_item,
+        _appearance: appearance::Watch::install(events.clone()),
         eui: EuiRetryState::default(),
         _screens: monitors::ScreenWatch::install(events.clone()),
         events,
@@ -245,6 +276,8 @@ pub(crate) fn start(
         fading: FadingPanels::default(),
     });
     with_host(cx, |engine, host| {
+        appearance::apply(host.cx);
+        engine.set_text_scale(f64::from(Theme::get(host.cx).text_scale));
         let summary = engine.start(host, &mut log::Stdout);
         host.shell.ready(summary);
     });
@@ -269,7 +302,15 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
             fading: &overlay.fading,
             setup: PanelSetup::default(),
         };
+        let previous = overlay.engine.strings();
         f(&mut overlay.engine, &mut host);
+        if overlay.engine.strings() != previous {
+            menu::install(host.cx, overlay.engine.strings());
+        }
+        Theme::set_language(host.cx, overlay.engine.strings().lang);
+        overlay
+            .engine
+            .set_text_scale(f64::from(Theme::get(host.cx).text_scale));
         (
             overlay.engine.take_overlay_events(),
             overlay.shell.quit_reason,
@@ -279,8 +320,17 @@ fn with_host(cx: &mut App, f: impl FnOnce(&mut MacEngine, &mut MacAppHost)) -> O
     opens
 }
 
+pub fn reopen(cx: &mut App) {
+    if let Some(overlay) = cx.try_global::<MacOverlay>() {
+        let _ = overlay.events.try_send(NativeEvent::Reopen);
+    }
+}
+
 pub(crate) fn handle(event: NativeEvent, cx: &mut App) -> OpenBatch {
     with_host(cx, |engine, host| {
+        if crate::platform::handle_appearance(event, host.cx, engine, appearance::apply) {
+            return;
+        }
         engine.on_event(event, host, Instant::now, &mut log::Stdout)
     })
 }
@@ -397,6 +447,41 @@ fn remove_faded(cx: &mut App, panels: &Rc<RefCell<Vec<usize>>>, panel: FadingPan
 }
 
 impl EngineHost for MacAppHost<'_> {
+    fn show_window(&mut self, view: &WindowView) {
+        if !self.shell.launching_dev_page {
+            crate::platform::show_screen(self.cx, view, appearance::apply);
+        }
+    }
+    fn update_window(&mut self, view: &WindowView) {
+        crate::window::update(
+            self.cx,
+            crate::window::Content::Screen(Box::new(view.clone())),
+        );
+    }
+    fn hide_window(&mut self) {
+        crate::window::hide(self.cx);
+    }
+    fn say(&mut self, text: &str) {
+        crate::window::say(self.cx, text.into());
+    }
+    fn read_login_status(&mut self) {
+        let _ = self.shell.replies.try_send(self.shell.login.status());
+    }
+    fn set_login_item(&mut self, on: bool) {
+        let _ = self
+            .shell
+            .replies
+            .try_send(self.shell.login.set_enabled(on));
+    }
+    fn open_login_settings(&mut self) {
+        drop(self.shell.login.open_settings());
+    }
+    fn store_language(&mut self, tag: Option<&str>) -> bool {
+        self.shell.choice.write(tag)
+    }
+    fn schedule_save(&mut self) {
+        crate::platform::schedule_save(&mut self.shell.save_timer, self.events, self.cx);
+    }
     fn active_display(&mut self) -> Option<DisplayInfo> {
         monitors::active_display()
     }
@@ -423,8 +508,18 @@ impl EngineHost for MacAppHost<'_> {
         let _main = MainThreadMarker::new().expect("keyboard labels require the main thread");
         keyboard_layout::current_labels()
     }
-    fn persist_state(&mut self, state: &AppState) {
-        self.shell.persist_state(state);
+    fn persist_state(&mut self, state: &AppState) -> Option<StoreProblem> {
+        self.shell.persist_state(state)
+    }
+    fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+        let legacy = || Ok(read_persistent_domain(AppIdentity::prod().mac_bundle_id));
+        self.shell.store.read_again(legacy, &mut crate::log::Stdout)
+    }
+    fn adopt_reread(&mut self) {
+        self.shell.adopt_reread();
+    }
+    fn keep_state(&mut self, state: &AppState) -> Result<(), StoreProblem> {
+        self.shell.keep_state(state)
     }
     fn request_quit(&mut self, reason: &'static str) {
         self.shell.request_quit(reason, self.events);
@@ -1002,6 +1097,27 @@ mod tests {
         target::{PlaceFailure, PlaceOutcome},
     };
     use std::cell::Cell;
+
+    #[test]
+    fn the_major_version_matches_the_kernel() {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: the named sysctl writes at most len bytes into buf.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        let version = std::ffi::CStr::from_bytes_with_nul(&buf[..len]).unwrap();
+        let major = version.to_str().unwrap().split('.').next().unwrap();
+        assert_eq!(major_version(), Some(major.parse().unwrap()));
+    }
+
     #[gpui::test]
     fn ax_polling_ticks_once_per_interval_only_until_cancelled(cx: &mut gpui::TestAppContext) {
         let (events, received) = async_channel::unbounded();

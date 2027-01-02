@@ -15,10 +15,6 @@ unsafe extern "C" {
 const REGULAR: isize = 0;
 const ACCESSORY: isize = 1;
 
-// Keep the private transitions type-checked until Settings owns a window.
-const _: fn() = enter_regular;
-const _: fn(bool) -> bool = maybe_return_to_accessory;
-
 pub fn enter_regular() {
     let _main = MainThreadMarker::new().expect("activation requires the main thread");
     // SAFETY: NSApplication on the main thread, with NSApplicationActivationPolicyRegular.

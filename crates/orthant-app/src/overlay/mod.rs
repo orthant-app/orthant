@@ -336,6 +336,7 @@ pub(crate) mod tests {
             engine::{AppEngine, AppState, EngineHost},
             geometry::WinRect,
             identity::{AppIdentity, PlatformKind},
+            recovery::{Reread, StoreProblem},
             target::{CaptureRefusal, Captured, PlaceOutcome, WindowControl},
             tray::TrayEntry,
         };
@@ -363,6 +364,7 @@ pub(crate) mod tests {
             disconnect: bool,
             captures: usize,
             placements: Vec<(SessionId, usize, WinRect)>,
+            window_calls: Vec<&'static str>,
         }
 
         impl PanelHost for Host<'_> {
@@ -414,6 +416,34 @@ pub(crate) mod tests {
         }
 
         impl EngineHost for Host<'_> {
+            fn show_window(&mut self, _: &orthant_core::screens::WindowView) {
+                self.window_calls.push("show");
+            }
+            fn update_window(&mut self, _: &orthant_core::screens::WindowView) {
+                self.window_calls.push("update");
+            }
+            fn hide_window(&mut self) {
+                self.window_calls.push("hide");
+            }
+            fn say(&mut self, _: &str) {
+                self.window_calls.push("say");
+            }
+            fn read_login_status(&mut self) {
+                self.window_calls.push("read login");
+            }
+            fn set_login_item(&mut self, _: bool) {
+                self.window_calls.push("set login");
+            }
+            fn open_login_settings(&mut self) {
+                self.window_calls.push("open login");
+            }
+            fn store_language(&mut self, _: Option<&str>) -> bool {
+                self.window_calls.push("language");
+                true
+            }
+            fn schedule_save(&mut self) {
+                self.window_calls.push("schedule");
+            }
             fn active_display(&mut self) -> Option<DisplayInfo> {
                 None
             }
@@ -429,7 +459,21 @@ pub(crate) mod tests {
             fn read_keyboard_labels(&mut self) -> std::collections::HashMap<u64, String> {
                 Default::default()
             }
-            fn persist_state(&mut self, _: &AppState) {}
+            fn persist_state(&mut self, _: &AppState) -> Option<StoreProblem> {
+                self.window_calls.push("save");
+                None
+            }
+            fn reread_state(&mut self) -> Result<Reread, StoreProblem> {
+                self.window_calls.push("read");
+                Ok(Reread::Nothing)
+            }
+            fn adopt_reread(&mut self) {
+                self.window_calls.push("adopt");
+            }
+            fn keep_state(&mut self, _: &AppState) -> Result<(), StoreProblem> {
+                self.window_calls.push("keep");
+                Ok(())
+            }
             fn request_quit(&mut self, _: &'static str) {}
         }
 
@@ -453,6 +497,68 @@ pub(crate) mod tests {
         }
 
         #[gpui::test]
+        fn a_change_reaches_the_theme_and_the_grid(cx: &mut gpui::TestAppContext) {
+            use crate::ui::theme::{AccentColors, Appearance, Theme};
+            let mut engine = engine(&Rc::new(Cell::new(false)));
+            let mut host = Host {
+                cx,
+                opens: OpenBatch::default(),
+                disconnect: false,
+                captures: 0,
+                placements: Vec::new(),
+                window_calls: Vec::new(),
+            };
+            let mut lines = Vec::<String>::new();
+            engine.start(&mut host, &mut lines);
+            host.cx.update(|cx| {
+                cx.set_global(Theme::default());
+                let changed = Appearance {
+                    dark: true,
+                    accent: Some(AccentColors {
+                        light: 0xff123456,
+                        dark: 0xffabcdef,
+                        link_light: None,
+                        link_dark: None,
+                    }),
+                    text_scale: 1.75,
+                    reduce_motion: true,
+                };
+                assert!(crate::platform::handle_appearance(
+                    NativeEvent::AppearanceChanged,
+                    cx,
+                    &mut engine,
+                    |cx| crate::platform::apply_appearance(cx, changed)
+                ));
+                assert_eq!(Theme::get(cx).tokens.accent, 0xffabcdef);
+                assert_eq!(Theme::get(cx).text_scale, 1.75);
+                assert!(Theme::get(cx).reduce_motion);
+            });
+            engine.on_event(
+                NativeEvent::Hotkey {
+                    id: HotkeyId(0),
+                    pressed: Instant::now(),
+                },
+                &mut host,
+                Instant::now,
+                &mut lines,
+            );
+            assert_eq!(host.cx.windows().len(), 2);
+            for panel in host.cx.windows() {
+                let scale = panel
+                    .update(host.cx, |_, window, cx| {
+                        window
+                            .root::<PanelView>()
+                            .flatten()
+                            .unwrap()
+                            .read(cx)
+                            .text_scale()
+                    })
+                    .unwrap();
+                assert_eq!(scale, 1.75);
+            }
+        }
+
+        #[gpui::test]
         async fn direct_channel_presses_respect_the_shown_boundary(cx: &mut gpui::TestAppContext) {
             use crate::PumpStep;
             use std::time::Duration;
@@ -467,6 +573,7 @@ pub(crate) mod tests {
                     disconnect: false,
                     captures: 0,
                     placements: Vec::new(),
+                    window_calls: Vec::new(),
                 };
                 let mut lines = Vec::<String>::new();
                 engine.start(&mut host, &mut lines);
@@ -586,6 +693,7 @@ pub(crate) mod tests {
                 disconnect: true,
                 captures: 0,
                 placements: Vec::new(),
+                window_calls: Vec::new(),
             };
             let mut lines = Vec::<String>::new();
             engine.start(&mut host, &mut lines);

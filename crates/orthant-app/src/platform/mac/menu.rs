@@ -1,4 +1,5 @@
 //! Bind once. Only the titles change with the language.
+use super::ns_string;
 use crate::platform::NativeEvent;
 use crate::ui::text_field::model::Edit;
 use gpui::{App, KeyBinding, Menu, MenuItem};
@@ -59,13 +60,38 @@ pub(crate) fn menus(s: Strings) -> Vec<Menu> {
     ]
 }
 
+/// GPUI hands a menu called "Window" to macOS, which fills it with rows of its
+/// own, in English only until a restart. That can't be taken back: AppKit
+/// ignores `setWindowsMenu: nil`, and a second menu only joins the first. So
+/// ours goes in without its name, and macOS gets an empty one. `install` names
+/// ours and hides the other.
+fn for_gpui(s: Strings) -> Vec<Menu> {
+    let mut bar = menus(s);
+    if let Some(ours) = bar.last_mut() {
+        ours.name = Default::default();
+    }
+    bar.push(Menu::new("Window"));
+    bar
+}
+
 pub(crate) fn install(cx: &mut App, strings: Strings) {
-    cx.set_menus(menus(strings));
-    // GPUI designates the English Window menu for AppKit's extra items.
-    // SAFETY: the shared application is on this thread and accepts nil.
+    cx.set_menus(for_gpui(strings));
+    let title = ns_string(&strings.menu_window());
+    // SAFETY: the shared application is on this thread, and its menu bar is
+    // the one just set, which ends with our Window menu and macOS's.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let _: () = msg_send![app, setWindowsMenu: std::ptr::null_mut::<AnyObject>()];
+        let bar: *mut AnyObject = msg_send![app, mainMenu];
+        let count: isize = msg_send![bar, numberOfItems];
+        let ours: *mut AnyObject = msg_send![bar, itemAtIndex: count - 2];
+        let menu: *mut AnyObject = msg_send![ours, submenu];
+        let _: () = msg_send![ours, setTitle: &*title];
+        let _: () = msg_send![menu, setTitle: &*title];
+        // Hidden, not left out: macOS's window shortcuts (Globe-Control-F and
+        // the like) are the shortcuts of its rows.
+        let macos: *mut AnyObject = msg_send![bar, itemAtIndex: count - 1];
+        let _: () = msg_send![macos, setHidden: true];
+        let _: () = msg_send![macos, setAllowsKeyEquivalentWhenHidden: true];
     }
 }
 
@@ -128,6 +154,21 @@ mod tests {
             }
             assert_eq!(menus(Strings {app: "Orthant", ..EN})[0].name.as_ref(), "Orthant");
         });
+    }
+
+    /// Whatever GPUI is given as "Window", macOS fills. That must be one empty
+    /// menu, the same in every language, and never ours.
+    #[test]
+    fn macos_gets_a_window_menu_of_its_own() {
+        for lang in Lang::ALL {
+            let strings = Strings { lang, ..EN };
+            let given: Vec<_> = for_gpui(strings)
+                .iter()
+                .map(|menu| format!("{}|{}", menu.name, menu.items.len()))
+                .collect();
+            let edit = format!("{}|6", strings.menu_edit());
+            assert_eq!(given, ["OrthantDev|6", &edit, "|1", "Window|0"], "{lang:?}");
+        }
     }
 
     #[test]

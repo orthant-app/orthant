@@ -198,7 +198,9 @@ mod named_objects {
     fn a_mutex_that_denies_access_still_means_already_running() {
         let (identity, mut paths) = test_instance("Denied");
         let name = HSTRING::from(identity.win_mutex_name);
-        let mut acl = ACL::default();
+        #[repr(C, align(4))]
+        struct AlignedAcl(ACL);
+        let mut acl = AlignedAcl(ACL::default());
         let mut descriptor = SECURITY_DESCRIPTOR::default();
         let sd = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
         const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -206,8 +208,8 @@ mod named_objects {
         // Each successful call gives us one handle to close.
         let first = unsafe {
             InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION).unwrap();
-            InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION).unwrap();
-            SetSecurityDescriptorDacl(sd, true, Some(&acl), false).unwrap();
+            InitializeAcl(&mut acl.0, size_of::<ACL>() as u32, ACL_REVISION).unwrap();
+            SetSecurityDescriptorDacl(sd, true, Some(&acl.0), false).unwrap();
             let attributes = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
                 lpSecurityDescriptor: sd.0,

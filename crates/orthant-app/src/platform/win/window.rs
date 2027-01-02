@@ -35,9 +35,9 @@ pub(crate) const SETUP: Setup = Setup {
     adopt,
 };
 
-fn options(cx: &App) -> WindowOptions {
-    let strings = cx.global::<WinOverlay>().engine.strings();
-    WindowOptions {
+fn options(cx: &App) -> Option<WindowOptions> {
+    let strings = cx.try_global::<WinOverlay>()?.engine.strings();
+    Some(WindowOptions {
         show: false,
         focus: false,
         titlebar: Some(TitlebarOptions {
@@ -47,17 +47,17 @@ fn options(cx: &App) -> WindowOptions {
         is_resizable: true,
         is_minimizable: true,
         ..WindowOptions::default()
-    }
+    })
 }
 
-fn adopt(window: &mut Window, cx: &mut App) -> Rc<dyn Native> {
+fn adopt(window: &mut Window, cx: &mut App) -> Option<Rc<dyn Native>> {
+    let dir = cx.try_global::<WinOverlay>()?.win_app_dir;
     let hwnd = panel::hwnd_of(window).expect("GPUI window has an HWND");
-    let dir = cx.global::<WinOverlay>().win_app_dir;
-    install(
+    Some(install(
         hwnd,
         HSTRING::from(format!(r"Software\Orthant\{dir}")),
         visible,
-    )
+    ))
 }
 
 const ID: usize = 0x4F53_5332;
@@ -68,6 +68,7 @@ struct WinWindow {
     hwnd: HWND,
     key: HSTRING,
     visible: fn(HWND) -> bool,
+    ever_shown: Cell<bool>,
     // Some means placed and enables saving; the DPI is checked on show.
     hidden_dpi: Cell<Option<u32>>,
     _icons: [Option<Owned<HICON>>; 2],
@@ -96,6 +97,7 @@ fn install(hwnd: HWND, key: HSTRING, visible: fn(HWND) -> bool) -> Rc<WinWindow>
         hwnd,
         key,
         visible,
+        ever_shown: Cell::new(false),
         hidden_dpi: Cell::new(None),
         _icons: [set_icon(hwnd, ICON_SMALL), set_icon(hwnd, ICON_BIG)],
     });
@@ -407,13 +409,11 @@ impl WinWindow {
     }
 
     /// Windows puts off a change of scale for a window it doesn't draw. If we
-    /// restore or size it under the cloak before Windows has caught up, Windows
-    /// takes the new size for one at the old scale: the next change gets the
-    /// height wrong, or the window is minimized again. Shown as an icon, it
-    /// catches up without appearing.
+    /// restore it under the cloak or size it while hidden, Windows can take
+    /// the new size for one at the old scale. The next change gets the height
+    /// wrong or minimizes the window again. As an icon it catches up first.
     fn catch_up(&self) {
-        let known = minimized(self.hwnd) || self.hidden_dpi.get().is_some();
-        if !known || !self.needs_place() {
+        if !self.needs_place() {
             return;
         }
         // Unplaced from here on, even if Windows moves it to another screen.
@@ -451,6 +451,7 @@ impl WinWindow {
                 // SAFETY: preserve our window's arranged size without activating it.
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
             }
+            self.ever_shown.set(true);
             post_foreground(hwnd);
         }
     }
@@ -458,7 +459,10 @@ impl WinWindow {
 
 impl Native for WinWindow {
     fn show_concealed(&self) {
-        self.catch_up();
+        // A never-shown window can send SIZE_MINIMIZED twice and lose GPUI's frame.
+        if self.ever_shown.get() {
+            self.catch_up();
+        }
         self.show(cloak(self.hwnd, true).is_ok());
     }
 
@@ -859,6 +863,48 @@ mod tests {
             );
             assert!(!visible(test.hwnd), "{state}");
         }
+    }
+
+    #[test]
+    fn a_window_closed_before_its_first_reveal_skips_the_icon_turns() {
+        let test = Hidden::new(WINDOW_STYLE(0));
+        let window = test.install();
+        // DWM refused the cloak. We placed the window but never showed it.
+        window.show(false);
+        assert!(window.hidden_dpi.get().is_some());
+        assert!(!visible(test.hwnd));
+        window.hide();
+        window.hidden_dpi.set(Some(1));
+
+        SHOWN.set(Some(Vec::new()));
+        window.show_concealed();
+        assert_eq!(SHOWN.take().unwrap(), ["cloaked window"]);
+        assert_eq!(window.hidden_dpi.get(), Some(dpi::window_dpi(test.hwnd)));
+    }
+
+    #[test]
+    fn a_window_shown_despite_failed_placement_still_catches_up() {
+        let test = Hidden::new(WINDOW_STYLE(0));
+        let window = test.install();
+        SHOWN.set(Some(Vec::new()));
+        window.show_concealed();
+        // A failed placement leaves no DPI to remember at hide.
+        window.hidden_dpi.set(None);
+        window.hide();
+
+        SHOWN.set(Some(Vec::new()));
+        window.show_concealed();
+        assert_eq!(
+            SHOWN.take().unwrap(),
+            [
+                "icon",
+                "minimized",
+                "hidden",
+                "icon",
+                "hidden",
+                "cloaked window"
+            ]
+        );
     }
 
     #[test]

@@ -1404,6 +1404,23 @@ mod tests {
     }
 
     #[test]
+    fn save_never_replaces_a_file_changed_after_staging() {
+        let fixture = Fixture::new();
+        let dir = fixture.0.join("dev");
+        fs::create_dir(&dir).unwrap();
+        let state = custom_state();
+        fs::write(dir.join("state.json"), encode_state(&state).to_string()).unwrap();
+        let (mut store, mut state, report) = fixture.load(None, &mut vec![]);
+        assert_eq!(report, LoadReport::Loaded);
+        state.settings.grid_rows = 8;
+        store.paths.state_file.fault = Some((files::Step::Check, |path| fs::write(path, "last")));
+        assert!(store.save(&state, &mut vec![]).is_err());
+        assert_eq!(store.problem(), Some(StoreProblem::Changed));
+        assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"last");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
     fn a_file_that_changes_before_the_answer_is_never_lost() {
         use files::Step::*;
         for step in [None, Some(Check), Some(Replace)] {

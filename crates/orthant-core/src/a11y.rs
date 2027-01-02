@@ -782,6 +782,24 @@ mod tests {
     }
 
     #[test]
+    fn the_grid_label_names_the_app_then_columns_and_rows_in_chinese() {
+        let s = session();
+        let state = s.panel(DisplayId(1)).unwrap();
+        for (lang, expected) in [
+            (Lang::ZhHans, "Google Chrome的窗口网格，6 列，6 行"),
+            (Lang::ZhHant, "Google Chrome的視窗格線，6 欄，6 列"),
+        ] {
+            let facts = GridFacts {
+                app: "Google Chrome",
+                strings: Strings { lang, ..ENGLISH },
+                ..facts(&s, Words::Mac, true)
+            };
+            let node = grid_node(&state, None, &facts, None).unwrap();
+            assert_eq!(node.label, expected, "{lang:?}");
+        }
+    }
+
+    #[test]
     fn the_commands_are_the_tables_one_per_direction() {
         let strings = Strings {
             lang: Lang::ZhHant,

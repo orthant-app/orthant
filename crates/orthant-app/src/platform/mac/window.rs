@@ -16,10 +16,10 @@ pub(crate) const SETUP: Setup = Setup {
 
 const WIDTH: f64 = 560.;
 
-fn options(cx: &App) -> WindowOptions {
-    let strings = cx.global::<MacOverlay>().engine.strings();
+fn options(cx: &App) -> Option<WindowOptions> {
+    let strings = cx.try_global::<MacOverlay>()?.engine.strings();
     let minimum = size(px(WIDTH as f32), px(500.));
-    WindowOptions {
+    Some(WindowOptions {
         show: false,
         focus: false,
         titlebar: Some(TitlebarOptions {
@@ -35,7 +35,7 @@ fn options(cx: &App) -> WindowOptions {
             minimum,
         ))),
         ..WindowOptions::default()
-    }
+    })
 }
 
 struct MacWindow {
@@ -43,7 +43,8 @@ struct MacWindow {
     placed: Cell<bool>,
 }
 
-fn adopt(window: &mut Window, _: &mut App) -> Rc<dyn Native> {
+fn adopt(window: &mut Window, cx: &mut App) -> Option<Rc<dyn Native>> {
+    cx.try_global::<MacOverlay>()?;
     let native = panel::native_window(window).expect("GPUI window has an NSWindow");
     let window = native.raw();
     let maximum = CGSize {
@@ -57,10 +58,10 @@ fn adopt(window: &mut Window, _: &mut App) -> Rc<dyn Native> {
         let _: () = msg_send![window, setRestorable: false];
         let _: () = msg_send![window, unregisterDraggedTypes];
     }
-    Rc::new(MacWindow {
+    Some(Rc::new(MacWindow {
         native,
         placed: Cell::new(false),
-    })
+    }))
 }
 
 // The opening height includes the title bar, unlike the resize limits.

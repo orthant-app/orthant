@@ -6,6 +6,9 @@ use orthant_core::identity::AppIdentity;
 use orthant_core::login_item::{LoginItemStatus, windows_login_item_status};
 use std::{path::Path, sync::mpsc, thread};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
@@ -179,7 +182,7 @@ impl WinLoginItem {
 
     pub fn open_settings(&self) -> bool {
         // SAFETY: static terminated strings, no arguments or window handles.
-        let result = unsafe {
+        let result = with_shell_com(|| unsafe {
             ShellExecuteW(
                 None,
                 w!("open"),
@@ -188,9 +191,22 @@ impl WinLoginItem {
                 None,
                 SW_SHOWNORMAL,
             )
-        };
+        });
         result.0 as isize > 32
     }
+}
+
+fn with_shell_com<T>(call: impl FnOnce() -> T) -> T {
+    // Shell extensions can need COM. End the apartment before the worker waits again.
+    // SAFETY: the reserved pointer is null.
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    // ShellExecuteW can still succeed if COM initialization failed.
+    let result = call();
+    if com.is_ok() {
+        // SAFETY: balance this thread's successful call, including S_FALSE.
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
 /// The executable is the first quoted path or unquoted token, ignoring
@@ -287,6 +303,28 @@ mod tests {
             assert!(unwinding, "fixture cleanup failed: {result:?}");
             let _ = writeln!(report, "fixture cleanup failed: {result:?}");
         }
+    }
+
+    #[test]
+    fn the_settings_call_uses_a_single_threaded_apartment_only_during_the_call() {
+        use windows::Win32::System::Com::{APTTYPE_MAINSTA, APTTYPE_STA, CoGetApartmentType};
+
+        thread::spawn(|| {
+            let apartment = || {
+                let mut kind = Default::default();
+                let mut qualifier = Default::default();
+                // SAFETY: both out-pointers refer to local values on this thread.
+                unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| kind)
+            };
+
+            with_shell_com(|| {
+                assert!(matches!(apartment(), Ok(APTTYPE_MAINSTA | APTTYPE_STA)));
+            });
+            // Other WinRT calls can leave the process with an implicit MTA.
+            assert!(!matches!(apartment(), Ok(APTTYPE_MAINSTA | APTTYPE_STA)));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

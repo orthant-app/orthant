@@ -55,8 +55,8 @@ impl Content {
 
 pub(crate) struct Setup {
     pub platform: PlatformKind,
-    pub options: fn(&App) -> WindowOptions,
-    pub adopt: fn(&mut Window, &mut App) -> Rc<dyn Native>,
+    pub options: fn(&App) -> Option<WindowOptions>,
+    pub adopt: fn(&mut Window, &mut App) -> Option<Rc<dyn Native>>,
 }
 
 pub(crate) trait Native {
@@ -218,7 +218,7 @@ struct Live {
 
 impl Live {
     async fn open(cx: &mut AsyncApp, setup: &Setup, send: Send) -> Option<Self> {
-        let options = cx.update(|cx| (setup.options)(cx));
+        let options = cx.update(|cx| (setup.options)(cx))?;
         // GPUI draws once inside open_window without presenting. Keep that
         // draw empty, and start watching for a picture only after placement.
         let handle = match cx
@@ -253,8 +253,15 @@ impl Live {
                 return None;
             }
         };
-        let native = match handle.update(cx, |_, window, cx| (setup.adopt)(window, cx)) {
-            Ok(native) => native,
+        let native = match handle.update(cx, |_, window, cx| {
+            let native = (setup.adopt)(window, cx);
+            if native.is_none() {
+                // Quit removed the host while open_window was pending.
+                window.remove_window();
+            }
+            native
+        }) {
+            Ok(native) => native?,
             Err(error) => {
                 log::line("window: adopt failed", &[("error", error.to_string())]);
                 return None;
@@ -527,8 +534,8 @@ mod tests {
                 cx,
                 Setup {
                     platform,
-                    options: |_| WindowOptions::default(),
-                    adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
+                    options: |_| Some(WindowOptions::default()),
+                    adopt: |window, cx| Some(Rc::new(Recorder(window.to_async(cx)))),
                 },
                 Rc::new(|_, _| {}),
             )
@@ -540,6 +547,31 @@ mod tests {
         cx.update(f);
         cx.run_until_parked();
         frame(cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    use crate::platform::mac::window::SETUP;
+    #[cfg(target_os = "windows")]
+    use crate::platform::win::window::SETUP;
+
+    #[gpui::test]
+    fn a_first_show_after_quit_opens_no_window(cx: &mut TestAppContext) {
+        // The queue outlives the overlay global removed by quit.
+        cx.update(|cx| install(cx, SETUP, Rc::new(|_, _| {})));
+        send(cx, |cx| show(cx, Content::Dev(0)));
+        assert!(cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn quit_during_open_discards_the_window_before_adoption(cx: &mut TestAppContext) {
+        // Options were ready before quit, but the host is gone by adoption.
+        let setup = super::Setup {
+            options: |_| Some(WindowOptions::default()),
+            ..SETUP
+        };
+        cx.update(|cx| install(cx, setup, Rc::new(|_, _| {})));
+        send(cx, |cx| show(cx, Content::Dev(0)));
+        assert!(cx.windows().is_empty());
     }
 
     fn frame(cx: &TestAppContext) {
@@ -621,8 +653,8 @@ mod tests {
                 cx,
                 Setup {
                     platform: PlatformKind::Mac,
-                    options: |_| WindowOptions::default(),
-                    adopt: |w, cx| Rc::new(Recorder(w.to_async(cx))),
+                    options: |_| Some(WindowOptions::default()),
+                    adopt: |w, cx| Some(Rc::new(Recorder(w.to_async(cx)))),
                 },
                 Rc::new(move |event, _| tx.try_send(NativeEvent::Ui(event)).unwrap()),
             );
@@ -691,8 +723,8 @@ mod tests {
                 cx,
                 Setup {
                     platform: PlatformKind::Mac,
-                    options: |_| WindowOptions::default(),
-                    adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
+                    options: |_| Some(WindowOptions::default()),
+                    adopt: |window, cx| Some(Rc::new(Recorder(window.to_async(cx)))),
                 },
                 Rc::new(move |event, cx| {
                     out.borrow_mut()
@@ -915,8 +947,8 @@ mod tests {
                 cx,
                 Setup {
                     platform: PlatformKind::Mac,
-                    options: |_| WindowOptions::default(),
-                    adopt: |window, cx| Rc::new(Recorder(window.to_async(cx))),
+                    options: |_| Some(WindowOptions::default()),
+                    adopt: |window, cx| Some(Rc::new(Recorder(window.to_async(cx)))),
                 },
                 Rc::new(move |event, _| out.borrow_mut().push(event)),
             );
